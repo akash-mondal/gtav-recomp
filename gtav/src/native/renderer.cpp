@@ -80,6 +80,10 @@ REXCVAR_DEFINE_BOOL(gtav_native_record_thread, false, "GTAV",
                     "Native renderer: a second thread turns the frame's commands into the Vulkan command buffer "
                     "while the render thread prepares the next draws (deferred_list.h)");
 REXCVAR_DECLARE(int32_t, gtav_native_record_workers);
+REXCVAR_DECLARE(int32_t, gtav_fps_limit);
+REXCVAR_DEFINE_BOOL(gtav_native_metal_pacing, true, "GTAV",
+                    "Metal with --gtav_fps_limit: every frame stays on screen 1/limit s, on the display's refresh "
+                    "grid (at 30 fps on a 120 Hz screen: 4 refreshes each, not 3 or 5)");
 REXCVAR_DEFINE_INT32(gtav_native_record_worker_cores, 0, "GTAV",
                      "Android, with record workers: the cores they run on. 0: the big cores, with the render "
                      "thread; 1: the little cores (leaves the big ones to the game's threads); 2: not pinned");
@@ -114,6 +118,8 @@ REXCVAR_DEFINE_INT32(gtav_native_ambient_brightness, 45, "GTAV",
 REXCVAR_DEFINE_BOOL(gtav_native_metalfx, true, "GTAV",
                     "Metal (--gtav_native_api=metal): upscale the picture to the screen with MetalFX's spatial "
                     "scaler instead of a bilinear stretch (up to 2x the rendered size)");
+REXCVAR_DEFINE_BOOL(gtav_native_frame_log, false, "GTAV",
+                    "Native renderer: one line per presented frame in logs/frames.csv (frame pacing analysis)");
 REXCVAR_DEFINE_BOOL(gtav_native_hidden, false, "GTAV",
                     "Native renderer: keep every game window hidden (unattended test runs)");
 REXCVAR_DEFINE_STRING(gtav_native_api, "vulkan", "GTAV",
@@ -1713,6 +1719,15 @@ class Renderer {
       const plume::RenderCommandList* l = lists;
       queue_cmd_->executeCommandLists(&l, 1, &w, 1, &sg, 1, fence);
       std::lock_guard lock(present_mutex_);
+      if (g_metal) {  // frame pacing (--gtav_native_metal_pacing)
+        const int32_t limit = REXCVAR_GET(gtav_fps_limit);
+        const double duration = limit > 0 && REXCVAR_GET(gtav_native_metal_pacing) ? 1.0 / limit - 0.001 : 0.0;
+        if (duration != present_minimum_) {
+          present_minimum_ = duration;
+          swapchain_->setPresentMinimumDuration(duration);
+          swapchain_->setVsyncEnabled(duration > 0 || vsync_);  // the duration counts refreshes
+        }
+      }
       swapchain_->present(image, &sg, 1);
     });
     auto submit_end = std::chrono::steady_clock::now();
@@ -1734,6 +1749,22 @@ class Renderer {
 #endif
     double interval = last_present_.time_since_epoch().count() ? ms(present_end - last_present_) : 0;
     last_present_ = present_end;
+    if (REXCVAR_GET(gtav_native_frame_log) && backend_ok_) {
+      static FILE* frame_log = [] {
+        std::error_code ec;
+        std::filesystem::create_directories(LogPath(""), ec);
+        FILE* f = std::fopen(LogPath("frames.csv").c_str(), "w");
+        if (f) std::fprintf(f, "frame,interval_ms,wait_ms,record_ms,acquire_ms,submit_ms,new_pipelines,textures,draws,skipped\n");
+        return f;
+      }();
+      if (frame_log) {
+        auto st = backend_.LastStats();
+        std::fprintf(frame_log, "%llu,%.2f,%.2f,%.2f,%.2f,%.2f,%u,%u,%u,%u\n", (unsigned long long)frame.index, interval,
+                     ms(wait_end - wait_start), ms(record_end - record_start), ms(acquire_end - record_end),
+                     ms(submit_end - acquire_end), st.pipelines_created, st.textures, st.draws, st.skipped);
+        if (frame.index % 30 == 0) std::fflush(frame_log);
+      }
+    }
     // (the warm-up's compiles count too: after an install the cache was otherwise saved only once
     // the frame itself had compiled something)
     if (backend_ok_) MaybeSavePipelineCache(backend_.LastStats().pipelines_created + backend_.TakeWarmCompiled());
@@ -2124,6 +2155,7 @@ class Renderer {
   std::unique_ptr<plume::RenderDevice> device_;
   std::unique_ptr<plume::RenderCommandQueue> queue_cmd_;
   std::unique_ptr<plume::RenderSwapChain> swapchain_;
+  double present_minimum_ = 0;  // seconds last set on the swap chain (--gtav_native_metal_pacing)
   // Two list pairs per slot, used in turn: when a slot's fence has passed, the pair its frame used
   // is reset on resetter_ while the new frame records into the other pair (reset there last
   // time). vkResetCommandBuffer of a whole frame was ~4% of the render thread on the S23 FE.

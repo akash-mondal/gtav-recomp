@@ -59,6 +59,7 @@ float g_scale = 1.0f;
 // Every setting the menu shows, by cvar name. Saved to gtav_settings.ini as name=value.
 constexpr const char* kSettings[] = {
     "gtav_fps_limit",
+    "gtav_native_metalfx_aa",
     "gtav_vehicle_30fps",
     "gtav_native_vsync",
     "gtav_native_fps",
@@ -306,6 +307,20 @@ void Build(uint32_t fps, double frame_ms) {
     if (std::abs(now - started) > 0.01)
       ImGui::TextColored(ImVec4(1, 0.8f, 0.3f, 1), "Restart the game to apply.");
   };
+  // MetalFX (Metal only): temporal anti-aliasing, and upscaling from a share of the Xbox's 1280x720.
+  auto metalfx = [&] {
+    if (rex::cvar::GetFlagByName("gtav_native_api") != "metal") return;
+    static const char* kNames[] = {"Off", "Native AA (100%)", "Quality (80%)", "Balanced (60%)", "Performance (50%)"};
+    int choice = std::clamp(std::atoi(rex::cvar::GetFlagByName("gtav_native_metalfx_aa").c_str()), 0, 4);
+    if (ImGui::Combo(wide("MetalFX", 260.0f), &choice, kNames, 5)) {
+      rex::cvar::SetFlagByName("gtav_native_metalfx_aa", std::to_string(choice));
+      changed = true;
+    }
+    if (ImGui::IsItemHovered())
+      ImGui::SetTooltip("Apple's MetalFX on the 3D scene: temporal anti-aliasing (smooth, stable edges).\n"
+                        "Quality, Balanced and Performance render the scene at 80%, 60% or 50% of the Xbox's\n"
+                        "1280x720 and upscale it: faster and cooler, a little softer. The HUD is not affected.");
+  };
 #if GTAV_MENU_PHONE
   auto anti_aliasing = [&] {
     static const double kScales[] = {0.75, 1.0, 1.25, 1.5};
@@ -444,6 +459,7 @@ void Build(uint32_t fps, double frame_ms) {
   presets();
   frame_rate();
   anti_aliasing();
+  metalfx();
   pacing();
   ImGui::NextColumn();
   check("Touch controls", "gtav_touch_controls", "The on-screen gamepad (hidden while a controller is connected).");
@@ -470,6 +486,7 @@ void Build(uint32_t fps, double frame_ms) {
   ImGui::Separator();
   frame_rate();
   display_settings();
+  metalfx();
   pacing();
   ImGui::Separator();
   ImGui::TextUnformatted("Accuracy");

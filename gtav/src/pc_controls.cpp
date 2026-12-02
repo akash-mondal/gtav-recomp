@@ -103,6 +103,10 @@ float g_drive_pos[4] = {};  // x, y, z, heading of the car
 // "sky": the player (or the vehicle they are in) held still high above the map (horizon checks).
 uint32_t g_sky_entity = 0;
 float g_sky_pos[3] = {}, g_sky_return[3] = {};
+// "skymove <vx> <vy>": the held position moves at this many metres a second (a streaming benchmark:
+// the city passing under the player as on a fast drive).
+float g_sky_velocity[2] = {};
+std::chrono::steady_clock::time_point g_sky_moved{};
 constexpr float kDriveX = -1336.0f, kDriveY = -3044.0f, kDriveZ = 13.9f, kDriveHeading = 150.0f;
 
 using rex::input::mnk::InputContext;
@@ -545,6 +549,11 @@ REX_HOOK_RAW(sub_82CE9CA8) {
             REXLOG_INFO("[controls] debug sky: entity {:08X} at {:.1f} {:.1f} {:.1f}", g_sky_entity, g_sky_pos[0],
                         g_sky_pos[1], g_sky_entity ? g_sky_pos[2] : g_sky_return[2]);
           }
+          if (cmd == "skymove") {
+            g_sky_velocity[0] = std::strtof(arg.c_str(), nullptr);
+            g_sky_velocity[1] = std::strtof(rest.c_str(), nullptr);
+            REXLOG_INFO("[controls] debug skymove: {:.1f} {:.1f} m/s", g_sky_velocity[0], g_sky_velocity[1]);
+          }
           // "tp <x> <y> <z>": the player, or the vehicle they are in, to that spot (water tests).
           if (cmd == "tp") {
             const auto F = [](float f) { return std::bit_cast<uint32_t>(f); };
@@ -572,6 +581,11 @@ REX_HOOK_RAW(sub_82CE9CA8) {
     }
     if (g_sky_entity) {  // placed again every call (at most 30 ms apart): it can't drift or fall
       const auto F = [](float f) { return std::bit_cast<uint32_t>(f); };
+      if (g_sky_moved != std::chrono::steady_clock::time_point{}) {
+        const float dt = std::min(0.1f, std::chrono::duration<float>(now - g_sky_moved).count());
+        g_sky_pos[0] += g_sky_velocity[0] * dt, g_sky_pos[1] += g_sky_velocity[1] * dt;
+      }
+      g_sky_moved = now;
       Call(ctx, base, sub_82C9C000, {g_sky_entity, F(g_sky_pos[0]), F(g_sky_pos[1]), F(g_sky_pos[2]), 0, 0, 0});
       Call(ctx, base, At(base, kSetEntityVelocity), {g_sky_entity, 0, 0, 0});
     }

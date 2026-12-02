@@ -219,9 +219,10 @@ REXCVAR_DEFINE_BOOL(gtav_native_rect_share, true, "GTAV",
 REXCVAR_DEFINE_STRING(gtav_native_skip_vs, "", "GTAV", "Diagnostic: drop draws with these vertex shader hashes");
 REXCVAR_DEFINE_BOOL(gtav_native_slot_targets, false, "GTAV",
                     "Native renderer: separate render targets per frame in flight (frames overlap on the GPU)");
-REXCVAR_DEFINE_BOOL(gtav_native_metalfx_aa, false, "GTAV",
-                    "Metal: MetalFX temporal anti-aliasing of the 3D scene (jittered camera, before the game's "
-                    "post-processing)");
+REXCVAR_DEFINE_INT32(gtav_native_metalfx_aa, 0, "GTAV",
+                     "Metal: MetalFX temporal anti-aliasing of the 3D scene, rendered at a share of the Xbox 360's "
+                     "1280x720 and upscaled before the game's post-processing: 0 off, 1 native (100%), "
+                     "2 quality (80%), 3 balanced (60%), 4 performance (50%)");
 REXCVAR_DEFINE_BOOL(gtav_native_map_r8_writeback, true, "GTAV",
                     "Write tiled 128x128 R8 resolves back to guest memory");
 REXCVAR_DEFINE_BOOL(gtav_native_defer_writebacks, true, "GTAV",
@@ -2724,13 +2725,14 @@ struct Backend::Impl {
     float jitter[2] = {};                 // this frame's, in pixels
     bool camera = false, previous = false;
     float vp[16] = {}, previous_vp[16] = {};  // row vectors, as GTA's shaders
-    uint32_t width = 0, height = 0;
+    uint32_t width = 0, height = 0, output_width = 0;
     std::unique_ptr<RenderTexture> motion, depth, output;
     std::unique_ptr<RenderFramebuffer> framebuffer;
     std::unique_ptr<RenderPipelineLayout> layout;
     std::unique_ptr<RenderShader> ps;
     std::unique_ptr<RenderPipeline> pipeline;
     RenderFormat output_format = RenderFormat::UNKNOWN;
+    float scene_scale = 1.0f;  // the scene phase's target scale (the preset's share of rs)
     bool failed = false;
     uint32_t logged = 0;
   } taa;
@@ -2774,11 +2776,15 @@ struct Backend::Impl {
     return true;
   }
   // At the scene's last HDR resolve: camera motion and depth, MetalFX, the result back into `scene`.
-  void RunTemporalAA(RenderCommandList* list, const uint8_t* r, RenderTarget* scene) {
+  // Returns the target the resolve continues from: `scene`, or with upscaling the post phase's
+  // target of the same surface, which then holds the full-size result.
+  RenderTarget* RunTemporalAA(RenderCommandList* list, const uint8_t* r, RenderTarget* scene, uint32_t base,
+                              uint32_t format, uint32_t pitch, uint32_t rows) {
     auto dt = regs::Depth(r);
     RenderTarget* depth = Target(dt.base, dt.float24, true, regs::Surface(r).pitch, 0, 720);
-    if (!scene || !scene->texture || scene->msaa || !depth || !depth->descriptor) return;
+    if (!scene || !scene->texture || scene->msaa || !depth || !depth->descriptor) return scene;
     const uint32_t w = uint32_t(1280 * scene->scale + 0.5f), h = uint32_t(720 * scene->scale + 0.5f);
+    const uint32_t ow = uint32_t(1280 * rs + 0.5f), oh = uint32_t(720 * rs + 0.5f);
     if (!taa.pipeline) {
       RenderDescriptorSetBuilder set;
       RenderPipelineLayoutBuilder lb;
@@ -2806,19 +2812,19 @@ struct Backend::Impl {
       if (!taa.pipeline) {
         taa.failed = true;
         REXLOG_WARN("[metal] MetalFX anti-aliasing: the motion pass could not be created; off");
-        return;
+        return scene;
       }
     }
-    if (taa.width != w || taa.height != h || taa.output_format != scene->format) {
+    if (taa.width != w || taa.height != h || taa.output_width != ow || taa.output_format != scene->format) {
       taa.framebuffer.reset();
       taa.motion = device->createTexture(RenderTextureDesc::ColorTarget(w, h, RenderFormat::R16G16_FLOAT));
       taa.depth = device->createTexture(RenderTextureDesc::DepthTarget(w, h, RenderFormat::D32_FLOAT));
-      RenderTextureDesc out = RenderTextureDesc::ColorTarget(w, h, scene->format);
+      RenderTextureDesc out = RenderTextureDesc::ColorTarget(ow, oh, scene->format);
       out.flags |= RenderTextureFlag::UNORDERED_ACCESS;
       taa.output = device->createTexture(out);
       const RenderTexture* motion = taa.motion.get();
       taa.framebuffer = device->createFramebuffer(RenderFramebufferDesc(&motion, 1, taa.depth.get()));
-      taa.width = w, taa.height = h, taa.output_format = scene->format;
+      taa.width = w, taa.height = h, taa.output_width = ow, taa.output_format = scene->format;
       taa.previous = false;
     }
     // This frame's clip space to the previous frame's: inverse(VP) * VP_previous (row vectors).
@@ -2869,24 +2875,40 @@ struct Backend::Impl {
     if (taa_debug == 2) {
       Transition(list, scene->texture.get(), RenderTextureLayout::COPY_SOURCE);
       Transition(list, taa.output.get(), RenderTextureLayout::COPY_DEST);
-      RenderBox sbox{0, 0, 0, int32_t(w), int32_t(h), 1};
+      RenderBox sbox(0, 0, int32_t(w), int32_t(h));
       list->copyTextureRegion(RenderTextureCopyLocation::Subresource(taa.output.get()),
                               RenderTextureCopyLocation::Subresource(scene->texture.get()), 0, 0, 0, &sbox);
     } else if (!metalfx::TemporalScale(list, in)) {
       taa.failed = true;
       REXLOG_WARN("[metal] MetalFX anti-aliasing is not available on this device; off");
-      return;
+      return scene;
+    }
+    RenderTarget* out = scene;
+    if (w != ow || h != oh) {  // upscaled: into the post phase's target of this surface
+      post_phase_override = true;
+      out = Target(base, format, false, pitch, 0, rows);
+      post_phase_override = false;
+      if (!out || !out->texture) return scene;
+      FlushClears(list, out);  // its creation clear runs now, not over the copy below
     }
     Transition(list, taa.output.get(), RenderTextureLayout::COPY_SOURCE);
-    Transition(list, scene->texture.get(), RenderTextureLayout::COPY_DEST);
-    RenderBox box{0, 0, 0, int32_t(w), int32_t(h), 1};
-    list->copyTextureRegion(RenderTextureCopyLocation::Subresource(scene->texture.get()),
+    Transition(list, out->texture.get(), RenderTextureLayout::COPY_DEST);
+    RenderBox box(0, 0, int32_t(ow), int32_t(oh));
+    list->copyTextureRegion(RenderTextureCopyLocation::Subresource(out->texture.get()),
                             RenderTextureCopyLocation::Subresource(taa.output.get()), 0, 0, 0, &box);
-    Transition(list, scene->texture.get(), RenderTextureLayout::SHADER_READ);
+    Transition(list, out->texture.get(), RenderTextureLayout::SHADER_READ);
     InvalidateDrawState();
+    if (dumping) DumpTarget(list, out, 0x77);  // the anti-aliased scene as the resolve reads it
     if (taa.logged++ == 0)
-      REXLOG_INFO("[metal] MetalFX anti-aliasing at {}x{} (camera {}, depth descriptor {})", w, h,
+      REXLOG_INFO("[metal] MetalFX anti-aliasing {}x{} -> {}x{} (camera {}, depth descriptor {})", w, h, ow, oh,
                   taa.camera ? "found" : "missing", depth->descriptor);
+    return out;
+  }
+
+  // MetalFX upscaling: this command belongs to the frame's scene phase (its targets are scaled).
+  bool post_phase_override = false;  // RunTemporalAA: the post phase's target for the same surface
+  bool ScenePhase() const {
+    return taa.active && taa.scene_scale != rs && current_command <= taa.resolve_command && !post_phase_override;
   }
 
   // A draw into the 3D scene: depth tested into the full-width scene depth at EDRAM 0.
@@ -3647,8 +3669,11 @@ struct Backend::Impl {
         REXLOG_INFO("[native] depth target base {:03X} pitch {} msaa {} float24 {}", base, pitch, msaa, format);
       format = 0;
     }
+    // MetalFX upscaling presets: the scene phase of the frame (up to its last HDR resolve) draws
+    // into targets of its own, at the preset's scale; after it, the usual ones.
+    const bool scene_phase = ScenePhase() && !msaa && pitch >= 1280;
     uint64_t key = uint64_t(base) | uint64_t(format) << 12 | uint64_t(depth) << 16 | uint64_t(pitch) << 17 |
-                   uint64_t(msaa) << 31;
+                   uint64_t(msaa) << 31 | uint64_t(scene_phase) << 40;
     auto& t = targets[key];
     if (t.texture && t.height >= height) return &t;
     // The guest never states a surface height. GTA V renders its 720p targets with predicated
@@ -3686,7 +3711,7 @@ struct Backend::Impl {
     t.height = height;
     t.msaa = msaa;
     t.depth = depth;
-    t.scale = rs != 1.0f && !msaa && pitch >= 1280 ? rs : 1.0f;
+    t.scale = scene_phase ? taa.scene_scale : rs != 1.0f && !msaa && pitch >= 1280 ? rs : 1.0f;
     RenderMultisampling ms(SampleCount(msaa));
     const uint32_t tw = Sz(t.width, t.scale), th = Sz(t.height, t.scale);
     t.texture = device->createTexture(depth ? RenderTextureDesc::DepthTarget(tw, th, t.format, ms)
@@ -7307,7 +7332,8 @@ struct Backend::Impl {
       src = Target(c.base, uint32_t(c.format), false, surface.pitch, surface.msaa, dh);
       FlushClears(list, src);
       static const bool taa_skip = [] { const char* e = std::getenv("GTAV_TAA_DEBUG"); return e && std::atoi(e) == 5; }();
-      if (taa.active && current_command == taa.resolve_command && !taa_skip) RunTemporalAA(list, r, src);
+      if (taa.active && current_command == taa.resolve_command && !taa_skip)
+        src = RunTemporalAA(list, r, src, c.base, uint32_t(c.format), surface.pitch, dh);
     } else {
       auto d = regs::Depth(r);
       src = Target(d.base, d.float24, true, surface.pitch, surface.msaa, dh);
@@ -7745,7 +7771,10 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
   // MetalFX anti-aliasing: this frame's jitter (Halton 2,3 over 8 frames) and the resolve it runs at,
   // the frame's last colour resolve of a 1280x720 16_16_16_16 copy (the HDR scene the
   // post-processing reads).
-  s.taa.active = g_metal && REXCVAR_GET(gtav_native_metalfx_aa) && !s.taa.failed;
+  static constexpr float kTaaScale[5] = {1.0f, 1.0f, 0.8f, 0.6f, 0.5f};
+  const int32_t taa_preset = std::clamp(REXCVAR_GET(gtav_native_metalfx_aa), 0, 4);
+  s.taa.active = g_metal && taa_preset > 0 && !s.taa.failed;
+  s.taa.scene_scale = s.taa.active ? kTaaScale[taa_preset] * s.rs : s.rs;
   s.taa.camera = false;
   s.taa.resolve_command = ~size_t(0);
   if (s.taa.active) {
@@ -7762,7 +7791,10 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
           regs::Surface(f.At(rc.regs)).pitch == 1280)
         s.taa.resolve_command = ci;
     }
-    if (s.taa.resolve_command == ~size_t(0)) s.taa.active = false;  // no scene this frame (menus, loading)
+    if (s.taa.resolve_command == ~size_t(0)) {
+      s.taa.active = false;  // no scene this frame (menus, loading)
+      s.taa.scene_scale = s.rs;
+    }
   }
   const double setup_ms = ms_since(exec_start);
   const auto loop_start = SlowClock::now();
