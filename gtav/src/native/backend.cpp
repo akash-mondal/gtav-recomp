@@ -276,7 +276,11 @@ REXCVAR_DEFINE_BOOL(gtav_native_resolve_discard, true, "GTAV",
                     "Native renderer: resolve copies over a whole destination do not load its old contents");
 REXCVAR_DEFINE_BOOL(gtav_native_defer_clears, true, "GTAV",
                     "Native renderer: apply resolve clears in the target's next render pass instead of a pass of their own");
-REXCVAR_DEFINE_BOOL(gtav_native_fetch_resolves, true, "GTAV",
+// Off by default: the in-pass resolves left the luminance chain behind the exposure with wrong values
+// on most frames (measured: the average luminance read back 0.03-0.11 and pulsing in a 9-frame cycle,
+// against a steady 0.30 with copies), so the picture was ~2.7x too bright and flashed about three
+// times a second at 30 fps.
+REXCVAR_DEFINE_BOOL(gtav_native_fetch_resolves, false, "GTAV",
                     "Native renderer: in-pass colour resolves when available (macOS; GTAV_NATIVE_FETCH_RESOLVE=0 at start: off)");
 REXCVAR_DEFINE_INT32(gtav_native_fetch_debug, 0, "GTAV",
                      "Diagnostic: in-pass resolves store 1 magenta, 2 source + red, 3 source with alpha 1, 4 a green clear");
