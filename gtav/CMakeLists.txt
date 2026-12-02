@@ -410,6 +410,12 @@ add_custom_command(
             -T ps_6_0 -E PSAlpha -spirv -fspv-target-env=vulkan1.1 -Vn g_native_alpha_ps
             -Fh ${GTAV_NATIVE_SHADER_DIR}/native_alpha_ps.h ${GTAV_BLIT_HLSL}
     COMMAND ${GTAV_DXC}
+            -T ps_6_0 -E PSAmbientShrink -spirv -fspv-target-env=vulkan1.1 -Vn g_native_ambient_shrink_ps
+            -Fh ${GTAV_NATIVE_SHADER_DIR}/native_ambient_shrink_ps.h ${GTAV_BLIT_HLSL}
+    COMMAND ${GTAV_DXC}
+            -T ps_6_0 -E PSAmbientFill -spirv -fspv-target-env=vulkan1.1 -Vn g_native_ambient_fill_ps
+            -Fh ${GTAV_NATIVE_SHADER_DIR}/native_ambient_fill_ps.h ${GTAV_BLIT_HLSL}
+    COMMAND ${GTAV_DXC}
             -T vs_6_0 -E VSMenu -HV 2021 -spirv -Vn g_native_menu_vs
             -Fh ${GTAV_NATIVE_SHADER_DIR}/native_menu_vs.h ${GTAV_MENU_HLSL}
     COMMAND ${GTAV_DXC}
@@ -422,6 +428,8 @@ add_custom_command(
     COMMAND ${CMAKE_COMMAND} -E echo "#include \"native_digits_ps.h\"" >> ${GTAV_NATIVE_SHADER_DIR}/native_blit_shaders.h
     COMMAND ${CMAKE_COMMAND} -E echo "#include \"native_diag_flat_ps.h\"" >> ${GTAV_NATIVE_SHADER_DIR}/native_blit_shaders.h
     COMMAND ${CMAKE_COMMAND} -E echo "#include \"native_alpha_ps.h\"" >> ${GTAV_NATIVE_SHADER_DIR}/native_blit_shaders.h
+    COMMAND ${CMAKE_COMMAND} -E echo "#include \"native_ambient_shrink_ps.h\"" >> ${GTAV_NATIVE_SHADER_DIR}/native_blit_shaders.h
+    COMMAND ${CMAKE_COMMAND} -E echo "#include \"native_ambient_fill_ps.h\"" >> ${GTAV_NATIVE_SHADER_DIR}/native_blit_shaders.h
     COMMAND ${CMAKE_COMMAND} -E echo "#include \"native_resolve_memory_cs.h\"" >> ${GTAV_NATIVE_SHADER_DIR}/native_blit_shaders.h
     COMMAND ${CMAKE_COMMAND} -E echo "#include \"native_rectlist_gs.h\"" >> ${GTAV_NATIVE_SHADER_DIR}/native_blit_shaders.h
     COMMAND ${CMAKE_COMMAND} -E echo "#include \"native_depth_ps.h\"" >> ${GTAV_NATIVE_SHADER_DIR}/native_blit_shaders.h

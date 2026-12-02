@@ -133,3 +133,40 @@ float4 PSAlpha(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
     float a = g_Textures[g_Push.TextureIndex].SampleLevel(g_Samplers[g_Push.SamplerIndex], uv, 0).a;
     return float4(a, a, a, 1.0);
 }
+
+// Ambient bars (--gtav_native_ambient_bars): the bars around the 16:9 picture on a screen of another
+// shape are filled with a blurred, darkened copy of the frame, as video players do. The frame is first
+// shrunk into a tiny target (each texel averages 8x8 taps over its area), which the fill pass then
+// stretches over the whole screen: the bilinear upscale of so few texels is the blur.
+float4 PSAmbientShrink(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
+    float2 texel = 1.0 / float2(g_Push.SourceMinusDest);  // the shrunken target's size
+    float3 sum = 0.0;
+    for (int y = 0; y < 8; y++)
+        for (int x = 0; x < 8; x++)
+            sum += g_Textures[g_Push.TextureIndex].SampleLevel(g_Samplers[g_Push.SamplerIndex],
+                                                               uv + (float2(x, y) - 3.5) / 8.0 * texel, 0).rgb;
+    return float4(sum / 64.0, 1.0);
+}
+
+// SourceMinusDest: the screen's size; Scale: brightness. The shrunken frame covers the screen with its
+// own 16:9 shape kept (cropped along the screen's longer side), whatever the screen's aspect ratio. A
+// 3x3 tent over neighbouring texels hides the texel grid of the upscale.
+float4 PSAmbientFill(float4 position : SV_Position) : SV_Target {
+    float2 screen = float2(g_Push.SourceMinusDest);
+    float2 uv = position.xy / screen;
+    float k = (screen.x / screen.y) / (16.0 / 9.0);
+    if (k > 1.0) uv.y = 0.5 + (uv.y - 0.5) / k;
+    else uv.x = 0.5 + (uv.x - 0.5) * k;
+    float2 size;
+    g_Textures[g_Push.TextureIndex].GetDimensions(size.x, size.y);
+    float3 sum = 0.0;
+    float weight = 0.0;
+    for (int y = -1; y <= 1; y++)
+        for (int x = -1; x <= 1; x++) {
+            float w = (2.0 - abs(float(x))) * (2.0 - abs(float(y)));
+            sum += w * g_Textures[g_Push.TextureIndex].SampleLevel(g_Samplers[g_Push.SamplerIndex],
+                                                                   uv + float2(x, y) * 0.5 / size, 0).rgb;
+            weight += w;
+        }
+    return float4(sum / weight * g_Push.Scale, 1.0);
+}

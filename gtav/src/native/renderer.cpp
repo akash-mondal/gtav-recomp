@@ -105,6 +105,11 @@ REXCVAR_DEFINE_BOOL(gtav_native_replay, false, "GTAV",
 REXCVAR_DEFINE_BOOL(gtav_native_fps, false, "GTAV", "Native renderer: on-screen frames-per-second counter");
 REXCVAR_DEFINE_BOOL(gtav_fullscreen, false, "GTAV",
                     "Native renderer: borderless fullscreen window (F11 or Alt+Enter toggles; saved by the Esc menu)");
+REXCVAR_DEFINE_BOOL(gtav_native_ambient_bars, true, "GTAV",
+                    "Phones: fill the bars around the 16:9 picture with a blurred, darkened copy of the frame "
+                    "(false: black bars)");
+REXCVAR_DEFINE_INT32(gtav_native_ambient_brightness, 45, "GTAV",
+                     "Phones: brightness of the --gtav_native_ambient_bars fill, in percent of the frame's");
 REXCVAR_DEFINE_BOOL(gtav_native_hidden, false, "GTAV",
                     "Native renderer: keep every game window hidden (unattended test runs)");
 REXCVAR_DEFINE_STRING(gtav_native_device, "NVIDIA", "GTAV",
@@ -1602,11 +1607,24 @@ class Renderer {
     if (key_replay_.exchange(false)) WriteReplay(frame.index);
     if (front) {
 #if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IPHONE)
-      // Phone screens are wider than 16:9: keep the game's aspect ratio with black bars.
+      // Phone screens are not 16:9: keep the game's aspect ratio, with bars on the longer side
+      // filled by a blurred copy of the frame (--gtav_native_ambient_bars) or black.
       {
         float fw = float(w), fh = float(h), vw = fw, vh = fh;
         if (fw * 9.0f > fh * 16.0f) vw = fh * 16.0f / 9.0f; else vh = fw * 9.0f / 16.0f;
-        list_->clearColor(0, plume::RenderColor(0.0f, 0.0f, 0.0f, 1.0f));
+        const bool bars = vw < fw - 1.0f || vh < fh - 1.0f;
+        const uint32_t ambient = bars && backend_ok_ && REXCVAR_GET(gtav_native_ambient_bars)
+                                     ? backend_.AmbientShrink(list_, front_descriptor)
+                                     : 0;
+        if (ambient) {
+          list_->setFramebuffer(framebuffers_[image].get());
+          list_->setViewports(plume::RenderViewport(0, 0, fw, fh));
+          list_->setScissors(plume::RenderRect(0, 0, int32_t(w), int32_t(h)));
+          backend_.AmbientFill(list_, ambient, w, h, float(REXCVAR_GET(gtav_native_ambient_brightness)) / 100.0f,
+                               kSwapchainFormat);
+        } else {
+          list_->clearColor(0, plume::RenderColor(0.0f, 0.0f, 0.0f, 1.0f));
+        }
         list_->setViewports(plume::RenderViewport((fw - vw) * 0.5f, (fh - vh) * 0.5f, vw, vh));
       }
 #endif

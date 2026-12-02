@@ -89,6 +89,13 @@ class Backend {
   // Draws `descriptor` (a 2D texture in the heap) over the bound framebuffer.
   void Blit(plume::RenderCommandList* list, uint32_t descriptor, plume::RenderFormat target_format);
 
+  // Ambient bars: shrinks `descriptor` into a tiny target of the backend's (binding its framebuffer:
+  // the caller binds its own again) and returns that target's descriptor, 0 when unavailable;
+  // AmbientFill then stretches it, blurred and darkened, over the bound framebuffer (w x h).
+  uint32_t AmbientShrink(plume::RenderCommandList* list, uint32_t descriptor);
+  void AmbientFill(plume::RenderCommandList* list, uint32_t descriptor, uint32_t w, uint32_t h, float brightness,
+                   plume::RenderFormat target_format);
+
   // Draws `value` as an on-screen counter with its top-left corner at (x, y).
   void DrawCounter(plume::RenderCommandList* list, uint32_t value, int32_t x, int32_t y, uint32_t scale,
                    plume::RenderFormat target_format);
