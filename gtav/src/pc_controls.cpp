@@ -100,6 +100,9 @@ int g_drivetest = 0;
 std::chrono::steady_clock::time_point g_drivetest_at{};
 bool g_drive_here = false;
 float g_drive_pos[4] = {};  // x, y, z, heading of the car
+// "sky": the player (or the vehicle they are in) held still high above the map (horizon checks).
+uint32_t g_sky_entity = 0;
+float g_sky_pos[3] = {}, g_sky_return[3] = {};
 constexpr float kDriveX = -1336.0f, kDriveY = -3044.0f, kDriveZ = 13.9f, kDriveHeading = 150.0f;
 
 using rex::input::mnk::InputContext;
@@ -163,6 +166,17 @@ void CallVector(PPCContext& ctx, uint8_t* base, Handler fn, std::initializer_lis
   for (int k = 0; k < 3; ++k) out[k] = Load32(base, result + 4 * k);
   ctx = saved;
 }
+
+// A handler gtav_game doesn't export, by guest address: from the recompiled code's function
+// table (after the image, 8 bytes per 4-byte instruction, as REX_LOOKUP_FUNC in gtav_pch.h).
+Handler At(uint8_t* base, uint32_t address) {
+  constexpr uint64_t kTable = 0x82000000ull + 0x1F50000ull, kCodeBase = 0x82210000ull;
+  return *reinterpret_cast<Handler*>(base + kTable + (address - kCodeBase) * 2);
+}
+constexpr uint32_t kSetEntityVelocity = 0x82C9C2A0;    // SET_ENTITY_VELOCITY(entity, x, y, z)
+constexpr uint32_t kSetEntityHasGravity = 0x82C9C2B0;  // SET_ENTITY_HAS_GRAVITY(entity, on)
+constexpr uint32_t kSetEntityInvincible = 0x82C9C088;  // SET_ENTITY_INVINCIBLE(entity, on)
+constexpr uint32_t kSetPedCanRagdoll = 0x82D0F398;     // SET_PED_CAN_RAGDOLL(ped, on)
 
 // A script name for the next Call: written into the same scratch area, past Call's own use.
 uint32_t ScratchString(PPCContext& ctx, uint8_t* base, const std::string& text) {
@@ -495,6 +509,42 @@ REX_HOOK_RAW(sub_82CE9CA8) {
             g_drivetest_at = now + std::chrono::seconds(8);
             REXLOG_INFO("[controls] drivetest: teleported, loading");
           }
+          // "sky [height]": the player, or the vehicle they are in, held that high (default 750)
+          // above where they are, gravity off and invincible. "sky off": back down where they were.
+          if (cmd == "sky") {
+            const auto F = [](float f) { return std::bit_cast<uint32_t>(f); };
+            const uint32_t vehicle = Call(ctx, base, sub_82D0C510, {ped, 0});
+            const uint32_t entity = g_sky_entity ? g_sky_entity : vehicle ? vehicle : ped;
+            bool continue_sky = true;
+            if (arg == "off") {
+              if (g_sky_entity) {
+                Call(ctx, base, At(base, kSetEntityHasGravity), {entity, 1});
+                Call(ctx, base, sub_82C9C000, {entity, F(g_sky_return[0]), F(g_sky_return[1]), F(g_sky_return[2]), 0, 0, 0});
+                Call(ctx, base, At(base, kSetEntityInvincible), {entity, 0});
+                if (entity == ped) Call(ctx, base, At(base, kSetPedCanRagdoll), {ped, 1});
+              }
+              g_sky_entity = 0;
+            } else {
+              uint32_t xyz[3];
+              CallVector(ctx, base, sub_82C9ADD8, {entity, 1}, xyz);
+              if (!g_sky_entity && !xyz[0] && !xyz[1]) {  // still loading: no position yet (0, 0)
+                REXLOG_INFO("[controls] debug sky: the player has no position yet");
+                continue_sky = false;
+              }
+              if (continue_sky && !g_sky_entity)
+                for (int k = 0; k < 3; ++k) g_sky_return[k] = std::bit_cast<float>(xyz[k]);
+              if (continue_sky) {
+                g_sky_pos[0] = g_sky_return[0], g_sky_pos[1] = g_sky_return[1];
+                g_sky_pos[2] = arg.empty() ? 750.0f : std::strtof(arg.c_str(), nullptr);
+                Call(ctx, base, At(base, kSetEntityInvincible), {entity, 1});
+                Call(ctx, base, At(base, kSetEntityHasGravity), {entity, 0});
+                if (entity == ped) Call(ctx, base, At(base, kSetPedCanRagdoll), {ped, 0});
+                g_sky_entity = entity;
+              }
+            }
+            REXLOG_INFO("[controls] debug sky: entity {:08X} at {:.1f} {:.1f} {:.1f}", g_sky_entity, g_sky_pos[0],
+                        g_sky_pos[1], g_sky_entity ? g_sky_pos[2] : g_sky_return[2]);
+          }
           if (cmd == "car") {  // the nearest vehicle, driver's seat
             uint32_t xyz[3];
             CallVector(ctx, base, sub_82C9ADD8, {ped, 1}, xyz);
@@ -509,6 +559,11 @@ REX_HOOK_RAW(sub_82CE9CA8) {
           }
         }
       }
+    }
+    if (g_sky_entity) {  // placed again every call (at most 30 ms apart): it can't drift or fall
+      const auto F = [](float f) { return std::bit_cast<uint32_t>(f); };
+      Call(ctx, base, sub_82C9C000, {g_sky_entity, F(g_sky_pos[0]), F(g_sky_pos[1]), F(g_sky_pos[2]), 0, 0, 0});
+      Call(ctx, base, At(base, kSetEntityVelocity), {g_sky_entity, 0, 0, 0});
     }
     if (g_drivetest == 1 && now >= g_drivetest_at) {
       const auto F = [](float f) { return std::bit_cast<uint32_t>(f); };
