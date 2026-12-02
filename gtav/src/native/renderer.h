@@ -26,4 +26,7 @@ void NoteGuestSwap(uint64_t frame_index);
 // the capture side reuses packets instead of regrowing a multi-MB arena every frame.
 FramePacket TakeSpare();
 
+// Writes the last frames kept by --gtav_native_replay to logs/replay (F8 or `; phones: a four-finger tap).
+void RequestReplay();
+
 }  // namespace gtav::native

@@ -545,6 +545,16 @@ REX_HOOK_RAW(sub_82CE9CA8) {
             REXLOG_INFO("[controls] debug sky: entity {:08X} at {:.1f} {:.1f} {:.1f}", g_sky_entity, g_sky_pos[0],
                         g_sky_pos[1], g_sky_entity ? g_sky_pos[2] : g_sky_return[2]);
           }
+          // "tp <x> <y> <z>": the player, or the vehicle they are in, to that spot (water tests).
+          if (cmd == "tp") {
+            const auto F = [](float f) { return std::bit_cast<uint32_t>(f); };
+            float x = 0, y = 0, z = 0;
+            if (std::sscanf((arg + rest).c_str(), "%f %f %f", &x, &y, &z) == 3) {
+              const uint32_t vehicle = Call(ctx, base, sub_82D0C510, {ped, 0});
+              Call(ctx, base, sub_82C9C000, {vehicle ? vehicle : ped, F(x), F(y), F(z), 0, 0, 0});
+              REXLOG_INFO("[controls] debug tp: {} to {:.1f} {:.1f} {:.1f}", vehicle ? "vehicle" : "player", x, y, z);
+            }
+          }
           if (cmd == "car") {  // the nearest vehicle, driver's seat
             uint32_t xyz[3];
             CallVector(ctx, base, sub_82C9ADD8, {ped, 1}, xyz);

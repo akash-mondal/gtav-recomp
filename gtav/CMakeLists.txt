@@ -85,6 +85,7 @@ set(GTAV_SOURCES
     src/native/textures.cpp
     src/native/write_watch.cpp
     src/native/shader_compiler.cpp
+    src/native/metal_shaders.cpp
     src/native/touch_controls.cpp
 )
 
@@ -338,6 +339,53 @@ if(GTAV_NATIVE_VALIDATION)
     target_compile_definitions(plume PRIVATE VULKAN_VALIDATION_LAYER_ENABLED)
 endif()
 target_link_libraries(gtav PRIVATE plume)
+
+# Apple: the native renderer can run on Plume's Metal backend (--gtav_native_api=metal). Its
+# shaders are the SPIR-V ones translated to MSL by SPIRV-Cross when they load (metal_shaders.cpp).
+# GTAV_SPIRV_CROSS_DIR: a local SPIRV-Cross checkout; otherwise the tag Plume uses is fetched.
+if(APPLE)
+    set(GTAV_SPIRV_CROSS_DIR "" CACHE PATH "SPIRV-Cross source tree (empty: fetch it)")
+    set(SPIRV_CROSS_STATIC ON CACHE BOOL "" FORCE)
+    set(SPIRV_CROSS_SHARED OFF CACHE BOOL "" FORCE)
+    set(SPIRV_CROSS_CLI OFF CACHE BOOL "" FORCE)
+    set(SPIRV_CROSS_ENABLE_TESTS OFF CACHE BOOL "" FORCE)
+    set(SPIRV_CROSS_ENABLE_GLSL ON CACHE BOOL "" FORCE)
+    set(SPIRV_CROSS_ENABLE_MSL ON CACHE BOOL "" FORCE)
+    set(SPIRV_CROSS_ENABLE_HLSL OFF CACHE BOOL "" FORCE)
+    set(SPIRV_CROSS_ENABLE_CPP OFF CACHE BOOL "" FORCE)
+    set(SPIRV_CROSS_ENABLE_REFLECT OFF CACHE BOOL "" FORCE)
+    set(SPIRV_CROSS_ENABLE_UTIL OFF CACHE BOOL "" FORCE)
+    set(SPIRV_CROSS_ENABLE_C_API OFF CACHE BOOL "" FORCE)
+    set(SPIRV_CROSS_SKIP_INSTALL ON CACHE BOOL "" FORCE)
+    if(GTAV_SPIRV_CROSS_DIR)
+        add_subdirectory(${GTAV_SPIRV_CROSS_DIR} ${CMAKE_BINARY_DIR}/spirv-cross EXCLUDE_FROM_ALL)
+    else()
+        include(FetchContent)
+        FetchContent_Declare(spirv_cross GIT_REPOSITORY https://github.com/KhronosGroup/SPIRV-Cross.git
+                             GIT_TAG vulkan-sdk-1.4.335.0 GIT_SHALLOW TRUE)
+        FetchContent_MakeAvailable(spirv_cross)
+    endif()
+    foreach(t spirv-cross-core spirv-cross-glsl spirv-cross-msl)
+        set_target_properties(${t} PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    endforeach()
+    target_link_libraries(gtav PRIVATE spirv-cross-msl spirv-cross-glsl spirv-cross-core)
+    # MetalFX (metalfx.mm), Objective-C++ against the SDK's own headers.
+    enable_language(OBJCXX)
+    target_sources(gtav PRIVATE src/native/metalfx.mm)
+    set_source_files_properties(src/native/metalfx.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+    target_link_libraries(gtav PRIVATE "-framework Metal" "-framework MetalFX" "-framework Foundation")
+    # gtav_msl / gtav_msl_ios (macOS builds): the same translation on the command line, for the
+    # precompiled metallibs (tools/metal/make_metallibs.sh).
+    if(NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
+        foreach(tool gtav_msl gtav_msl_ios)
+            add_executable(${tool} EXCLUDE_FROM_ALL ../tools/metal/gtav_msl.cpp src/native/metal_shaders.cpp)
+            target_compile_definitions(${tool} PRIVATE GTAV_MSL_TOOL)
+            target_include_directories(${tool} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../thirdparty/plume)
+            target_link_libraries(${tool} PRIVATE spirv-cross-msl spirv-cross-glsl spirv-cross-core)
+        endforeach()
+        target_compile_definitions(gtav_msl_ios PRIVATE GTAV_MSL_IOS)
+    endif()
+endif()
 
 # The texture decoder uses the SDK's Xenos texture helpers (TextureInfo, tiling), which live in
 # the xenos GPU plugin library.

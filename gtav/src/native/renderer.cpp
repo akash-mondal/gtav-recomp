@@ -48,6 +48,7 @@
 #include <string>
 #include <thread>
 
+#include "metal_shaders.h"
 #include "thread_name.h"
 #include <vector>
 #if defined(__APPLE__)
@@ -110,8 +111,14 @@ REXCVAR_DEFINE_BOOL(gtav_native_ambient_bars, true, "GTAV",
                     "(false: black bars)");
 REXCVAR_DEFINE_INT32(gtav_native_ambient_brightness, 45, "GTAV",
                      "Phones: brightness of the --gtav_native_ambient_bars fill, in percent of the frame's");
+REXCVAR_DEFINE_BOOL(gtav_native_metalfx, true, "GTAV",
+                    "Metal (--gtav_native_api=metal): upscale the picture to the screen with MetalFX's spatial "
+                    "scaler instead of a bilinear stretch (up to 2x the rendered size)");
 REXCVAR_DEFINE_BOOL(gtav_native_hidden, false, "GTAV",
                     "Native renderer: keep every game window hidden (unattended test runs)");
+REXCVAR_DEFINE_STRING(gtav_native_api, "vulkan", "GTAV",
+                      "Native renderer's graphics API: vulkan, or metal (Apple: Plume's Metal backend in place "
+                      "of MoltenVK)");
 REXCVAR_DEFINE_STRING(gtav_native_device, "NVIDIA", "GTAV",
                       "Substring of the Vulkan device name the native renderer prefers");
 REXCVAR_DEFINE_STRING(gtav_native_spirv_dir, "", "GTAV",
@@ -119,6 +126,9 @@ REXCVAR_DEFINE_STRING(gtav_native_spirv_dir, "", "GTAV",
 
 namespace plume {
 std::unique_ptr<RenderInterface> CreateVulkanInterface();  // SDL3 build: window comes later
+#ifdef __APPLE__
+std::unique_ptr<RenderInterface> CreateMetalInterface();
+#endif
 void SetVulkanPipelineCacheData(std::vector<uint8_t> data);  // plume-gtav.patch
 std::vector<uint8_t> GetVulkanPipelineCacheData(RenderDevice* device);
 extern std::atomic<uint32_t> g_statRenderPasses, g_statBarriers;  // plume-gtav.patch
@@ -219,6 +229,8 @@ constexpr plume::RenderFormat kSwapchainFormat = plume::RenderFormat::B8G8R8A8_U
 
 class Renderer {
  public:
+  static inline std::atomic<bool> key_replay_{false};  // F8, RequestReplay
+
   // The command processor only fakes the GPU (--gtav_native=on): it finishes a frame long before
   // this renderer replays it, and the fences after its swap tell the game that frame's memory is
   // free, so the game streams new textures and vertex data over memory a queued frame still has
@@ -828,7 +840,10 @@ class Renderer {
                 const bool forwarded_copy = false;  // one window on the phones: nothing is forwarded
 #endif
                 if (e->type == SDL_EVENT_KEY_DOWN && !e->key.repeat && !forwarded_copy) {
-                  if (e->key.scancode == SDL_SCANCODE_F8) key_replay_ = true;
+                  // F8, or ` (the key left of 1: F8 needs Fn on Mac keyboards), which also dumps the
+                  // frame's render targets (F9) with the replay.
+                  if (e->key.scancode == SDL_SCANCODE_F8 || e->key.scancode == SDL_SCANCODE_GRAVE) key_replay_ = true;
+                  if (e->key.scancode == SDL_SCANCODE_GRAVE) key_dump_ = true;
                   if (e->key.scancode == SDL_SCANCODE_F9 || e->key.scancode == SDL_SCANCODE_N) key_dump_ = true;
                   // M as well: no fn key needed on Mac laptops, and no pad button uses it (mnk_mode).
                   if (e->key.scancode == SDL_SCANCODE_F10 || e->key.scancode == SDL_SCANCODE_M) key_shot_ = true;
@@ -861,9 +876,16 @@ class Renderer {
       return false;
     }
 #endif
-    interface_ = plume::CreateVulkanInterface();
+#ifdef __APPLE__
+    if (REXCVAR_GET(gtav_native_api) == "metal") {
+      g_metal = true;
+      plume::g_colorInputAttachments = false;  // a Vulkan feature (in-pass resolves are off by default)
+      interface_ = plume::CreateMetalInterface();
+    } else
+#endif
+      interface_ = plume::CreateVulkanInterface();
     if (!interface_) {
-      REXLOG_ERROR("[native] Plume Vulkan interface creation failed");
+      REXLOG_ERROR("[native] Plume {} interface creation failed", g_metal ? "Metal" : "Vulkan");
       return false;
     }
     std::string preferred;
@@ -1000,6 +1022,7 @@ class Renderer {
       return;
     }
 #endif
+    if (g_metal) return;  // Metal keeps its own shader cache
     std::vector<uint8_t> data;
     if (FILE* f = std::fopen(PipelineCachePath().string().c_str(), "rb")) {
       std::fseek(f, 0, SEEK_END);
@@ -1013,6 +1036,7 @@ class Renderer {
   }
 
   void MaybeSavePipelineCache(uint32_t new_pipelines) {
+    if (g_metal) return;
     pipelines_since_save_ += new_pipelines;
     auto now = std::chrono::steady_clock::now();
     if (!pipelines_since_save_ || now - last_cache_save_ < std::chrono::seconds(20)) return;
@@ -1209,6 +1233,7 @@ class Renderer {
     }
     std::string dir = fmt::format("{}/{:06}", LogPath("replay"), now);
     REXLOG_INFO("[native] F8: writing the last {} frames to {}", replay_.size(), dir);
+    menu::SetNotice(fmt::format("Replay saved: the last {} frames", replay_.size()), 3.0);
     std::thread([frames = std::move(replay_), dir] {
       std::error_code ec;
       std::filesystem::create_directories(dir, ec);
@@ -1598,14 +1623,30 @@ class Renderer {
       if (backend_ok_) {
         auto st = backend_.LastStats();
         flick_stats_[slot] = fmt::format("{} draws, {} skipped, {} read after a rewrite, {} new pipelines, "
-                                         "{} texture uploads",
-                                         st.draws, st.skipped, st.rewritten, st.pipelines_created, st.textures);
+                                         "{} texture uploads{}{}",
+                                         st.draws, st.skipped, st.rewritten, st.pipelines_created, st.textures,
+                                         backend_.SlowReport().empty() ? "" : "; slow: ", backend_.SlowReport());
       }
       if (backend_ok_ && REXCVAR_GET(gtav_native_flicker_catch)) flick_notes_[slot] = backend_.LastNotes();
       FlickerCapture(slot, frame.index, front_descriptor, w, h);
     }
     if (key_replay_.exchange(false)) WriteReplay(frame.index);
     if (front) {
+      // Metal: MetalFX upscales the frame to the size it is shown at (up to 2x; the blit stretches
+      // what is left), then that is presented in its place.
+      uint32_t present_descriptor = front_descriptor;
+      if (g_metal && backend_ok_ && REXCVAR_GET(gtav_native_metalfx)) {
+        float sw = float(w), sh = float(h);
+#if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IPHONE)
+        if (sw * 9.0f > sh * 16.0f) sw = sh * 16.0f / 9.0f; else sh = sw * 9.0f / 16.0f;
+#endif
+        if (uint32_t d = backend_.MetalFxUpscale(list_, front, uint32_t(sw), uint32_t(sh))) {
+          present_descriptor = d;
+          list_->setFramebuffer(framebuffers_[image].get());
+          list_->setViewports(plume::RenderViewport(0, 0, float(w), float(h)));
+          list_->setScissors(plume::RenderRect(0, 0, int32_t(w), int32_t(h)));
+        }
+      }
 #if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IPHONE)
       // Phone screens are not 16:9: keep the game's aspect ratio, with bars on the longer side
       // filled by a blurred copy of the frame (--gtav_native_ambient_bars) or black.
@@ -1614,7 +1655,7 @@ class Renderer {
         if (fw * 9.0f > fh * 16.0f) vw = fh * 16.0f / 9.0f; else vh = fw * 9.0f / 16.0f;
         const bool bars = vw < fw - 1.0f || vh < fh - 1.0f;
         const uint32_t ambient = bars && backend_ok_ && REXCVAR_GET(gtav_native_ambient_bars)
-                                     ? backend_.AmbientShrink(list_, front_descriptor)
+                                     ? backend_.AmbientShrink(list_, present_descriptor)
                                      : 0;
         if (ambient) {
           list_->setFramebuffer(framebuffers_[image].get());
@@ -1628,7 +1669,7 @@ class Renderer {
         list_->setViewports(plume::RenderViewport((fw - vw) * 0.5f, (fh - vh) * 0.5f, vw, vh));
       }
 #endif
-      backend_.Blit(list_, front_descriptor, kSwapchainFormat);
+      backend_.Blit(list_, present_descriptor, kSwapchainFormat);
 #if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IPHONE)
       list_->setViewports(plume::RenderViewport(0, 0, float(w), float(h)));
 #endif
@@ -1689,6 +1730,8 @@ class Renderer {
     // (the warm-up's compiles count too: after an install the cache was otherwise saved only once
     // the frame itself had compiled something)
     if (backend_ok_) MaybeSavePipelineCache(backend_.LastStats().pipelines_created + backend_.TakeWarmCompiled());
+    if (backend_ok_ && !backend_.SlowReport().empty())
+      REXLOG_INFO("[native] slow record at guest frame {}: {}", frame.index, backend_.SlowReport());
     if (interval > kHitchMs && backend_ok_) {
       auto st = backend_.LastStats();
       REXLOG_INFO("[native] hitch {:.1f} ms at guest frame {}: record {:.1f} ms, wait {:.1f} ms, {} new pipelines, "
@@ -2016,7 +2059,6 @@ class Renderer {
   }
 
   static inline std::atomic<bool> key_dump_{false}, key_shot_{false};  // F9 / F10 (window thread)
-  static inline std::atomic<bool> key_replay_{false};                   // F8
   std::string readback_restore_;  // readback_resolve to restore after a shadow-mode F9 dump
   uint64_t readback_restore_at_ = 0;
   uint64_t native_dump_at_ = 0;  // guest frame to dump (F9; delayed in shadow mode)
@@ -2142,7 +2184,11 @@ class Renderer {
     std::vector<uint8_t> rgb;
     std::string stats;
   };
-  static constexpr size_t kReplayFrames = 90;
+#if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IPHONE)
+  static constexpr size_t kReplayFrames = 45;  // 2.7 MB each: 1.5 s at 30 fps within a phone's memory
+#else
+  static constexpr size_t kReplayFrames = 150;  // 5 s at 30 fps (2.7 MB each)
+#endif
   std::deque<ReplayFrame> replay_;
   plume::RenderTexture* swap_target_ = nullptr;
   uint32_t swap_image_ = 0;
@@ -2170,6 +2216,8 @@ void Submit(FramePacket&& frame) { g_renderer.Submit(std::move(frame)); }
 void NoteGuestSwap(uint64_t frame_index) { g_renderer.NoteGuestSwap(frame_index); }
 
 FramePacket TakeSpare() { return g_renderer.TakeSpare(); }
+
+void RequestReplay() { Renderer::key_replay_ = true; }
 
 }  // namespace gtav::native
 

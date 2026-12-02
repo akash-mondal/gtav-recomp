@@ -82,17 +82,421 @@ index 1384fe9..3ff79fe 100644
  #import <AppKit/AppKit.h>
  #import <Foundation/Foundation.h>
  #import <IOKit/IOKitLib.h>
-@@ -176,3 +249,5 @@ namespace plume {
+@@ -176,3 +249,5 @@ CGFloat getScaleFactor(NSWindow *nsWindow) {
          }
      }
  }
 +
 +#endif  // TARGET_OS_IPHONE
+diff --git a/plume_metal.cpp b/plume_metal.cpp
+index d89f793..3b1cdb4 100644
+--- a/plume_metal.cpp
++++ b/plume_metal.cpp
+@@ -1093,7 +1093,9 @@ namespace plume {
+             MTL::ArgumentDescriptor *argumentDesc = MTL::ArgumentDescriptor::alloc()->init();
+             argumentDesc->setDataType(mapDataType(lastRange.type));
+             argumentDesc->setIndex(lastRange.binding);
+-            argumentDesc->setArrayLength(device->capabilities.maxTextureSize);
++            // gtav: the size the set asked for. Fixed at maxTextureSize (16,384), a heap of 32,768
++            // textures was written past the argument buffer's end once that many were cached.
++            argumentDesc->setArrayLength(desc.boundlessRangeSize ? desc.boundlessRangeSize : device->capabilities.maxTextureSize);
+ 
+             if (lastRange.type == RenderDescriptorRangeType::TEXTURE) {
+                 argumentDesc->setTextureType(MTL::TextureType2D);
+@@ -1281,8 +1283,21 @@ namespace plume {
+         const uint32_t mipLevels = std::min(desc.mipLevels, texture->desc.mipLevels - desc.mipSlice);
+         const uint32_t arraySize = std::min(desc.arraySize, texture->desc.arraySize - desc.arrayIndex);
+ 
++        // gtav: Vulkan views a depth-stencil texture's stencil as R8_UINT and its depth as R32_FLOAT;
++        // Metal takes only the stencil view format or the depth format itself.
++        MTL::PixelFormat viewFormat = mapPixelFormat(desc.format);
++        const MTL::PixelFormat parentFormat = texture->mtl->pixelFormat();
++        if (parentFormat == MTL::PixelFormatDepth32Float_Stencil8 || parentFormat == MTL::PixelFormatDepth24Unorm_Stencil8 ||
++            parentFormat == MTL::PixelFormatDepth32Float || parentFormat == MTL::PixelFormatDepth16Unorm) {
++            if (desc.format == RenderFormat::R8_UINT) {
++                viewFormat = parentFormat == MTL::PixelFormatDepth24Unorm_Stencil8 ? MTL::PixelFormatX24_Stencil8 : MTL::PixelFormatX32_Stencil8;
++            } else {
++                viewFormat = parentFormat;
++            }
++        }
++
+         this->texture = texture->mtl->newTextureView(
+-            mapPixelFormat(desc.format),
++            viewFormat,
+             mapTextureViewType(desc.dimension, texture->desc.multisampling.sampleCount, arraySize),
+             { desc.mipSlice, mipLevels },
+             { desc.arrayIndex, arraySize },
+@@ -1342,13 +1357,58 @@ namespace plume {
+         functionName->retain();
+ 
+         NS::Error *error = nullptr;
+-        const dispatch_data_t dispatchData = dispatch_data_create(data, size, dispatch_get_main_queue(), ^{});
++        // gtav: data that is not a metallib ("MTLB") is MSL source, compiled here.
++        if (size < 4 || memcmp(data, "MTLB", 4) != 0) {
++            NS::String *source = NS::String::alloc()->init(const_cast<void *>(data), size, NS::UTF8StringEncoding, false);
++            MTL::CompileOptions *options = MTL::CompileOptions::alloc()->init();
++            options->setLanguageVersion(MTL::LanguageVersion3_0);
++            library = device->mtl->newLibrary(source, options, &error);
++            options->release();
++            source->release();
++            if (library == nullptr) {
++                fprintf(stderr, "MTLDevice newLibraryWithSource: failed with error %s.\n",
++                        error ? error->localizedDescription()->utf8String() : "unknown");
++            } else {
++                readConstantTypes();
++            }
++            return;
++        }
++        // gtav: copied (the default destructor): the caller's buffer may not outlive the library,
++        // which reads its bitcode again when functions and pipelines are made.
++        const dispatch_data_t dispatchData = dispatch_data_create(data, size, nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+         library = device->mtl->newLibrary(dispatchData, &error);
++        dispatch_release(dispatchData);
+ 
+         if (error != nullptr) {
+             fprintf(stderr, "MTLDevice newLibraryWithSource: failed with error %s.\n", error->localizedDescription()->utf8String());
+             return;
+         }
++        // gtav: no entry point name: the library's only function (precompiled metallibs).
++        if (functionName->length() == 0 && library->functionNames()->count() > 0) {
++            functionName->release();
++            functionName = static_cast<NS::String *>(library->functionNames()->object(0));
++            functionName->retain();
++        }
++        readConstantTypes();
++    }
++
++    // gtav: spec constant values are 32 bits for any type; Metal wants each with its declared type.
++    void MetalShader::readConstantTypes() {
++        MTL::Function *function = library->newFunction(functionName);
++        if (function == nullptr) {
++            return;
++        }
++        NS::Dictionary *constants = function->functionConstantsDictionary();
++        NS::Enumerator<NS::Object> *keys = constants->keyEnumerator<NS::Object>();
++        while (NS::Object *key = keys->nextObject()) {
++            const MTL::FunctionConstant *constant = constants->object<MTL::FunctionConstant>(key);
++            const NS::UInteger index = constant->index();
++            if (index >= constantTypes.size()) {
++                constantTypes.resize(index + 1, MTL::DataTypeUInt);
++            }
++            constantTypes[index] = constant->type();
++        }
++        function->release();
+     }
+ 
+     MetalShader::~MetalShader() {
+@@ -1378,7 +1438,8 @@ namespace plume {
+         if (specConstants != nullptr) {
+             for (uint32_t i = 0; i < specConstantsCount; i++) {
+                 const RenderSpecConstant &specConstant = specConstants[i];
+-                values->setConstantValue(&specConstant.value, MTL::DataTypeUInt, specConstant.index);
++                const MTL::DataType type = specConstant.index < constantTypes.size() ? constantTypes[specConstant.index] : MTL::DataTypeUInt;
++                values->setConstantValue(&specConstant.value, type, specConstant.index);
+             }
+         }
+         NS::Error *error = nullptr;
+@@ -1533,6 +1594,9 @@ namespace plume {
+         for (uint32_t i = 0; i < desc.inputElementsCount; i++) {
+             const RenderInputElement &inputElement = desc.inputElements[i];
+             assert(inputElement.slotIndex < MAX_VERTEX_BUFFER_BINDINGS && "Vertex attribute slot index out of range.");
++            if (inputElement.location >= 31) {
++                continue; // gtav: Metal has attributes 0-30 (Vulkan's location 31 is unused by every shader)
++            }
+ 
+             MTL::VertexAttributeDescriptor *attributeDescriptor = vertexDescriptor->attributes()->object(inputElement.location);
+             attributeDescriptor->setOffset(inputElement.alignedByteOffset);
+@@ -2229,6 +2293,46 @@ namespace plume {
+         return uint32_t(results.size());
+     }
+ 
++    // MetalOcclusionQueryPool
++
++    MetalOcclusionQueryPool::MetalOcclusionQueryPool(MetalDevice *device, uint32_t queryCount) {
++        MetalAutoreleasePool releasePool;
++        buffer = device->mtl->newBuffer(uint64_t(queryCount) * kSegments * sizeof(uint64_t), MTL::ResourceStorageModeShared);
++        segmentCounts.resize(queryCount, 0);
++        results.resize(queryCount, 0);
++    }
++
++    MetalOcclusionQueryPool::~MetalOcclusionQueryPool() {
++        MetalAutoreleasePool releasePool;
++        buffer->release();
++    }
++
++    void MetalOcclusionQueryPool::queryResults() {
++        const uint64_t *samples = static_cast<const uint64_t *>(buffer->contents());
++        for (size_t i = 0; i < results.size(); i++) {
++            uint64_t sum = 0;
++            for (uint32_t j = 0; j < segmentCounts[i]; j++) {
++                sum += samples[i * kSegments + j];
++            }
++            results[i] = sum;
++        }
++    }
++
++    const uint64_t *MetalOcclusionQueryPool::getResults() const {
++        return results.data();
++    }
++
++    uint32_t MetalOcclusionQueryPool::getCount() const {
++        return uint32_t(results.size());
++    }
++
++    uint64_t MetalOcclusionQueryPool::nextSegmentOffset(uint32_t queryIndex) {
++        uint32_t &count = segmentCounts[queryIndex];
++        const uint32_t segment = std::min(count, kSegments - 1);
++        count = std::min(count + 1, kSegments);
++        return (uint64_t(queryIndex) * kSegments + segment) * sizeof(uint64_t);
++    }
++
+     // MetalCommandList
+ 
+     MetalCommandList::MetalCommandList(const MetalCommandQueue *queue) {
+@@ -2492,6 +2596,10 @@ namespace plume {
+         assert(activeGraphicsPipelineLayout != nullptr);
+ 
+         MetalAutoreleasePool releasePool;
++        // gtav: a pipeline Metal could not create (its error was printed then) draws nothing.
++        if (activeRenderState == nullptr || activeRenderState->renderPipelineState == nullptr) {
++            return;
++        }
+         checkActiveRenderEncoder();
+         checkForUpdatesInGraphicsState();
+ 
+@@ -2502,6 +2610,9 @@ namespace plume {
+         assert(activeGraphicsPipelineLayout != nullptr);
+ 
+         MetalAutoreleasePool releasePool;
++        if (activeRenderState == nullptr || activeRenderState->renderPipelineState == nullptr) {
++            return; // gtav: as drawInstanced
++        }
+         checkActiveRenderEncoder();
+         checkForUpdatesInGraphicsState();
+ 
+@@ -2765,6 +2876,21 @@ namespace plume {
+         activeRenderEncoder->setDepthBias(0.0f, 0.0f, 0.0f);
+     }
+ 
++    // gtav: a quad clear leaves its own pipeline, depth-stencil state, stencil reference, cull mode,
++    // depth bias and viewport on the encoder. Restoring the cache as it was before made the next
++    // draws with the same state skip setting it again (and run with the clear's).
++    void MetalCommandList::restoreStateAfterClear(const StateCache &previous) {
++        stateCache = previous;
++        stateCache.lastPipelineState = nullptr;
++        stateCache.lastDepthStencilState = nullptr;
++        stateCache.lastStencilReference = ~0u;
++        stateCache.lastCullMode = MTL::CullModeNone;
++        stateCache.lastDepthBias = stateCache.lastDepthBiasClamp = stateCache.lastSlopeScaledDepthBias = 0.0f;
++        stateCache.lastViewports.clear();
++        stateCache.lastScissors.clear();
++        dirtyGraphicsState.setAll();
++    }
++
+     void MetalCommandList::handlePendingClears() {
+         if (!pendingClears.active) {
+             return;
+@@ -2859,8 +2985,7 @@ namespace plume {
+         activeRenderEncoder->popDebugGroup();
+ 
+         // Restore previous state if we had one
+-        stateCache = previousCache;
+-        dirtyGraphicsState.setAll();
++        restoreStateAfterClear(previousCache);
+     }
+ 
+     void MetalCommandList::clearDepthStencil(const bool clearDepth, const bool clearStencil, const float depthValue, const uint32_t stencilValue, const RenderRect *clearRects, const uint32_t clearRectsCount) {
+@@ -2952,14 +3077,16 @@ namespace plume {
+                 clearDepths[j] = depthValue;
+             }
+             activeRenderEncoder->setFragmentBytes(clearDepths, alignUp(sizeof(float) * rectCount), 0);
++            if (clearStencil) {
++                activeRenderEncoder->setStencilReferenceValue(stencilValue); // gtav: REPLACE writes the reference
++            }
+ 
+             activeRenderEncoder->drawPrimitives(MTL::PrimitiveTypeTriangle, 0.0, 6 * rectCount);
+ 
+             activeRenderEncoder->popDebugGroup();
+ 
+             // Restore previous state if we had one
+-            stateCache = previousCache;
+-            dirtyGraphicsState.setAll();
++            restoreStateAfterClear(previousCache);
+         }
+     }
+ 
+@@ -3230,7 +3357,47 @@ namespace plume {
+ 
+     void MetalCommandList::resetQueryPool(const RenderQueryPool *queryPool, uint32_t queryFirstIndex, uint32_t queryCount) {
+         assert(queryPool != nullptr);
+-        // No-op
++        if (auto *occlusionPool = dynamic_cast<MetalOcclusionQueryPool *>(const_cast<RenderQueryPool *>(queryPool))) {
++            const uint32_t end = std::min(queryFirstIndex + queryCount, uint32_t(occlusionPool->segmentCounts.size()));
++            for (uint32_t i = queryFirstIndex; i < end; i++) {
++                occlusionPool->segmentCounts[i] = 0;
++            }
++        }
++    }
++
++    void *MetalCommandList::beginExternalEncoding() {
++        endOtherEncoders(EncoderType::Render);
++        if (targetFramebuffer != nullptr) {
++            handlePendingClears();
++        }
++        endActiveRenderEncoder();
++        stateCache.reset();
++        dirtyGraphicsState.setAll();
++        dirtyComputeState.setAll();
++        return mtl;
++    }
++
++    void MetalCommandList::beginOcclusionQuery(const RenderQueryPool *queryPool, uint32_t queryIndex) {
++        auto *pool = static_cast<MetalOcclusionQueryPool *>(const_cast<RenderQueryPool *>(queryPool));
++        activeOcclusionPool = pool;
++        activeOcclusionQuery = queryIndex;
++        if (activeRenderEncoder != nullptr) {
++            if (activeRenderVisibilityBuffer == pool->buffer) {
++                activeRenderEncoder->setVisibilityResultMode(MTL::VisibilityResultModeCounting, pool->nextSegmentOffset(queryIndex));
++            } else {
++                endActiveRenderEncoder(); // the next pass is begun with the pool's buffer
++            }
++        }
++    }
++
++    void MetalCommandList::endOcclusionQuery(const RenderQueryPool *queryPool, uint32_t queryIndex) {
++        if (activeOcclusionPool != queryPool || activeOcclusionQuery != queryIndex) {
++            return;
++        }
++        if (activeRenderEncoder != nullptr && activeRenderVisibilityBuffer == activeOcclusionPool->buffer) {
++            activeRenderEncoder->setVisibilityResultMode(MTL::VisibilityResultModeDisabled, 0);
++        }
++        activeOcclusionPool = nullptr;
+     }
+ 
+     void MetalCommandList::writeTimestamp(const RenderQueryPool *queryPool, uint32_t queryIndex) {
+@@ -3408,7 +3575,13 @@ namespace plume {
+                 renderDescriptor->setSamplePositions(targetFramebuffer->samplePositions, targetFramebuffer->sampleCount);
+             }
+ 
++            activeRenderVisibilityBuffer = activeOcclusionPool != nullptr ? activeOcclusionPool->buffer : nullptr;
++            renderDescriptor->setVisibilityResultBuffer(activeRenderVisibilityBuffer);
++
+             activeRenderEncoder = mtl->renderCommandEncoder(renderDescriptor);
++            if (activeOcclusionPool != nullptr) {
++                activeRenderEncoder->setVisibilityResultMode(MTL::VisibilityResultModeCounting, activeOcclusionPool->nextSegmentOffset(activeOcclusionQuery));
++            }
+             activeRenderEncoder->setLabel(MTLSTR("Graphics Render Encoder"));
+ 
+             barrierWait(MetalBarrierStage::GRAPHICS, activeRenderEncoder);
+@@ -3992,6 +4165,10 @@ namespace plume {
+         return std::make_unique<MetalFramebuffer>(this, desc);
+     }
+ 
++    std::unique_ptr<RenderQueryPool> MetalDevice::createOcclusionQueryPool(uint32_t queryCount) {
++        return std::make_unique<MetalOcclusionQueryPool>(this, queryCount);
++    }
++
+     std::unique_ptr<RenderQueryPool> MetalDevice::createQueryPool(uint32_t queryCount) {
+         return std::make_unique<MetalQueryPool>(this, queryCount);
+     }
+diff --git a/plume_metal.h b/plume_metal.h
+index 59ae129..4d0e758 100644
+--- a/plume_metal.h
++++ b/plume_metal.h
+@@ -203,6 +203,7 @@ namespace plume {
+         RenderTextureDesc desc;
+         RenderBarrierStages barrierStages = RenderBarrierStage::NONE;
+         virtual MTL::Texture* getTexture() const = 0;
++        void *getNativeHandle() const override { return getTexture(); }
+     };
+ 
+     struct MetalDescriptorSet : RenderDescriptorSet {
+@@ -306,6 +307,24 @@ namespace plume {
+         virtual uint32_t getCount() const override;
+     };
+ 
++    // gtav: occlusion queries. Metal counts a render pass's passing samples into one slot of a
++    // visibility result buffer; a query may span several render passes, so each query has
++    // kSegments slots (one per pass it covers) and its result is their sum.
++    struct MetalOcclusionQueryPool : RenderQueryPool {
++        static constexpr uint32_t kSegments = 8;
++        MTL::Buffer *buffer = nullptr;
++        std::vector<uint32_t> segmentCounts;
++        std::vector<uint64_t> results;
++
++        MetalOcclusionQueryPool(MetalDevice *device, uint32_t queryCount);
++        virtual ~MetalOcclusionQueryPool() override;
++        virtual void queryResults() override;
++        virtual const uint64_t *getResults() const override;
++        virtual uint32_t getCount() const override;
++        // Offset of the query's next segment (the last one again once all are used).
++        uint64_t nextSegmentOffset(uint32_t queryIndex);
++    };
++
+     enum MetalBarrierStage {
+         GRAPHICS = 0,
+         COMPUTE,
+@@ -353,6 +372,9 @@ namespace plume {
+         EncoderType activeType = EncoderType::None;
+         bool startedEncoding = false;
+         MTL::RenderCommandEncoder *activeRenderEncoder = nullptr;
++        MTL::Buffer *activeRenderVisibilityBuffer = nullptr; // gtav: the active render encoder's
++        MetalOcclusionQueryPool *activeOcclusionPool = nullptr;
++        uint32_t activeOcclusionQuery = 0;
+         MTL::ComputeCommandEncoder *activeComputeEncoder = nullptr;
+         MTL::BlitCommandEncoder *activeBlitEncoder = nullptr;
+         MTL::ComputeCommandEncoder *activeResolveComputeEncoder = nullptr;
+@@ -494,6 +516,9 @@ namespace plume {
+         void discardTexture(const RenderTexture* texture) override;
+         void resetQueryPool(const RenderQueryPool *queryPool, uint32_t queryFirstIndex, uint32_t queryCount) override;
+         void writeTimestamp(const RenderQueryPool *queryPool, uint32_t queryIndex) override;
++        void beginOcclusionQuery(const RenderQueryPool *queryPool, uint32_t queryIndex) override;
++        void *beginExternalEncoding() override;
++        void endOcclusionQuery(const RenderQueryPool *queryPool, uint32_t queryIndex) override;
+         void endOtherEncoders(EncoderType type);
+         void checkActiveComputeEncoder();
+         void endActiveComputeEncoder();
+@@ -506,6 +531,7 @@ namespace plume {
+         void prepareClearVertices(const RenderRect& rect, simd::float2* outVertices);
+         void checkForUpdatesInGraphicsState();
+         void setCommonClearState() const;
++        void restoreStateAfterClear(const StateCache &previous);
+         void handlePendingClears();
+ 
+         void barrierWait(MetalBarrierStage stage, MTL::RenderCommandEncoder* encoder);
+@@ -635,8 +661,10 @@ namespace plume {
+         RenderShaderFormat format = RenderShaderFormat::UNKNOWN;
+         MTL::Library *library = nullptr;
+         NS::String *debugName = nullptr;
++        std::vector<MTL::DataType> constantTypes; // gtav: declared type per function constant index
+ 
+         MetalShader(const MetalDevice *device, const void *data, uint64_t size, const char *entryPointName, RenderShaderFormat format);
++        void readConstantTypes();
+         ~MetalShader() override;
+         virtual void setName(const std::string &name) override;
+         MTL::Function* createFunction(const RenderSpecConstant *specConstants, uint32_t specConstantsCount) const;
+@@ -747,6 +775,7 @@ namespace plume {
+         std::unique_ptr<RenderCommandSemaphore> createCommandSemaphore() override;
+         std::unique_ptr<RenderFramebuffer> createFramebuffer(const RenderFramebufferDesc &desc) override;
+         std::unique_ptr<RenderQueryPool> createQueryPool(uint32_t queryCount) override;
++        std::unique_ptr<RenderQueryPool> createOcclusionQueryPool(uint32_t queryCount) override;
+         void setBottomLevelASBuildInfo(RenderBottomLevelASBuildInfo &buildInfo, const RenderBottomLevelASMesh *meshes, uint32_t meshCount, bool preferFastBuild, bool preferFastTrace) override;
+         void setTopLevelASBuildInfo(RenderTopLevelASBuildInfo &buildInfo, const RenderTopLevelASInstance *instances, uint32_t instanceCount, bool preferFastBuild, bool preferFastTrace) override;
+         void setShaderBindingTableInfo(RenderShaderBindingTableInfo &tableInfo, const RenderShaderBindingGroups &groups, const RenderPipeline *pipeline, RenderDescriptorSet **descriptorSets, uint32_t descriptorSetCount) override;
 diff --git a/plume_render_interface.h b/plume_render_interface.h
-index 2048557..7a9f1f7 100644
+index 2048557..fedf516 100644
 --- a/plume_render_interface.h
 +++ b/plume_render_interface.h
-@@ -115,6 +115,25 @@ namespace plume {
+@@ -40,6 +40,8 @@ namespace plume {
+         virtual ~RenderTexture() { }
+         virtual std::unique_ptr<RenderTextureView> createTextureView(const RenderTextureViewDesc &desc) const = 0;
+         virtual void setName(const std::string &name) = 0;
++        // gtav: the backend's own texture object (Metal: id<MTLTexture>), nullptr where not offered.
++        virtual void *getNativeHandle() const { return nullptr; }
+     };
+ 
+     struct RenderAccelerationStructure {
+@@ -115,6 +117,25 @@ namespace plume {
          virtual ~RenderCommandList() { }
          virtual void begin() = 0;
          virtual void end() = 0;
@@ -118,7 +522,7 @@ index 2048557..7a9f1f7 100644
          virtual void barriers(RenderBarrierStages stages, const RenderBufferBarrier *bufferBarriers, uint32_t bufferBarriersCount, const RenderTextureBarrier *textureBarriers, uint32_t textureBarriersCount) = 0;
          virtual void dispatch(uint32_t threadGroupCountX, uint32_t threadGroupCountY, uint32_t threadGroupCountZ) = 0;
          virtual void traceRays(uint32_t width, uint32_t height, uint32_t depth, RenderBufferReference shaderBindingTable, const RenderShaderBindingGroupsInfo &shaderBindingGroupsInfo) = 0;
-@@ -127,6 +146,8 @@ namespace plume {
+@@ -127,6 +148,8 @@ namespace plume {
          virtual void setGraphicsPipelineLayout(const RenderPipelineLayout *pipelineLayout) = 0;
          virtual void setGraphicsPushConstants(uint32_t rangeIndex, const void *data, uint32_t offset = 0, uint32_t size = 0) = 0;
          virtual void setGraphicsDescriptorSet(RenderDescriptorSet *descriptorSet, uint32_t setIndex) = 0;
@@ -127,7 +531,7 @@ index 2048557..7a9f1f7 100644
          virtual void setGraphicsRootDescriptor(RenderBufferReference bufferReference, uint32_t rootDescriptorIndex) = 0;
          virtual void setRaytracingPipelineLayout(const RenderPipelineLayout *pipelineLayout) = 0;
          virtual void setRaytracingPushConstants(uint32_t rangeIndex, const void *data, uint32_t offset = 0, uint32_t size = 0) = 0;
-@@ -150,6 +171,13 @@ namespace plume {
+@@ -150,6 +173,17 @@ namespace plume {
          virtual void discardTexture(const RenderTexture* texture) = 0; // D3D12 only.
          virtual void resetQueryPool(const RenderQueryPool *queryPool, uint32_t queryFirstIndex, uint32_t queryCount) = 0;
          virtual void writeTimestamp(const RenderQueryPool *queryPool, uint32_t queryIndex) = 0;
@@ -138,10 +542,14 @@ index 2048557..7a9f1f7 100644
 +        // Per-draw fragment shading rate (1x1, 2x1, 1x2, 2x2), Vulkan with VK_KHR_fragment_shading_rate
 +        // only; setFramebuffer resets it to 1x1.
 +        virtual void setFragmentShadingRate(uint32_t width, uint32_t height) { }
++        // gtav: work encoded into this list's native command buffer by outside code (MetalFX): ends
++        // what the list is recording and returns the MTLCommandBuffer (nullptr: not Metal). The list
++        // binds all of its state again afterwards.
++        virtual void *beginExternalEncoding() { return nullptr; }
  
          // Concrete implementation shortcuts.
          inline void barriers(RenderBarrierStages stages, const RenderBufferBarrier &barrier) {
-@@ -241,6 +269,8 @@ namespace plume {
+@@ -241,6 +275,8 @@ namespace plume {
          virtual std::unique_ptr<RenderCommandSemaphore> createCommandSemaphore() = 0;
          virtual std::unique_ptr<RenderFramebuffer> createFramebuffer(const RenderFramebufferDesc &desc) = 0;
          virtual std::unique_ptr<RenderQueryPool> createQueryPool(uint32_t queryCount) = 0;

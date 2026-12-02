@@ -51,18 +51,25 @@ inline std::filesystem::path ExeDir() {
 #endif
 }
 
+extern bool g_metal;  // metal_shaders.cpp
+
 // SPIR-V of the game's shaders (census output): <exe dir>/spirv. iPhone release: inside the app
 // bundle (the player's Mac translated them into the ipa); a Documents/spirv (dev builds) wins.
+// iPhone on Metal: spirv_metal, the desktop shaders (constants read through GPU addresses; the
+// phones' spirv has them in uniform buffers, which Plume's Metal backend does not bind).
 inline std::string DefaultSpirvDir() {
 #if defined(__APPLE__) && TARGET_OS_IPHONE
+  const char* sub = g_metal ? "spirv_metal" : "spirv";
   std::error_code ec;
-  if (!std::filesystem::is_directory(ExeDir() / "spirv", ec)) {
+  if (!std::filesystem::is_directory(ExeDir() / sub, ec)) {
     char buf[4096];
     uint32_t size = sizeof(buf);
-    if (_NSGetExecutablePath(buf, &size) == 0) return (std::filesystem::path(buf).parent_path() / "spirv").string();
+    if (_NSGetExecutablePath(buf, &size) == 0) return (std::filesystem::path(buf).parent_path() / sub).string();
   }
-#endif
+  return (ExeDir() / sub).string();
+#else
   return (ExeDir() / "spirv").string();
+#endif
 }
 
 // Dumps and probe output: <exe dir>/logs/<sub>.

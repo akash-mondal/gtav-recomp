@@ -8,6 +8,7 @@
 #include "touch_controls.h"
 
 #include "menu.h"
+#include "renderer.h"
 
 #include <SDL3/SDL.h>
 #include <imgui.h>
@@ -21,6 +22,7 @@
 #include <cstring>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
@@ -142,6 +144,14 @@ bool OnEvent(void*, SDL_Event* e) {
   if (w <= 0 || h <= 0) return true;
   float x = e->tfinger.x * w, y = e->tfinger.y * h;
   std::lock_guard lock(g_mutex);
+  // Four fingers down at once: save the last frames (--gtav_native_replay), for glitches that are
+  // gone before the menu could be opened.
+  static std::unordered_set<SDL_FingerID> down;
+  if (e->type == SDL_EVENT_FINGER_DOWN) {
+    if (down.insert(e->tfinger.fingerID).second && down.size() == 4) RequestReplay();
+  } else if (e->type == SDL_EVENT_FINGER_UP || e->type == SDL_EVENT_FINGER_CANCELED) {
+    down.erase(e->tfinger.fingerID);
+  }
   if (e->type == SDL_EVENT_FINGER_DOWN) {
     Finger f;
     f.owner = Hit(x, y, w, h);

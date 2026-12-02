@@ -81,6 +81,8 @@ class Backend {
     float vsc[48];  // vertex shader constants c0-c11 (only those the shader reads are captured)
   };
   const std::vector<DrawNote>& LastNotes() const;
+  // The last frame's recording breakdown when it took over 10 ms (empty otherwise).
+  const std::string& SlowReport() const;
 
   // Frame dump (--gtav_native_dump_frame=N): every resolve of guest frame N is captured right
   // after it executes; WriteDump saves them as PNGs once the frame's fence passed.
@@ -93,6 +95,9 @@ class Backend {
   // the caller binds its own again) and returns that target's descriptor, 0 when unavailable;
   // AmbientFill then stretches it, blurred and darkened, over the bound framebuffer (w x h).
   uint32_t AmbientShrink(plume::RenderCommandList* list, uint32_t descriptor);
+  // Metal: the front buffer upscaled to width x height by MetalFX's spatial scaler, as a texture
+  // descriptor to present in its place; 0 when not available (Vulkan, an older device).
+  uint32_t MetalFxUpscale(plume::RenderCommandList* list, plume::RenderTexture* front, uint32_t width, uint32_t height);
   void AmbientFill(plume::RenderCommandList* list, uint32_t descriptor, uint32_t w, uint32_t h, float brightness,
                    plume::RenderFormat target_format);
 
