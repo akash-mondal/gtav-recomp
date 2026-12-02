@@ -70,12 +70,12 @@ constexpr const char* kSettings[] = {
     "gtav_native_record_workers",
     "gtav_touch_controls",
     "gtav_touch_scale",
+    "gtav_native_render_scale",
 #if GTAV_MENU_PHONE
     "gtav_native_cube_every",
 #endif
 #if !GTAV_MENU_PHONE
     "gtav_fullscreen",
-    "gtav_native_render_scale",
     "mnk_mouse",
     "mnk_sensitivity",
     "audio_force_stereo",
@@ -119,7 +119,12 @@ void ApplyPreset(bool best) {
 #else
   SetBool("gtav_native_tile_penumbra_all", best);
 #endif
+#if GTAV_MENU_PHONE
+  // Phones compile a new pipeline in ~150 ms: in the foreground that was a hitch per new object.
+  SetBool("gtav_native_async_pipelines", true);
+#else
   SetBool("gtav_native_async_pipelines", !best);
+#endif
 #if defined(__APPLE__) && TARGET_OS_IPHONE
   // iPhone 13 mini, 11-27, same-run A/B standing: 6 | 4 ms = 21.8 | 22.3 fps, b ahead in 1 of 3
   // report lines. Nothing to gain there, so the tested value stays in both presets.
@@ -281,26 +286,39 @@ void Build(uint32_t fps, double frame_ms) {
       changed = true;
     }
   };
-#if !GTAV_MENU_PHONE
-  auto display_settings = [&] {
-    check("Fullscreen", "gtav_fullscreen", "Borderless fullscreen at the desktop resolution. F11 or Alt+Enter also toggle it.");
-    // The game renders at 1280x720 on the Xbox; the native renderer can draw its 3D passes at a
-    // multiple of that. Read once at start (render targets are made at that size).
-    static const double kScales[] = {0.75, 1.0, 1.5, 2.0};
-    static const char* kNames[] = {"960x540 (faster)", "1280x720 (Xbox)", "1920x1080", "2560x1440"};
+  // Anti-aliasing on top of the game's own FXAA: the 3D passes drawn at a multiple of the Xbox's
+  // 1280x720 and scaled down to the screen (supersampling). Read at start: the targets are made at
+  // that size.
+  auto render_scale = [&](const char* label, const double* scales, const char* const* names, int n, float width) {
     static const double started = std::atof(rex::cvar::GetFlagByName("gtav_native_render_scale").c_str());
     const double now = std::atof(rex::cvar::GetFlagByName("gtav_native_render_scale").c_str());
-    int choice = 1;
-    for (int i = 0; i < 4; i++)
-      if (std::abs(now - kScales[i]) < 0.01) choice = i;
-    if (ImGui::Combo(wide("Resolution", 260.0f), &choice, kNames, 4)) {
-      rex::cvar::SetFlagByName("gtav_native_render_scale", std::to_string(kScales[choice]));
+    int choice = -1;
+    for (int i = 0; i < n; i++)
+      if (std::abs(now - scales[i]) < 0.01) choice = i;
+    if (ImGui::Combo(wide(label, width), &choice, names, n)) {
+      rex::cvar::SetFlagByName("gtav_native_render_scale", std::to_string(scales[choice]));
       changed = true;
     }
     if (ImGui::IsItemHovered())
-      ImGui::SetTooltip("3D rendering resolution (the HUD and menus stay at the game's own size).\n"
+      ImGui::SetTooltip("3D rendering resolution: above the Xbox's 1280x720 it is supersampled down to the screen,\n"
+                        "which smooths edges (on top of the game's FXAA). The HUD stays at the game's own size.\n"
                         "Takes effect the next time the game starts.");
-    if (std::abs(now - started) > 0.01) ImGui::TextColored(ImVec4(1, 0.8f, 0.3f, 1), "Restart the game to apply the new resolution.");
+    if (std::abs(now - started) > 0.01)
+      ImGui::TextColored(ImVec4(1, 0.8f, 0.3f, 1), "Restart the game to apply.");
+  };
+#if GTAV_MENU_PHONE
+  auto anti_aliasing = [&] {
+    static const double kScales[] = {0.75, 1.0, 1.25, 1.5};
+    static const char* kNames[] = {"Faster (960x540)", "Xbox (1280x720)", "Sharper (1600x900)", "Best (1920x1080)"};
+    render_scale("Anti-aliasing", kScales, kNames, 4, 260.0f);
+  };
+#endif
+#if !GTAV_MENU_PHONE
+  auto display_settings = [&] {
+    check("Fullscreen", "gtav_fullscreen", "Borderless fullscreen at the desktop resolution. F11 or Alt+Enter also toggle it.");
+    static const double kScales[] = {0.75, 1.0, 1.25, 1.5, 2.0};
+    static const char* kNames[] = {"960x540 (faster)", "1280x720 (Xbox)", "1600x900", "1920x1080", "2560x1440"};
+    render_scale("Resolution / anti-aliasing", kScales, kNames, 5, 260.0f);
   };
 #endif
   auto pacing = [&] {
@@ -425,6 +443,7 @@ void Build(uint32_t fps, double frame_ms) {
   ImGui::Columns(2, "phone", false);
   presets();
   frame_rate();
+  anti_aliasing();
   pacing();
   ImGui::NextColumn();
   check("Touch controls", "gtav_touch_controls", "The on-screen gamepad (hidden while a controller is connected).");

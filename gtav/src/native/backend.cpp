@@ -156,6 +156,10 @@ REXCVAR_DEFINE_INT32(gtav_native_dump_rt_count, 150, "GTAV",
 // a draw is skipped, so a new effect costs a hitch instead of a frame with holes in it.
 #if 0  // tried on the iPhone: 120 ms let the renderer fall behind (2 GB of fence copies per 300 frames)
 #define GTAV_PIPELINE_WAIT_DEFAULT 120.0
+#elif defined(__APPLE__) && TARGET_OS_IPHONE
+// With every saved pipeline compiled at the start, the ones still compiling in play are new (an
+// area's first props, ~150 ms each on an iPhone 17): waiting 40 ms for them only dropped a frame.
+#define GTAV_PIPELINE_WAIT_DEFAULT 8.0
 #else
 #define GTAV_PIPELINE_WAIT_DEFAULT 40.0
 #endif
@@ -239,7 +243,10 @@ REXCVAR_DEFINE_BOOL(gtav_native_point_float32, GTAV_POINT_FLOAT32_DEFAULT, "GTAV
                     "without linear filtering for R32F / D32)");
 // Android: 0.75 (GPU -4..9 ms a frame on the throttled S23 FE; the SPIR-V there carries the constant).
 // iPhone: 0.75 too (13 mini: the 4-target G-buffer pass 9.9 -> 2.2 ms; owner: smoother, looks fine).
-#if GTAV_MOBILE
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+// iPhone 17 (A19): the Xbox's own 1280x720 by default; the menu's Anti-aliasing goes 0.75-1.5.
+#define GTAV_RENDER_SCALE_DEFAULT 1.0
+#elif GTAV_MOBILE
 #define GTAV_RENDER_SCALE_DEFAULT 0.75
 #else
 #define GTAV_RENDER_SCALE_DEFAULT 1.0
@@ -305,10 +312,12 @@ REXCVAR_DEFINE_INT32(gtav_native_hold_max_frames, GTAV_HOLD_MAX_DEFAULT, "GTAV",
 // boot and loading screens cover it), so a pipeline is compiled during play only the first time
 // its draw is ever seen.
 #if defined(__APPLE__) && TARGET_OS_IPHONE
+// iPhone: every saved pipeline too (a first run on the phone built ~2,000 in play, a stutter every
+// few seconds; with them all compiled behind the loading screen the next run built 10).
 #define GTAV_HOLD_MAX_MS_DEFAULT 5000
 #define GTAV_WARM_GATE_DEFAULT 300
-#define GTAV_WARM_KEEP_RUNS_DEFAULT 12
-#define GTAV_WARM_GATE_ALL_DEFAULT false
+#define GTAV_WARM_KEEP_RUNS_DEFAULT 0
+#define GTAV_WARM_GATE_ALL_DEFAULT true
 #elif defined(__APPLE__)
 #define GTAV_HOLD_MAX_MS_DEFAULT 0
 #define GTAV_WARM_GATE_DEFAULT 300
@@ -324,6 +333,15 @@ REXCVAR_DEFINE_INT32(gtav_native_hold_max_ms, GTAV_HOLD_MAX_MS_DEFAULT, "GTAV",
                      "Native renderer (live): --gtav_native_hold_lost_frames repeats the last complete frame for "
                      "at least this long (and --gtav_native_hold_max_frames frames) before frames with draws "
                      "missing are shown");
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+#define GTAV_HOLD_MIN_LOST_DEFAULT 4
+#else
+#define GTAV_HOLD_MIN_LOST_DEFAULT 1
+#endif
+REXCVAR_DEFINE_INT32(gtav_native_hold_min_lost, GTAV_HOLD_MIN_LOST_DEFAULT, "GTAV",
+                     "Native renderer (live): --gtav_native_hold_lost_frames repeats the last frame only when at "
+                     "least this many draws wait for new pipelines (or a full-screen pass, or a shader, does); "
+                     "fewer are shown missing until their pipelines are ready");
 REXCVAR_DEFINE_DOUBLE(gtav_native_hold_wait_ms, 150.0, "GTAV",
                       "Native renderer (live): while the last complete frame is being repeated, a frame waits up "
                       "to this long in total for its pipelines (--gtav_native_pipeline_wait_ms otherwise)");
@@ -2343,6 +2361,83 @@ struct Backend::Impl {
     list->drawInstanced(3, 1, 0, 0);
   }
 
+  // Ambient bars (--gtav_native_ambient_bars): the frame shrunk into a tiny target, then stretched
+  // over the screen blurred and darkened before the picture is drawn over it (see native_blit.hlsl).
+  static constexpr uint32_t kAmbientW = 32, kAmbientH = 18;
+  std::unique_ptr<RenderShader> ambient_shrink_ps, ambient_fill_ps;
+  std::unique_ptr<RenderPipeline> ambient_shrink_pipeline, ambient_fill_pipeline;
+  RenderFormat ambient_fill_format = RenderFormat::UNKNOWN;
+  std::unique_ptr<RenderTexture> ambient_tex;
+  std::unique_ptr<RenderTextureView> ambient_view;
+  std::unique_ptr<RenderFramebuffer> ambient_fb;
+  uint32_t ambient_descriptor = 0;
+  RenderGraphicsPipelineDesc AmbientPipelineDesc(const RenderShader* ps, RenderFormat format) {
+    RenderGraphicsPipelineDesc desc;
+    desc.pipelineLayout = layout.get();
+    desc.vertexShader = blit_vs.get();
+    desc.pixelShader = ps;
+    desc.renderTargetCount = 1;
+    desc.renderTargetFormat[0] = format;
+    desc.renderTargetBlend[0] = RenderBlendDesc::Copy();
+    return desc;
+  }
+  void BindBlitSets(RenderCommandList* list, const RenderPipeline* pipeline) {
+    list->setGraphicsPipelineLayout(layout.get());
+    list->setPipeline(pipeline);
+    list->setGraphicsDescriptorSet(texture_set.get(), 0);
+    list->setGraphicsDescriptorSet(texture_set.get(), 1);
+    list->setGraphicsDescriptorSet(texture_set.get(), 2);
+    list->setGraphicsDescriptorSet(sampler_set.get(), 3);
+  }
+  // Shrinks `descriptor` into the ambient target (binds its framebuffer); 0 when it cannot.
+  uint32_t AmbientShrink(RenderCommandList* list, uint32_t descriptor) {
+    InvalidateDrawState();
+    if (!ambient_tex) {
+      ambient_shrink_ps = device->createShader(g_native_ambient_shrink_ps, sizeof(g_native_ambient_shrink_ps),
+                                               "PSAmbientShrink", RenderShaderFormat::SPIRV);
+      ambient_fill_ps = device->createShader(g_native_ambient_fill_ps, sizeof(g_native_ambient_fill_ps),
+                                             "PSAmbientFill", RenderShaderFormat::SPIRV);
+      ambient_shrink_pipeline =
+          device->createGraphicsPipeline(AmbientPipelineDesc(ambient_shrink_ps.get(), RenderFormat::R8G8B8A8_UNORM));
+      ambient_tex = device->createTexture(
+          RenderTextureDesc::ColorTarget(kAmbientW, kAmbientH, RenderFormat::R8G8B8A8_UNORM));
+      if (!ambient_tex || !ambient_shrink_pipeline) return 0;
+      ambient_view = ambient_tex->createTextureView(RenderTextureViewDesc::Texture2D(RenderFormat::R8G8B8A8_UNORM));
+      const RenderTexture* color = ambient_tex.get();
+      ambient_fb = device->createFramebuffer(RenderFramebufferDesc(&color, 1));
+      ambient_descriptor = AllocDescriptor();
+      if (ambient_descriptor >= kFirstTextureDescriptor && ambient_view)
+        texture_set->setTexture(ambient_descriptor, ambient_tex.get(), RenderTextureLayout::SHADER_READ,
+                                ambient_view.get());
+    }
+    if (ambient_descriptor < kFirstTextureDescriptor || !ambient_fb) return 0;
+    Transition(list, ambient_tex.get(), RenderTextureLayout::COLOR_WRITE);
+    list->setFramebuffer(ambient_fb.get());
+    bound_fb = nullptr;
+    list->setViewports(RenderViewport(0, 0, float(kAmbientW), float(kAmbientH)));
+    list->setScissors(RenderRect(0, 0, int32_t(kAmbientW), int32_t(kAmbientH)));
+    BindBlitSets(list, ambient_shrink_pipeline.get());
+    uint32_t push[4] = {descriptor, blit_sampler, kAmbientW, kAmbientH};
+    list->setGraphicsPushConstants(0, push, 0, sizeof(push));
+    list->drawInstanced(3, 1, 0, 0);
+    Transition(list, ambient_tex.get(), RenderTextureLayout::SHADER_READ);
+    return ambient_descriptor;
+  }
+  // The shrunken frame over the whole bound framebuffer (w x h), darkened to `brightness`.
+  void AmbientFill(RenderCommandList* list, uint32_t descriptor, uint32_t w, uint32_t h, float brightness,
+                   RenderFormat format) {
+    InvalidateDrawState();
+    if (!ambient_fill_pipeline || ambient_fill_format != format) {
+      ambient_fill_pipeline = device->createGraphicsPipeline(AmbientPipelineDesc(ambient_fill_ps.get(), format));
+      ambient_fill_format = format;
+    }
+    if (!ambient_fill_pipeline) return;
+    BindBlitSets(list, ambient_fill_pipeline.get());
+    uint32_t push[5] = {descriptor, blit_sampler, w, h, std::bit_cast<uint32_t>(brightness)};
+    list->setGraphicsPushConstants(0, push, 0, sizeof(push));
+    list->drawInstanced(3, 1, 0, 0);
+  }
+
   // FPS counter (PSDigits) over the bound framebuffer, top-left corner at (x, y).
   std::unique_ptr<RenderShader> digits_ps;
   std::unique_ptr<RenderPipeline> digits_pipeline;
@@ -2483,6 +2578,7 @@ struct Backend::Impl {
   // black flickers): pipeline still compiling, vertex shader or pixel shader SPIR-V not ready
   // (a missing pixel shader draws depth-only).
   uint32_t lost_pipeline = 0, lost_vs = 0, lost_ps = 0;
+  uint32_t lost_rect = 0;  // of lost_pipeline: full-screen passes (rectangles), never shown missing
   double pipeline_wait_ms = 0;  // this frame's waits for background pipeline compiles
 
   // A draw whose pipeline is still compiling in the background waits for it while this frame's
@@ -5358,7 +5454,10 @@ struct Backend::Impl {
                  d.vs_hash, d.ps_hash);
     if (!pipeline) {
       stat_skipped++;
-      if (!pipeline_failed) NoteLost(lost_pipeline, "pipeline", d, r);
+      if (!pipeline_failed) {
+        NoteLost(lost_pipeline, "pipeline", d, r);
+        lost_rect += d.primitive == 8;
+      }
       return false;
     }
     prof.Mark(prof.pipe);
@@ -7483,10 +7582,15 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
   }
   if (s.converter_pool) s.converter_pool->Finish();  // the frame's vertex data is in upload memory
   const bool lost = s.lost_pipeline || s.lost_vs || s.lost_ps;
+  // A frame that lost only a few draws to new pipelines (an area's first props) is shown with them
+  // missing (they appear a few frames late) instead of repeating the last frame and waiting:
+  // --gtav_native_hold_min_lost. Shaders not ready and full-screen passes are always held.
+  const bool hold = s.lost_vs || s.lost_ps || s.lost_rect || s.pipeline_warmer.GateActive() ||
+                    s.lost_pipeline >= uint32_t(std::max(1, REXCVAR_GET(gtav_native_hold_min_lost)));
   if (lost)
     REXLOG_INFO("[native] frame {} lost draws: {} pipelines compiling, {} vertex / {} pixel shaders not ready; first: {}",
                 f.index, s.lost_pipeline, s.lost_vs, s.lost_ps, s.lost_first);
-  s.lost_pipeline = s.lost_vs = s.lost_ps = 0;
+  s.lost_pipeline = s.lost_vs = s.lost_ps = s.lost_rect = 0;
   s.pipeline_wait_ms = 0;
   s.lost_first.clear();
   s.pipeline_warmer.Tick();
@@ -7517,7 +7621,7 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
       uint32_t none[6] = {};
       s.DumpTexture(list, r->descriptor, uint32_t(r->format), r->width, r->height, 0xFFFF0000, 0xF0F0F0, none);
     }
-    if (RenderTexture* held = s.HoldFront(list, *r, lost, front_descriptor)) return held;
+    if (RenderTexture* held = s.HoldFront(list, *r, lost && hold, front_descriptor)) return held;
     // The acceptance count for "no flicker": every frame that reached the screen incomplete.
     if (lost)
       REXLOG_INFO("[native] frame {} shown with missing draws ({} so far)", f.index, ++s.shown_with_holes);
@@ -7673,6 +7777,15 @@ void Backend::DrawCounter(RenderCommandList* list, uint32_t value, int32_t x, in
 
 void Backend::Blit(RenderCommandList* list, uint32_t descriptor, RenderFormat target_format) {
   impl_->BlitTo(list, descriptor, target_format);
+}
+
+uint32_t Backend::AmbientShrink(RenderCommandList* list, uint32_t descriptor) {
+  return impl_->AmbientShrink(list, descriptor);
+}
+
+void Backend::AmbientFill(RenderCommandList* list, uint32_t descriptor, uint32_t w, uint32_t h, float brightness,
+                          RenderFormat target_format) {
+  impl_->AmbientFill(list, descriptor, w, h, brightness, target_format);
 }
 
 void Backend::WriteDump() {
