@@ -5182,7 +5182,7 @@ struct Backend::Impl {
         const bool inline_data = d.is_inline && e.stream == 0;
         if (tried[e.stream] || inline_data || sb.offset) continue;
         tried[e.stream] = true;
-        rec.raw[e.stream] = ResolvedMemory(list, sb.address);
+        rec.raw[e.stream] = ResolvedMemory(list, sb.address, int(sb.endian & 3));
       }
       if (dumping) DumpIndirect(d, rec.raw);
     }
@@ -6173,6 +6173,7 @@ struct Backend::Impl {
   struct MemoryImage {
     std::unique_ptr<RenderBuffer> buffer;
     uint64_t gpu = 0, size = 0, serial = 0;
+    uint32_t endian = ~0u;  // the swap it was written with
   };
   std::unordered_map<uint32_t, MemoryImage> memory_images;
 
@@ -6286,14 +6287,22 @@ struct Backend::Impl {
 
   // Device address of the guest-layout copy of the latest resolve to `address`, or 0 when there
   // is none (or its format is not handled): callers then read guest memory.
-  uint64_t ResolvedMemory(RenderCommandList* list, uint32_t address) {
+  // `endian`: the byte swap the reader applies (a vertex fetch's endian mode), written with the
+  // same one so that the reader gets the values back. The destination texture's fetch constant
+  // (GuestLayoutOf) gives 8in16 for the tiled lighting's 16_16_16_16_FLOAT tile records while
+  // its vertex fetch reads them 8in32: every half came back with its pair swapped, each tile's
+  // sun visibility and penumbra flag near 0, and all tiles took the fully lit pass (no sun
+  // shadows). -1: the destination fetch constant's.
+  uint64_t ResolvedMemory(RenderCommandList* list, uint32_t address, int endian = -1) {
     auto latest = resolved_latest.find(address);
     if (latest == resolved_latest.end() || !memory_pipeline) return 0;
     ResolvedTexture& r = resolved[latest->second];
     GuestLayout g;
     if (!GuestLayoutOf(r, &g)) return 0;
+    if (endian >= 0) g.endian = uint32_t(endian) & 3;
     auto& m = memory_images[address];
-    if (m.buffer && m.serial == r.serial && m.size >= g.size) return m.gpu;
+    if (m.buffer && m.serial == r.serial && m.size >= g.size && m.endian == g.endian) return m.gpu;
+    m.endian = g.endian;
     if (!m.buffer || m.size < g.size) {
       if (m.buffer) dead_buffers.push_back(std::move(m.buffer));
       m.buffer = device->createBuffer(RenderBufferDesc::DefaultBuffer(
@@ -6514,6 +6523,10 @@ struct Backend::Impl {
     if (!fetch_resolves || !use_fetch_resolves || dumping || src->msaa || dst.storage_index == ~0u || !bound_fb ||
         dst.mips != 1 || dst.layers != 1)
       return false;
+    // Small resolves (the luminance chain the CPU reads back for the exposure) copy in a pass of
+    // their own: done in-pass, the read back saw the stores only every other frame and the
+    // exposure flipped between two values (the whole picture flashed).
+    if (dst.width * dst.height <= 64 * 64) return false;
     int k = -1;
     uint32_t n = 0;
     for (uint32_t i = 0; i < 4; i++)
