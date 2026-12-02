@@ -290,12 +290,24 @@ REXCVAR_DEFINE_INT32(gtav_native_hold_max_frames, GTAV_HOLD_MAX_DEFAULT, "GTAV",
 // loading burst and frames with draws missing were shown (the flicker). The repeat now lasts up
 // to 5 s there, and while it lasts a frame waits longer for its pipelines: it is not shown anyway.
 // (At 3 s that run still showed 8 frames with holes, once, behind a compile of about 3.4 s.)
+// Mac: every pipeline any run created is kept and compiled again behind the start-up gate (the
+// boot and loading screens cover it), so a pipeline is compiled during play only the first time
+// its draw is ever seen.
 #if defined(__APPLE__) && TARGET_OS_IPHONE
 #define GTAV_HOLD_MAX_MS_DEFAULT 5000
 #define GTAV_WARM_GATE_DEFAULT 300
+#define GTAV_WARM_KEEP_RUNS_DEFAULT 12
+#define GTAV_WARM_GATE_ALL_DEFAULT false
+#elif defined(__APPLE__)
+#define GTAV_HOLD_MAX_MS_DEFAULT 0
+#define GTAV_WARM_GATE_DEFAULT 300
+#define GTAV_WARM_KEEP_RUNS_DEFAULT 0
+#define GTAV_WARM_GATE_ALL_DEFAULT true
 #else
 #define GTAV_HOLD_MAX_MS_DEFAULT 0
 #define GTAV_WARM_GATE_DEFAULT 0
+#define GTAV_WARM_KEEP_RUNS_DEFAULT 12
+#define GTAV_WARM_GATE_ALL_DEFAULT false
 #endif
 REXCVAR_DEFINE_INT32(gtav_native_hold_max_ms, GTAV_HOLD_MAX_MS_DEFAULT, "GTAV",
                      "Native renderer (live): --gtav_native_hold_lost_frames repeats the last complete frame for "
@@ -308,9 +320,12 @@ REXCVAR_DEFINE_INT32(gtav_native_warm_gate_s, GTAV_WARM_GATE_DEFAULT, "GTAV",
                      "Pipeline warm-up: for up to this many seconds after the start, while the pipelines the last "
                      "runs used are still compiling, a frame that lost draws is never shown: the last complete "
                      "frame stays up under a 'Preparing shaders' line (0: off)");
-REXCVAR_DEFINE_INT32(gtav_native_warm_keep_runs, 12, "GTAV",
+REXCVAR_DEFINE_INT32(gtav_native_warm_keep_runs, GTAV_WARM_KEEP_RUNS_DEFAULT, "GTAV",
                      "Pipeline warm-up: a saved pipeline no run has used for this many runs is dropped from the "
                      "list (0: keep all)");
+REXCVAR_DEFINE_BOOL(gtav_native_warm_gate_all, GTAV_WARM_GATE_ALL_DEFAULT, "GTAV",
+                    "Pipeline warm-up: the start-up gate waits for every saved pipeline, not only the ones the "
+                    "last three runs used");
 REXCVAR_DEFINE_INT32(gtav_native_hash_qos, 0, "GTAV",
                      "Apple (live): scheduling class of the --gtav_native_hash_threads workers. 0: default, "
                      "1: utility, 2: user-initiated, 3: user-interactive (the render thread's)");
@@ -1239,6 +1254,7 @@ class PipelineWarmer {
     used_file_ = file.parent_path() / "pipelines_used.bin";
     LoadUses();
     const uint32_t keep = uint32_t(std::max(0, REXCVAR_GET(gtav_native_warm_keep_runs)));
+    const bool gate_all = REXCVAR_GET(gtav_native_warm_gate_all);
     uint32_t dropped = 0, first = 0;
     for (auto& rec : all) {
       auto use = uses_.find(rec->key);
@@ -1252,7 +1268,7 @@ class PipelineWarmer {
         rec.reset();
         continue;
       }
-      rec->priority = rec->last_run && rec->last_run + 3 >= run_;
+      rec->priority = gate_all || (rec->last_run && rec->last_run + 3 >= run_);
       first += rec->priority;
     }
     std::erase(all, nullptr);
