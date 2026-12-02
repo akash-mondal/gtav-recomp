@@ -16,7 +16,7 @@ struct SpatialState {
   MTLPixelFormat in_format = MTLPixelFormatInvalid, out_format = MTLPixelFormatInvalid;
   bool unsupported = false;
 };
-SpatialState g_spatial;
+SpatialState g_spatial, g_spatial_scene;
 
 struct TemporalState {
   id<MTLFXTemporalScaler> scaler = nil;
@@ -27,18 +27,27 @@ struct TemporalState {
   bool unsupported = false;
 };
 TemporalState g_temporal;
+
+struct InterpolatorState {
+  id scaler = nil;  // id<MTLFXFrameInterpolator> (macOS/iOS 26)
+  NSUInteger in_w = 0, in_h = 0, out_w = 0, out_h = 0;
+  MTLPixelFormat color = MTLPixelFormatInvalid, depth = MTLPixelFormatInvalid, motion = MTLPixelFormatInvalid,
+                 ui = MTLPixelFormatInvalid, output = MTLPixelFormatInvalid;
+  bool unsupported = false;
+};
+InterpolatorState g_interpolator;
 std::mutex g_mutex;
 
 }  // namespace
 
 bool SpatialUpscale(plume::RenderCommandList* list, plume::RenderTexture* src, uint32_t src_width,
-                    uint32_t src_height, plume::RenderTexture* dst) {
+                    uint32_t src_height, plume::RenderTexture* dst, bool hdr_scene) {
   std::lock_guard lock(g_mutex);
-  if (g_spatial.unsupported) return false;
+  auto& s = hdr_scene ? g_spatial_scene : g_spatial;
+  if (s.unsupported) return false;
   id<MTLTexture> input = (__bridge id<MTLTexture>)src->getNativeHandle();
   id<MTLTexture> output = (__bridge id<MTLTexture>)dst->getNativeHandle();
   if (!input || !output) return false;
-  auto& s = g_spatial;
   if (!s.scaler || s.in_w != input.width || s.in_h != input.height || s.out_w != output.width ||
       s.out_h != output.height || s.in_format != input.pixelFormat || s.out_format != output.pixelFormat) {
     if (![MTLFXSpatialScalerDescriptor supportsDevice:input.device]) {
@@ -52,7 +61,8 @@ bool SpatialUpscale(plume::RenderCommandList* list, plume::RenderTexture* src, u
     desc.outputHeight = output.height;
     desc.colorTextureFormat = input.pixelFormat;
     desc.outputTextureFormat = output.pixelFormat;
-    desc.colorProcessingMode = MTLFXSpatialScalerColorProcessingModePerceptual;  // the presented (LDR) frame
+    desc.colorProcessingMode = hdr_scene ? MTLFXSpatialScalerColorProcessingModeHDR
+                                         : MTLFXSpatialScalerColorProcessingModePerceptual;  // the presented (LDR) frame
     s.scaler = [desc newSpatialScalerWithDevice:input.device];
     if (!s.scaler) return false;
     s.in_w = input.width, s.in_h = input.height, s.out_w = output.width, s.out_h = output.height;
@@ -124,6 +134,77 @@ bool TemporalScale(plume::RenderCommandList* list, const TemporalInputs& in) {
   s.reset = in.reset || fresh;
   [s encodeToCommandBuffer:cb];
   return true;
+}
+
+bool Interpolate(plume::RenderCommandList* list, const InterpolateInputs& in) {
+  std::lock_guard lock(g_mutex);
+  auto& t = g_interpolator;
+  if (t.unsupported) return false;
+  if (@available(macOS 26.0, iOS 26.0, *)) {
+    id<MTLTexture> color = (__bridge id<MTLTexture>)in.color->getNativeHandle();
+    id<MTLTexture> prev = (__bridge id<MTLTexture>)in.prev_color->getNativeHandle();
+    id<MTLTexture> ui = (__bridge id<MTLTexture>)in.ui->getNativeHandle();
+    id<MTLTexture> depth = (__bridge id<MTLTexture>)in.depth->getNativeHandle();
+    id<MTLTexture> motion = (__bridge id<MTLTexture>)in.motion->getNativeHandle();
+    id<MTLTexture> output = (__bridge id<MTLTexture>)in.output->getNativeHandle();
+    if (!color || !prev || !ui || !depth || !motion || !output) return false;
+    const NSUInteger in_w = std::min<NSUInteger>(in.input_width, depth.width);
+    const NSUInteger in_h = std::min<NSUInteger>(in.input_height, depth.height);
+    bool fresh = false;
+    if (!t.scaler || t.in_w != in_w || t.in_h != in_h || t.out_w != output.width || t.out_h != output.height ||
+        t.color != color.pixelFormat || t.depth != depth.pixelFormat || t.motion != motion.pixelFormat ||
+        t.ui != ui.pixelFormat || t.output != output.pixelFormat) {
+      t.scaler = nil;
+      if (![MTLFXFrameInterpolatorDescriptor supportsDevice:color.device]) {
+        t.unsupported = true;
+        return false;
+      }
+      MTLFXFrameInterpolatorDescriptor* desc = [MTLFXFrameInterpolatorDescriptor new];
+      desc.inputWidth = in_w;
+      desc.inputHeight = in_h;
+      desc.outputWidth = output.width;
+      desc.outputHeight = output.height;
+      desc.colorTextureFormat = color.pixelFormat;
+      desc.depthTextureFormat = depth.pixelFormat;
+      desc.motionTextureFormat = motion.pixelFormat;
+      desc.uiTextureFormat = ui.pixelFormat;
+      desc.outputTextureFormat = output.pixelFormat;
+      t.scaler = [desc newFrameInterpolatorWithDevice:color.device];
+      if (!t.scaler) {
+        t.unsupported = true;
+        return false;
+      }
+      t.in_w = in_w, t.in_h = in_h, t.out_w = output.width, t.out_h = output.height;
+      t.color = color.pixelFormat, t.depth = depth.pixelFormat, t.motion = motion.pixelFormat;
+      t.ui = ui.pixelFormat, t.output = output.pixelFormat;
+      fresh = true;
+    }
+    id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)list->beginExternalEncoding();
+    if (!cb) return false;
+    id<MTLFXFrameInterpolator> s = t.scaler;
+    s.colorTexture = color;
+    s.prevColorTexture = prev;
+    s.depthTexture = depth;
+    s.motionTexture = motion;
+    s.uiTexture = ui;
+    s.uiTextureComposited = YES;  // the finished frame: MetalFX takes the HUD out of it against colorTexture
+    s.outputTexture = output;
+    s.motionVectorScaleX = 1.0f;
+    s.motionVectorScaleY = 1.0f;
+    s.jitterOffsetX = in.jitter_x;
+    s.jitterOffsetY = in.jitter_y;
+    s.deltaTime = in.delta_time;
+    s.nearPlane = in.near_plane;
+    s.farPlane = in.far_plane;
+    s.fieldOfView = in.fov_degrees;
+    s.aspectRatio = in.aspect;
+    s.depthReversed = in.depth_reversed;
+    s.shouldResetHistory = in.reset || fresh;
+    [s encodeToCommandBuffer:cb];
+    return true;
+  }
+  t.unsupported = true;
+  return false;
 }
 
 }  // namespace gtav::native::metalfx

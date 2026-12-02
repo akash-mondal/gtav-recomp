@@ -222,7 +222,12 @@ REXCVAR_DEFINE_BOOL(gtav_native_slot_targets, false, "GTAV",
 REXCVAR_DEFINE_INT32(gtav_native_metalfx_aa, 0, "GTAV",
                      "Metal: MetalFX temporal anti-aliasing of the 3D scene, rendered at a share of the Xbox 360's "
                      "1280x720 and upscaled before the game's post-processing: 0 off, 1 native (100%), "
-                     "2 quality (80%), 3 balanced (60%), 4 performance (50%)");
+                     "2 quality (80%), 3 balanced (60%), 4 performance (50%); 5-7: those sizes with the spatial "
+                     "scaler instead (no anti-aliasing)");
+REXCVAR_DEFINE_BOOL(gtav_native_metalfx_framegen, false, "GTAV",
+                    "Metal (macOS/iOS 26): MetalFX frame generation, a frame interpolated between each two of "
+                    "the game's (30 fps shown as 60), the HUD and menus laid over it unmoved. Needs MetalFX "
+                    "anti-aliasing (its depth and motion). Live");
 REXCVAR_DEFINE_BOOL(gtav_native_map_r8_writeback, true, "GTAV",
                     "Write tiled 128x128 R8 resolves back to guest memory");
 REXCVAR_DEFINE_BOOL(gtav_native_defer_writebacks, true, "GTAV",
@@ -408,6 +413,10 @@ REXCVAR_DEFINE_BOOL(gtav_native_tile_penumbra_all, true, "GTAV",
 namespace plume {
 extern bool g_colorInputAttachments;  // plume-gtav.patch
 extern std::atomic<uint32_t> g_statRenderPasses;   // plume-gtav.patch
+#ifdef __APPLE__
+extern std::atomic<uint32_t> g_refusedTextureViews;  // plume-gtav.patch (Metal)
+extern std::atomic<uint32_t> g_failedRenderPipelines;  // plume-gtav.patch (Metal)
+#endif
 }
 
 namespace gtav::native {
@@ -1118,7 +1127,16 @@ class PipelineCompiler {
         queue_.pop_front();
       }
       auto t0 = std::chrono::steady_clock::now();
+#ifdef __APPLE__
+      const uint32_t failed_before = plume::g_failedRenderPipelines;
+#endif
       job->result = device->createGraphicsPipeline(job->desc);
+#ifdef __APPLE__
+      if (plume::g_failedRenderPipelines != failed_before)
+        REXLOG_WARN("[metal] pipeline refused by Metal (its draws are skipped): vs {:016X} ps {:016X}, depth format {}, "
+                    "{} color targets",
+                    job->vs, job->ps, uint32_t(job->desc.depthTargetFormat), job->desc.renderTargetCount);
+#endif
       job->done.store(true, std::memory_order_release);
       outstanding.fetch_sub(1, std::memory_order_acq_rel);
       double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -1588,7 +1606,16 @@ class PipelineWarmer {
         RenderSpecConstant specs[2];
         desc.specConstantsCount = SpecConstants(spec.value, specs);
         desc.specConstants = specs;
+#ifdef __APPLE__
+        const uint32_t failed_before = plume::g_failedRenderPipelines;
+#endif
         pipeline = device_->createGraphicsPipeline(desc);
+#ifdef __APPLE__
+        if (plume::g_failedRenderPipelines != failed_before)
+          REXLOG_WARN("[metal] warm-up pipeline refused by Metal (its draws are skipped): vs {:016X} ps {:016X}, depth "
+                      "format {}, {} color targets",
+                      rec->vs, rec->ps, uint32_t(desc.depthTargetFormat), desc.renderTargetCount);
+#endif
       }
       {
         std::lock_guard lock(mutex_);
@@ -1797,6 +1824,9 @@ struct CachedBuffer {
   std::atomic<uint64_t> checked_frame{~0ull};  // (record contexts read it without the entry's lock)
   uint64_t sampled = 0;              // SampledHash at the last full check
   uint64_t full_frame = ~0ull;       // frame of the last full hash
+  // Its contents changed after it was made: rewritten in place by the game (the player car's
+  // deformed vertices), so the sampled check is not trusted for it any more (ValidateBuffer).
+  bool rewritten = false;
   WatchState watch;
   // Hashed ahead on the hash pool at the start of the frame (PreHash): valid for pre_frame.
   uint64_t pre_frame = ~0ull, pre_index = 0, pre_size = 0;
@@ -2719,6 +2749,10 @@ struct Backend::Impl {
   // a pass writes camera motion (depth reprojected with the previous frame's view-projection, read
   // from the scene draws' gWorld c0-c3 and gWorldViewProj c8-c11) and depth, MetalFX resolves the
   // history, and the result goes back into the scene target.
+  // G-buffer stencil bits whose pixels the motion pass treats as moving with the camera
+  // (GTAV_TAA_STILL_BITS overrides). GTA V's G-buffer stencil: 0 the world, 2 vehicles, 5 peds,
+  // 3/7 foliage, 0x80 set on the player (0x81, seen in frame dumps with GTAV_TAA_DEBUG=6).
+  static constexpr uint32_t kTaaStillBits = 0x80;
   struct TemporalAA {
     bool active = false;                  // this frame
     size_t resolve_command = ~size_t(0);  // f.commands index of the scene's last HDR resolve
@@ -2727,6 +2761,10 @@ struct Backend::Impl {
     float vp[16] = {}, previous_vp[16] = {};  // row vectors, as GTA's shaders
     uint32_t width = 0, height = 0, output_width = 0;
     std::unique_ptr<RenderTexture> motion, depth, output;
+    uint32_t motion_descriptor = 0;  // (frame dumps)
+    // The frame's first full-size depth resolve of the scene (after the G-buffer, before the
+    // lighting rewrites the stencil): its packed copy has the G-buffer's stencil in blue.
+    uint32_t gbuffer_stencil = 0;
     std::unique_ptr<RenderFramebuffer> framebuffer;
     std::unique_ptr<RenderPipelineLayout> layout;
     std::unique_ptr<RenderShader> ps;
@@ -2735,6 +2773,14 @@ struct Backend::Impl {
     float scene_scale = 1.0f;  // the scene phase's target scale (the preset's share of rs)
     bool failed = false;
     uint32_t logged = 0;
+    // This frame's run, for frame generation: history reset, and the camera's projection.
+    bool ran = false, reset = false;
+    bool spatial = false;
+    // gViewInverse (c12-c15) of the same draw: the camera's right, up, back and position rows
+    // (captures and the track log).
+    float view_inverse[16] = {};
+    bool has_view_inverse = false;  // --gtav_native_metalfx_aa 5-7: spatial upscaling of the scene instead
+    float fov = 60.0f, aspect = 16.0f / 9.0f, near_plane = 0.1f, far_plane = 10000.0f;
   } taa;
   size_t current_command = 0;
 
@@ -2793,7 +2839,7 @@ struct Backend::Impl {
       set.addTexture(0, kTextureDescriptors);
       set.end(true, kTextureDescriptors);
       lb.addDescriptorSet(set);
-      lb.addPushConstant(0, 4, 80, RenderShaderStageFlag::VERTEX | RenderShaderStageFlag::PIXEL);
+      lb.addPushConstant(0, 4, 96, RenderShaderStageFlag::VERTEX | RenderShaderStageFlag::PIXEL);
       lb.end();
       taa.layout = lb.create(device);
       taa.ps = CreateShader(device, g_native_taa_motion_ps, sizeof(g_native_taa_motion_ps), "PSMotion");
@@ -2818,6 +2864,8 @@ struct Backend::Impl {
     if (taa.width != w || taa.height != h || taa.output_width != ow || taa.output_format != scene->format) {
       taa.framebuffer.reset();
       taa.motion = device->createTexture(RenderTextureDesc::ColorTarget(w, h, RenderFormat::R16G16_FLOAT));
+      if (!taa.motion_descriptor) taa.motion_descriptor = AllocDescriptor();
+      texture_set->setTexture(taa.motion_descriptor, taa.motion.get(), RenderTextureLayout::SHADER_READ);
       taa.depth = device->createTexture(RenderTextureDesc::DepthTarget(w, h, RenderFormat::D32_FLOAT));
       RenderTextureDesc out = RenderTextureDesc::ColorTarget(ow, oh, scene->format);
       out.flags |= RenderTextureFlag::UNORDERED_ACCESS;
@@ -2834,7 +2882,20 @@ struct Backend::Impl {
     else reset = true;
     // A cut (the camera jumped): no history.
     if (!reset && (std::fabs(reproject[12]) > 0.5f || std::fabs(reproject[13]) > 0.5f)) reset = true;
+    taa.reset = reset;
+    if (taa.camera) CameraProjection();
 
+    // GTAV_TAA_DEBUG (bring-up): 1 history reset every frame, 2 no MetalFX (output = the scene),
+    // 3 auto exposure off, 6 stencil values in the motion target's dump.
+    static const int taa_debug = [] { const char* e = std::getenv("GTAV_TAA_DEBUG"); return e ? std::atoi(e) : 0; }();
+    if (taa.spatial) {
+      Transition(list, scene->texture.get(), RenderTextureLayout::SHADER_READ);
+      if (!metalfx::SpatialUpscale(list, scene->texture.get(), w, h, taa.output.get(), true)) {
+        taa.failed = true;
+        REXLOG_WARN("[metal] MetalFX spatial upscaling of the scene is not available; off");
+        return scene;
+      }
+    } else {
     InvalidateDrawState();
     Transition(list, depth->texture.get(), RenderTextureLayout::SHADER_READ);
     Transition(list, taa.motion.get(), RenderTextureLayout::COLOR_WRITE);
@@ -2847,15 +2908,26 @@ struct Backend::Impl {
     list->setPipeline(taa.pipeline.get());
     list->setGraphicsDescriptorSet(texture_set.get(), 0);
     struct {
-      uint32_t depth, pad;
+      uint32_t depth, stencil;
       float size[2];
       float reproject[16];
-    } push{depth->descriptor, 0, {float(w), float(h)}, {}};
+      uint32_t still_bits, debug, pad[2];
+    } push{depth->descriptor, taa.gbuffer_stencil, {float(w), float(h)}, {}, 0, 0, {}};
     std::memcpy(push.reproject, reproject, sizeof(reproject));
+    static const uint32_t still_bits = [] {
+      const char* e = std::getenv("GTAV_TAA_STILL_BITS");
+      return e ? uint32_t(std::strtoul(e, nullptr, 0)) : kTaaStillBits;
+    }();
+    push.still_bits = still_bits;
+    push.debug = taa_debug == 6;  // GTAV_TAA_DEBUG=6: stencil values in the motion dump
     list->setGraphicsPushConstants(0, &push, 0, sizeof(push));
     list->drawInstanced(3, 1, 0, 0);
     Transition(list, taa.motion.get(), RenderTextureLayout::SHADER_READ);
     Transition(list, taa.depth.get(), RenderTextureLayout::SHADER_READ);
+    if (dumping) {  // the motion target (x: pixels / 255 in red; GTAV_TAA_DEBUG=6: the stencil value)
+      const uint32_t none[6] = {};
+      DumpTexture(list, taa.motion_descriptor, uint32_t(RenderFormat::R16G16_FLOAT), w, h, 0xEEEE0078, 0xF00078, none);
+    }
     Transition(list, scene->texture.get(), RenderTextureLayout::SHADER_READ);
     metalfx::TemporalInputs in;
     in.color = scene->texture.get();
@@ -2867,9 +2939,6 @@ struct Backend::Impl {
     in.jitter_y = taa.jitter[1] * scene->scale;
     in.reset = reset;
     in.depth_reversed = true;  // GTA V: near is 1 (GEQUAL tests, depth cleared to 0)
-    // GTAV_TAA_DEBUG (bring-up): 1 history reset every frame, 2 no MetalFX (output = the scene),
-    // 3 auto exposure off.
-    static const int taa_debug = [] { const char* e = std::getenv("GTAV_TAA_DEBUG"); return e ? std::atoi(e) : 0; }();
     if (taa_debug == 1) in.reset = true;
     in.auto_exposure = taa_debug != 3;
     if (taa_debug == 2) {
@@ -2882,6 +2951,7 @@ struct Backend::Impl {
       taa.failed = true;
       REXLOG_WARN("[metal] MetalFX anti-aliasing is not available on this device; off");
       return scene;
+    }
     }
     RenderTarget* out = scene;
     if (w != ow || h != oh) {  // upscaled: into the post phase's target of this surface
@@ -2900,9 +2970,130 @@ struct Backend::Impl {
     InvalidateDrawState();
     if (dumping) DumpTarget(list, out, 0x77);  // the anti-aliased scene as the resolve reads it
     if (taa.logged++ == 0)
-      REXLOG_INFO("[metal] MetalFX anti-aliasing {}x{} -> {}x{} (camera {}, depth descriptor {})", w, h, ow, oh,
+      REXLOG_INFO("[metal] MetalFX {} {}x{} -> {}x{} (camera {}, depth descriptor {})",
+                  taa.spatial ? "spatial upscaling of the scene" : "anti-aliasing", w, h, ow, oh,
                   taa.camera ? "found" : "missing", depth->descriptor);
+    taa.ran = !taa.spatial;  // (frame generation needs the motion pass)
     return out;
+  }
+
+  // The camera's projection from its view-projection (row vectors: clip = p * V * P, V a rigid
+  // transform, P perspective with w = view z): the length of VP's first, second and depth columns
+  // is P's x and y scales and depth slope, depth = a + b / z.
+  void CameraProjection() {
+    const float* m = taa.vp;
+    auto col = [m](int j, int k) { return m[j] * m[k] + m[4 + j] * m[4 + k] + m[8 + j] * m[8 + k]; };
+    const float wl = std::sqrt(col(3, 3));
+    if (!(wl > 1e-6f)) return;
+    const float xs = std::sqrt(col(0, 0)) / wl, ys = std::sqrt(col(1, 1)) / wl;
+    const float a = col(2, 3) / (wl * wl), b = (m[14] - a * m[15]) / wl;
+    if (!(xs > 1e-6f) || !(ys > 1e-6f)) return;
+    taa.fov = 2.0f * std::atan(1.0f / ys) * 57.29578f;
+    taa.aspect = ys / xs;
+    // Reversed depth (1 near, 0 far): near = b / (1 - a), far = -b / a (a = 0: infinitely far).
+    const float n = std::fabs(1.0f - a) > 1e-6f ? b / (1.0f - a) : 0.0f;
+    const float fr = std::fabs(a) > 1e-9f ? -b / a : 0.0f;
+    if (std::isfinite(n) && n > 0.0f) taa.near_plane = n;
+    taa.far_plane = std::isfinite(fr) && fr > taa.near_plane ? fr : 100000.0f;
+  }
+
+  // MetalFX frame generation (--gtav_native_metalfx_framegen). The frame interpolator needs the
+  // frame without its HUD: GTA V's post-processing ends with a resolve of the finished 3D image
+  // (1280x720, 8_8_8_8), one full-screen draw puts it into the target the HUD is then drawn into,
+  // and that target is resolved to the front buffer. Right after that draw, the target is copied
+  // out (two copies, this frame's and the previous one's). The finished frame is the UI texture:
+  // MetalFX tells the HUD (and anything else drawn over the 3D image) apart from the scene by it.
+  struct FrameGenState {
+    size_t hudless_command = ~size_t(0);  // f.commands index of the draw after which the copy is taken
+    std::unique_ptr<RenderTexture> hudless[2], output;  // output: as the front buffer
+    uint32_t width = 0, height = 0, output_descriptor = 0;
+    RenderFormat format = RenderFormat::UNKNOWN, output_format = RenderFormat::UNKNOWN;
+    int current = 0;
+    bool captured = false, have_previous = false, failed = false;
+    uint32_t logged = 0;
+  } fg;
+
+  void CaptureHudless(RenderCommandList* list) {
+    RenderTarget* t = bound_color[0];
+    if (!t || !t->texture || t->msaa) return;
+    const uint32_t w = Sz(1280, t->scale), h = Sz(720, t->scale);
+    if (fg.width != w || fg.height != h || fg.format != t->format) {
+      for (auto& h2 : fg.hudless) {
+        RenderTextureDesc d = RenderTextureDesc::ColorTarget(w, h, t->format);
+        h2 = device->createTexture(d);
+      }
+      fg.width = w, fg.height = h, fg.format = t->format;
+      fg.have_previous = false;
+    }
+    RenderTexture* dst = fg.hudless[fg.current].get();
+    InvalidateDrawState();
+    Transition(list, t->texture.get(), RenderTextureLayout::COPY_SOURCE);
+    Transition(list, dst, RenderTextureLayout::COPY_DEST);
+    RenderBox box(0, 0, int32_t(std::min(w, Sz(t->width, t->scale))), int32_t(std::min(h, Sz(t->height, t->scale))));
+    list->copyTextureRegion(RenderTextureCopyLocation::Subresource(dst), RenderTextureCopyLocation::Subresource(t->texture.get()),
+                            0, 0, 0, &box);
+    Transition(list, dst, RenderTextureLayout::SHADER_READ);
+    bound_fb = nullptr;  // the copy ended the render pass: the next draw binds its framebuffer again
+    InvalidateDrawState();
+    fg.captured = true;
+  }
+
+  // The interpolated frame between the previous frame and this one (front: this frame as shown),
+  // recorded into list (submitted after the frame's own). Its descriptor, or 0: none this frame.
+  uint32_t FrameGen(RenderCommandList* list, RenderTexture* front, float delta_time) {
+    const bool ready = fg.captured && taa.ran && !fg.failed && front;
+    if (!ready || front_w != fg.width || front_h != fg.height) {
+      if (ready && fg.logged++ < 4)
+        REXLOG_INFO("[metal] frame generation: front {}x{} does not match the HUD-less copy {}x{}", front_w, front_h,
+                    fg.width, fg.height);
+      fg.have_previous = false;
+      return 0;
+    }
+    if (!fg.output || fg.output_format != front_format) {
+      RenderTextureDesc out = RenderTextureDesc::ColorTarget(fg.width, fg.height, front_format);
+      out.flags |= RenderTextureFlag::UNORDERED_ACCESS;
+      fg.output = device->createTexture(out);
+      if (!fg.output_descriptor) fg.output_descriptor = AllocDescriptor();
+      texture_set->setTexture(fg.output_descriptor, fg.output.get(), RenderTextureLayout::SHADER_READ);
+      fg.output_format = front_format;
+    }
+    const int cur = fg.current;
+    fg.current ^= 1;
+    if (!fg.have_previous) {
+      fg.have_previous = true;
+      return 0;  // the first frame: nothing to interpolate from yet
+    }
+    Transition(list, fg.hudless[cur].get(), RenderTextureLayout::SHADER_READ);
+    Transition(list, fg.hudless[cur ^ 1].get(), RenderTextureLayout::SHADER_READ);
+    Transition(list, front, RenderTextureLayout::SHADER_READ);
+    Transition(list, taa.depth.get(), RenderTextureLayout::SHADER_READ);
+    Transition(list, taa.motion.get(), RenderTextureLayout::SHADER_READ);
+    Transition(list, fg.output.get(), RenderTextureLayout::GENERAL);
+    metalfx::InterpolateInputs in;
+    in.color = fg.hudless[cur].get();
+    in.prev_color = fg.hudless[cur ^ 1].get();
+    in.ui = front;
+    in.depth = taa.depth.get();
+    in.motion = taa.motion.get();
+    in.output = fg.output.get();
+    in.input_width = taa.width, in.input_height = taa.height;
+    in.jitter_x = taa.jitter[0] * taa.scene_scale;
+    in.jitter_y = taa.jitter[1] * taa.scene_scale;
+    in.delta_time = delta_time;
+    in.near_plane = taa.near_plane, in.far_plane = taa.far_plane;
+    in.fov_degrees = taa.fov, in.aspect = taa.aspect;
+    in.reset = taa.reset;
+    in.depth_reversed = true;
+    if (!metalfx::Interpolate(list, in)) {
+      fg.failed = true;
+      REXLOG_WARN("[metal] MetalFX frame generation is not available on this device (needs macOS/iOS 26); off");
+      return 0;
+    }
+    Transition(list, fg.output.get(), RenderTextureLayout::SHADER_READ);
+    if (fg.logged++ == 0)
+      REXLOG_INFO("[metal] MetalFX frame generation {}x{} (motion {}x{}, fov {:.1f}, aspect {:.3f}, near {:.3f}, far {:.0f})",
+                  fg.width, fg.height, taa.width, taa.height, taa.fov, taa.aspect, taa.near_plane, taa.far_plane);
+    return fg.output_descriptor;
   }
 
   // MetalFX upscaling: this command belongs to the frame's scene phase (its targets are scaled).
@@ -2925,8 +3116,16 @@ struct Backend::Impl {
         return false;
       };
       if (!covered(0, 4) || !covered(8, 4)) return;
+      taa.has_view_inverse = covered(12, 4);
+    } else {
+      taa.has_view_inverse = true;
     }
     const uint8_t* c = f.At(d.vs_consts);
+    if (taa.has_view_inverse)
+      for (int i = 0; i < 16; i++) {
+        uint32_t v = be32(c + 192 + 4 * i);  // c12-c15
+        std::memcpy(&taa.view_inverse[i], &v, 4);
+      }
     float w[16], wvp[16], iw[16];
     for (int i = 0; i < 16; i++) {
       uint32_t a = be32(c + 4 * i), b = be32(c + 128 + 4 * i);  // c0-c3, c8-c11
@@ -3098,6 +3297,13 @@ struct Backend::Impl {
                   "({} MB), {} render targets (~{} MB at 4 B/px)",
                   textures.size(), total / 1048576.0, budget >> 20, buffers.size(), buffer_bytes / 1048576.0,
                   upload_chunks, (upload_chunks * kUploadChunk) >> 20, targets.size(), target_bytes >> 20);
+#ifdef __APPLE__
+      static uint32_t refused_logged = 0;
+      if (const uint32_t refused = plume::g_refusedTextureViews; refused != refused_logged) {
+        REXLOG_WARN("[metal] {} texture views Metal could not make as asked (format kept or range clamped)", refused);
+        refused_logged = refused;
+      }
+#endif
     }
     if (total <= budget) return;
     std::vector<std::pair<uint64_t, uint64_t>> idle;  // used_frame, key
@@ -3711,7 +3917,12 @@ struct Backend::Impl {
     t.height = height;
     t.msaa = msaa;
     t.depth = depth;
-    t.scale = scene_phase ? taa.scene_scale : rs != 1.0f && !msaa && pitch >= 1280 ? rs : 1.0f;
+    // Full-width single-sampled targets only, in the MetalFX scene phase as with the render scale:
+    // the small ones are screen tiles and downsamples the game reads back by texel (the sun's
+    // tiled lighting reads its 80x45 tile records as guest memory; scaled, they lost rows and the
+    // row of tiles at the predicated-tiling split took a neighbour's: a dark line over the screen).
+    const bool full_width = !msaa && pitch >= 1280;
+    t.scale = !full_width ? 1.0f : scene_phase ? taa.scene_scale : rs;
     RenderMultisampling ms(SampleCount(msaa));
     const uint32_t tw = Sz(t.width, t.scale), th = Sz(t.height, t.scale);
     t.texture = device->createTexture(depth ? RenderTextureDesc::DepthTarget(tw, th, t.format, ms)
@@ -5441,8 +5652,18 @@ struct Backend::Impl {
     RenderTarget* color[4] = {};
     RenderTarget* depth = nullptr;
     uint32_t count = ActiveTargets(r, std::min(height, kMaxTargetRows), color, &depth, (dc & 3) != 0);
-    const bool taa_scene = taa.active && SceneDraw(r, dc, depth);
-    if (taa_scene && !taa.camera) CaptureCamera(f, d);
+    // Frame dumps: the depth and stencil the sun's tiled lighting tests against, before its first draw.
+    if (dumping && d.vs_hash == 0xE43FC991314379AEull && !stencil_snapped && depth) {
+      stencil_snapped = true;
+      StencilSnapshot(list, depth, 0x5050);
+    }
+    // (and at the first of GTA's depth-restore strips, vs 5A4385B7, after the shadow maps)
+    if (dumping && d.vs_hash == 0x5A4385B7FE6CD154ull && !strip_snapped && depth && depth->width == 1280) {
+      strip_snapped = true;
+      StencilSnapshot(list, depth, 0x5151);
+    }
+    const bool scene_draw = !taa.camera || taa.active ? SceneDraw(r, dc, depth) : false;
+    if (scene_draw && !taa.camera) CaptureCamera(f, d);  // (also without anti-aliasing: captures, track log)
     if (count == 0 && !depth) {
       stat_skipped++;
       return false;
@@ -5654,7 +5875,12 @@ struct Backend::Impl {
     }
     // MetalFX anti-aliasing: the scene's draws move by this frame's sub-pixel jitter (NDC: y up).
     static const int taa_debug_jitter = [] { const char* e = std::getenv("GTAV_TAA_DEBUG"); return e ? std::atoi(e) : 0; }();
-    if (taa_scene && tw && th && taa_debug_jitter != 4) {
+    // Every full-width draw before the scene's resolve, not only those depth-tested into the scene
+    // depth: unjittered draws into the same targets (G-buffer passes without a depth test) left
+    // MetalFX resolving one sample against another, and fine patterns (Franklin's wallpaper) came out
+    // as bands and diagonal stripes.
+    const bool jitter_draw = taa.active && tw == 1280 && current_command <= taa.resolve_command;
+    if (jitter_draw && th && taa_debug_jitter != 4) {
       float half[2];
       std::memcpy(half, word(130), sizeof(half));
       half[0] += 2.0f * taa.jitter[0] / float(tw);
@@ -5904,8 +6130,19 @@ struct Backend::Impl {
     // Large buffers: a sampled hash every frame and a full one every 8 frames. (It leaves the
     // watch epoch alone: only a full hash makes the copy current.)
     constexpr uint64_t kSmallBuffer = 64 << 10;
-    if (b.buffer && guest_size > kSmallBuffer && b.size == host_size && frame - b.full_frame < 8 &&
+    // Not for buffers seen rewritten in place: their 16 sampled runs kept matching while other
+    // vertices changed (12-03: the player car's 200 KB vertex buffer, missed for up to 7 frames,
+    // drew the car's old vertices with the new index lists, huge planes across the sky).
+    if (b.buffer && guest_size > kSmallBuffer && b.size == host_size && frame - b.full_frame < 8 && !b.rewritten &&
         !REXCVAR_GET(gtav_native_exact_cache) && SampledHash(guest, guest_size) == b.sampled) {
+      // GTAV_VERIFY_SAMPLED=1 (diagnostic): a full hash as well, logging buffers the samples missed.
+      static const bool verify_sampled = std::getenv("GTAV_VERIFY_SAMPLED") != nullptr;
+      if (verify_sampled && Hash(guest, guest_size) != b.content) {
+        static std::atomic<uint32_t> missed{0};
+        if (missed++ < 200)
+          REXLOG_WARN("[native] sampled hash missed a change: buffer {:08X} ({} KB), {} frames after its full hash",
+                      physical, guest_size >> 10, frame - b.full_frame);
+      }
       b.checked_frame.store(frame, std::memory_order_release);
       return b.buffer.get();
     }
@@ -5936,7 +6173,10 @@ struct Backend::Impl {
       if (guest_size) std::memcpy(source, guest, size_t(guest_size));
       content = Hash(source, guest_size);
       if (guest_size > kSmallBuffer) b.sampled = SampledHash(source, guest_size);
-      if (b.buffer) rc.dead_buffers.push_back(std::move(b.buffer));  // an in-flight frame may read it
+      if (b.buffer) {
+        if (b.size == host_size) b.rewritten = true;  // same range, new contents: hashed in full from now on
+        rc.dead_buffers.push_back(std::move(b.buffer));  // an in-flight frame may read it
+      }
       b.buffer = device->createBuffer(RenderBufferDesc::UploadBuffer(
           std::max<uint64_t>(host_size, 16), RenderBufferFlag::VERTEX | RenderBufferFlag::INDEX));
       ConvertInto(rc, static_cast<uint8_t*>(b.buffer->map()), host_size, [&](uint8_t* out) { convert(out, source); });
@@ -6670,6 +6910,8 @@ struct Backend::Impl {
       dst.descriptor = AllocDescriptor();
       texture_set->setTexture(dst.descriptor, dst.texture.get(), RenderTextureLayout::SHADER_READ, dst.view.get());
     }
+    if (taa.active && !taa.gbuffer_stencil && dw == 1280 && dh == 720 && current_command < taa.resolve_command)
+      taa.gbuffer_stencil = dst.descriptor;
     Transition(list, src->texture.get(), RenderTextureLayout::DEPTH_READ);
     Transition(list, dst.texture.get(), RenderTextureLayout::COLOR_WRITE);
     list->setFramebuffer(dst.framebuffer.get());
@@ -6707,6 +6949,49 @@ struct Backend::Impl {
                             bh, bx, by});
     }
     Transition(list, dst.texture.get(), RenderTextureLayout::SHADER_READ);
+  }
+
+  // Frame dumps: the depth target's depth and stencil packed as WriteDepthPack does (stencil in
+  // blue), dumped as 0xCCCC0000 | index (the stencil a stencil-tested pass is about to read).
+  bool stencil_snapped = false, strip_snapped = false;  // this frame's (StencilSnapshot in DrawFront)
+  std::unique_ptr<RenderTexture> stencil_snap;
+  std::unique_ptr<RenderFramebuffer> stencil_snap_fb;
+  uint32_t stencil_snap_descriptor = 0, stencil_snap_w = 0, stencil_snap_h = 0;
+  void StencilSnapshot(RenderCommandList* list, RenderTarget* depth, uint32_t index) {
+    if (!depth || !depth->texture || !depth->descriptor || !depth->stencil_descriptor || !depth_pack_pipeline) return;
+    const uint32_t w = Sz(depth->width, depth->scale), h = Sz(depth->height, depth->scale);
+    if (!stencil_snap || stencil_snap_w != w || stencil_snap_h != h) {
+      stencil_snap = device->createTexture(RenderTextureDesc::ColorTarget(w, h, RenderFormat::R8G8B8A8_UNORM));
+      const RenderTexture* color = stencil_snap.get();
+      stencil_snap_fb = device->createFramebuffer(RenderFramebufferDesc(&color, 1));
+      if (!stencil_snap_descriptor) stencil_snap_descriptor = AllocDescriptor();
+      texture_set->setTexture(stencil_snap_descriptor, stencil_snap.get(), RenderTextureLayout::SHADER_READ);
+      stencil_snap_w = w, stencil_snap_h = h;
+    }
+    InvalidateDrawState();
+    Transition(list, depth->texture.get(), RenderTextureLayout::DEPTH_READ);
+    Transition(list, stencil_snap.get(), RenderTextureLayout::COLOR_WRITE);
+    list->setFramebuffer(stencil_snap_fb.get());
+    bound_fb = nullptr;
+    list->setViewports(RenderViewport(0, 0, float(w), float(h)));
+    list->setScissors(RenderRect(0, 0, int32_t(w), int32_t(h)));
+    list->setGraphicsPipelineLayout(layout.get());
+    list->setPipeline(depth_pack_pipeline.get());
+    list->setGraphicsDescriptorSet(texture_set.get(), 0);
+    list->setGraphicsDescriptorSet(texture_set.get(), 1);
+    list->setGraphicsDescriptorSet(texture_set.get(), 2);
+    list->setGraphicsDescriptorSet(sampler_set.get(), 3);
+    float one = 1.0f;
+    int32_t push[6] = {int32_t(depth->descriptor), int32_t(depth->stencil_descriptor), 0, 0, 0, 1};  // 20e4, as 24_8_FLOAT
+    std::memcpy(&push[4], &one, 4);
+    list->setGraphicsPushConstants(0, push, 0, sizeof(push));
+    ResetDrawState(kDsPush);
+    list->drawInstanced(3, 1, 0, 0);
+    Transition(list, stencil_snap.get(), RenderTextureLayout::SHADER_READ);
+    const uint32_t none[6] = {};
+    DumpTexture(list, stencil_snap_descriptor, uint32_t(RenderFormat::R8G8B8A8_UNORM), depth->width,
+                std::min(depth->height, 720u), 0xCCCC0000 | index, 0xCC0000 | index, none);
+    InvalidateDrawState();
   }
 
   // Resolves written out in the guest memory layout (native_memory.hlsl), keyed by guest address:
@@ -6971,6 +7256,9 @@ struct Backend::Impl {
 
   void QueueWriteback(RenderCommandList* list, ResolvedTexture& r, uint32_t address) {
     if (!memory_pipeline || r.width * r.height > kWritebackMaxTexels) return;
+    // GTAV_SKIP_WB="addr,addr" (testing): those resolves are not written back to guest memory.
+    static const std::string skip_wb = [] { const char* e = std::getenv("GTAV_SKIP_WB"); return std::string(e ? e : ""); }();
+    if (!skip_wb.empty() && skip_wb.find(fmt::format("{:08X}", address)) != std::string::npos) return;
     GuestLayout g;
     const bool map_r8 = REXCVAR_GET(gtav_native_map_r8_writeback) &&
                         r.format == RenderFormat::R8_UNORM && r.width == 128 && r.height == 128 &&
@@ -7767,20 +8055,27 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
     consts(n.ps_consts, n.ps_use);
   };
   size_t next_draw = 0;  // index in f.commands of the first kDraw after the current command
+  s.stencil_snapped = s.strip_snapped = false;
   s.MarkCubeSkips(f);
   // MetalFX anti-aliasing: this frame's jitter (Halton 2,3 over 8 frames) and the resolve it runs at,
   // the frame's last colour resolve of a 1280x720 16_16_16_16 copy (the HDR scene the
   // post-processing reads).
-  static constexpr float kTaaScale[5] = {1.0f, 1.0f, 0.8f, 0.6f, 0.5f};
-  const int32_t taa_preset = std::clamp(REXCVAR_GET(gtav_native_metalfx_aa), 0, 4);
+  // 5-7: the spatial scaler instead (no jitter, no history), for comparison on phones.
+  static constexpr float kTaaScale[8] = {1.0f, 1.0f, 0.8f, 0.6f, 0.5f, 0.8f, 0.6f, 0.5f};
+  const int32_t taa_preset = std::clamp(REXCVAR_GET(gtav_native_metalfx_aa), 0, 7);
   s.taa.active = g_metal && taa_preset > 0 && !s.taa.failed;
-  s.taa.scene_scale = s.taa.active ? kTaaScale[taa_preset] * s.rs : s.rs;
+  s.taa.spatial = taa_preset >= 5;
+  // In sixteenths: every 16-pixel boundary of the Xbox's 1280x720 stays on a whole pixel (the
+  // predicated-tiling split at row 384, the sun lighting's 16x16 tiles). At 0.6 the split fell at
+  // 230.4 and a dark line ran across the screen there when looking down in the sun.
+  s.taa.scene_scale = s.taa.active ? std::max(1.0f, std::round(kTaaScale[taa_preset] * s.rs * 16.0f)) / 16.0f : s.rs;
   s.taa.camera = false;
+  s.taa.has_view_inverse = false;
   s.taa.resolve_command = ~size_t(0);
   if (s.taa.active) {
     const uint32_t phase = uint32_t(s.frame % 8) + 1;
-    s.taa.jitter[0] = Impl::Halton(phase, 2) - 0.5f;
-    s.taa.jitter[1] = Impl::Halton(phase, 3) - 0.5f;
+    s.taa.jitter[0] = s.taa.spatial ? 0.0f : Impl::Halton(phase, 2) - 0.5f;
+    s.taa.jitter[1] = s.taa.spatial ? 0.0f : Impl::Halton(phase, 3) - 0.5f;
     for (size_t ci = 0; ci < f.commands.size(); ci++) {
       if (f.commands[ci].kind != CommandKind::kResolve) continue;
       const auto& rc = f.resolves[f.commands[ci].index];
@@ -7796,13 +8091,51 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
       s.taa.scene_scale = s.rs;
     }
   }
+  // Frame generation: the draw that copies the finished 3D image into the HUD's target, the first
+  // after the last 1280x720 8_8_8_8 resolve before the frame's final one (see FrameGenState).
+  s.taa.ran = false;
+  s.taa.gbuffer_stencil = 0;
+  s.fg.captured = false;
+  s.fg.hudless_command = ~size_t(0);
+  if (s.taa.active && REXCVAR_GET(gtav_native_metalfx_framegen) && !s.fg.failed) {
+    size_t last = ~size_t(0), before = ~size_t(0);
+    for (size_t ci = s.taa.resolve_command + 1; ci < f.commands.size(); ci++) {
+      if (f.commands[ci].kind != CommandKind::kResolve) continue;
+      const auto& rc = f.resolves[f.commands[ci].index];
+      const uint32_t* words = rc.dest_words + 7;
+      const uint32_t dw = (words[2] & 0x1FFF) + 1, dh = ((words[2] >> 13) & 0x1FFF) + 1;
+      if ((rc.flags & 7) < 4 && dw == 1280 && dh == 720 && (words[1] & 0x3F) == 6 &&
+          regs::Surface(f.At(rc.regs)).pitch == 1280)
+        before = last, last = ci;
+    }
+    if (before != ~size_t(0))
+      for (size_t ci = before + 1; ci < last; ci++)
+        if (f.commands[ci].kind == CommandKind::kDraw) {
+          s.fg.hudless_command = ci;
+          break;
+        }
+  }
   const double setup_ms = ms_since(exec_start);
+  // GTAV_SLOW_EVERY=N (+ GTAV_SLOW_MS, default 25; testing): every Nth frame stalls before its
+  // commands are read, as the phone's slow records did when the sun's shadows broke for a frame.
+  static const int slow_every = [] { const char* e = std::getenv("GTAV_SLOW_EVERY"); return e ? std::atoi(e) : 0; }();
+  static const int slow_ms = [] { const char* e = std::getenv("GTAV_SLOW_MS"); return e ? std::atoi(e) : 25; }();
+  // GTAV_SLOW_SPREAD=1: the stall spread over the frame's commands in 16 steps instead.
+  static const bool slow_spread = std::getenv("GTAV_SLOW_SPREAD") != nullptr;
+  const bool slow_frame = slow_every > 0 && f.index % uint64_t(slow_every) == 0;
+  if (slow_frame) {
+    if (!slow_spread) std::this_thread::sleep_for(std::chrono::milliseconds(slow_ms));
+    REXLOG_INFO("[native] slow test: guest frame {} stalled {} ms{}", f.index, slow_ms, slow_spread ? " (spread)" : "");
+  }
+  const size_t slow_step = slow_frame && slow_spread ? std::max<size_t>(1, f.commands.size() / 16) : 0;
   const auto loop_start = SlowClock::now();
   double kind_ms[4] = {}, slowest_ms = 0;
   size_t slowest = ~size_t(0);
   for (size_t ci = 0; ci < f.commands.size(); ci++) {
     const auto& c = f.commands[ci];
     s.current_command = ci;
+    if (slow_step && ci % slow_step == slow_step / 2)
+      std::this_thread::sleep_for(std::chrono::microseconds(slow_ms * 1000 / 16));
     const auto command_start = SlowClock::now();
     struct CommandTimer {  // charges the command's time on every path out of this iteration
       double* kind_ms; double* slowest_ms; size_t* slowest; size_t ci; uint32_t kind; SlowClock::time_point t;
@@ -7828,6 +8161,7 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
         s.cur_draw = c.index;
         s.Draw(list, f, f.draws[c.index]);
         s.cur_draw = c.index + 1;
+        if (ci == s.fg.hudless_command && !s.stream) s.CaptureHudless(list);
         s.pass_draws++;
         if (!s.stream) DrawsRecorded(c.index + 1);  // (stream mode: when its record is played)
         if (s.seqdiag) {
@@ -8031,7 +8365,10 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
     // The front texture's size and format (a held copy has the same), for MetalFxUpscale.
     s.front_w = uint32_t(float(r->width) * r->scale + 0.5f), s.front_h = uint32_t(float(r->height) * r->scale + 0.5f);
     s.front_format = r->format;
-    if (RenderTexture* held = s.HoldFront(list, *r, lost, front_descriptor)) return held;
+    if (RenderTexture* held = s.HoldFront(list, *r, lost, front_descriptor)) {
+      s.fg.captured = false;  // an earlier frame is shown: this frame's HUD-less copy is not of it
+      return held;
+    }
     // The acceptance count for "no flicker": every frame that reached the screen incomplete.
     if (lost)
       REXLOG_INFO("[native] frame {} shown with missing draws ({} so far)", f.index, ++s.shown_with_holes);
@@ -8170,6 +8507,17 @@ void Backend::FrameComplete(uint32_t slot) {
           std::memcpy(guest, data + w.offset, w.size);
         }
         write_watch::Touch(w.address, w.size);  // a physical-view write: no fault to see it
+        // GTAV_DUMP_WRITEBACKS=1 (diagnostic): every frame's write-backs as logs/wb/<address>.bin (the
+        // last frame's remain).
+        static const bool dump_wb = std::getenv("GTAV_DUMP_WRITEBACKS") != nullptr;
+        if (dump_wb) {
+          std::error_code ec;
+          std::filesystem::create_directories(LogPath("wb"), ec);
+          if (FILE* f = std::fopen(fmt::format("{}/{:08X}{}.bin", LogPath("wb"), w.address, w.r8_tiled ? "_r8" : "").c_str(), "wb")) {
+            std::fwrite(guest, 1, size_t(w.size), f);
+            std::fclose(f);
+          }
+        }
       }
     p.writeback_buffer->unmap();
     p.writebacks.clear();
@@ -8196,6 +8544,45 @@ uint32_t Backend::AmbientShrink(RenderCommandList* list, uint32_t descriptor) {
 
 uint32_t Backend::MetalFxUpscale(RenderCommandList* list, RenderTexture* front, uint32_t width, uint32_t height) {
   return impl_->MetalFxUpscale(list, front, width, height);
+}
+bool Backend::CameraPose(float position[3], float forward[3]) {
+  const auto& t = impl_->taa;
+  if (!t.camera || !t.has_view_inverse) return false;
+  for (int i = 0; i < 3; i++) position[i] = t.view_inverse[12 + i], forward[i] = -t.view_inverse[8 + i];
+  return true;
+}
+
+std::string Backend::CaptureReport() {
+  auto& s = *impl_;
+  std::string out;
+  auto row = [](const float* m) { return fmt::format("{:.4f} {:.4f} {:.4f} {:.4f}", m[0], m[1], m[2], m[3]); };
+  if (s.taa.camera) {
+    s.CameraProjection();
+    out += fmt::format("camera: fov {:.2f} aspect {:.4f} near {:.3f} far {:.1f}\n", s.taa.fov, s.taa.aspect,
+                       s.taa.near_plane, s.taa.far_plane);
+    if (s.taa.has_view_inverse) {
+      const float* v = s.taa.view_inverse;
+      out += fmt::format("camera position: {:.3f} {:.3f} {:.3f}\ncamera forward: {:.4f} {:.4f} {:.4f}\n", v[12], v[13],
+                         v[14], -v[8], -v[9], -v[10]);
+      for (int i = 0; i < 4; i++) out += fmt::format("gViewInverse row {}: {}\n", i, row(v + 4 * i));
+    }
+    for (int i = 0; i < 4; i++) out += fmt::format("view-projection row {}: {}\n", i, row(s.taa.vp + 4 * i));
+  } else {
+    out += "camera: not seen this frame (no scene draw)\n";
+  }
+  out += fmt::format("render scale {:.3f}, scene scale {:.3f}, front {}x{} format {}, MetalFX spatial output {}x{}\n",
+                     s.rs, s.taa.scene_scale, s.front_w, s.front_h, uint32_t(s.front_format), s.upscale_w, s.upscale_h);
+  out += fmt::format("MetalFX: {} (scene {}x{} -> {}), history reset {}, frame generation {}\n",
+                     !s.taa.active ? "off" : s.taa.spatial ? "spatial" : "temporal", s.taa.width, s.taa.height,
+                     s.taa.output_width, s.taa.reset, s.fg.captured ? "HUD-less copy taken" : "off");
+  out += fmt::format("tile split row {}\n", s.tile_split);
+  return out;
+}
+
+uint32_t Backend::FrameGen(RenderCommandList* list, RenderTexture* front, float delta_time, RenderTexture** texture) {
+  const uint32_t d = impl_->FrameGen(list, front, delta_time);
+  *texture = d ? impl_->fg.output.get() : nullptr;
+  return d;
 }
 
 void Backend::AmbientFill(RenderCommandList* list, uint32_t descriptor, uint32_t w, uint32_t h, float brightness,

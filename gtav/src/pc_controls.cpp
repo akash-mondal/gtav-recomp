@@ -42,6 +42,7 @@
 #include <filesystem>
 #include <fstream>
 #include "native/paths.h"
+#include "native/renderer.h"
 
 REX_EXTERN(__imp__sub_82CE9CA8);  // PLAYER_PED_ID
 REX_EXTERN(sub_82C728A8);         // LOAD_STREAM(name, soundset)
@@ -95,6 +96,14 @@ REXCVAR_DEFINE_BOOL(gtav_debug_commands, false, "GTAV",
 
 namespace {
 bool g_drivelog = false;  // "drivelog" debug command
+// "look <dx> <dy>": that much mouse look, spread over the next 30 checks (~1 s), for camera
+// angles in scripted runs (a hidden window gets no mouse).
+float g_look[2] = {};
+int g_look_steps = 0;
+// "key <hex virtual key> [checks]": that key held for ~0.1 s, or that many ~30 ms checks (e.g.
+// "key 50": P, the pause menu; "key 57 600": W, driving forward for ~18 s).
+uint16_t g_key = 0;
+int g_key_steps = 0;
 // "drivetest": 1 = teleported to the airport tarmac, waiting for the map + model; 2 = in the car.
 int g_drivetest = 0;
 std::chrono::steady_clock::time_point g_drivetest_at{};
@@ -317,6 +326,21 @@ REX_HOOK_RAW(sub_82CE9CA8) {
                                      "boat",    "submarine", "parachute", "pause menu"};
       REXLOG_INFO("[controls] {} layout", kNames[int(context)]);
     }
+    if (g_key_steps > 0 && --g_key_steps == 0) rex::input::mnk::InjectKey(g_key, false);
+    if (g_look_steps > 0) {
+      g_look_steps--;
+      rex::input::mnk::InjectMouseMotion(g_look[0], g_look[1]);
+    }
+    // The player's position for the renderer's captures and track log, twice a second.
+    static auto next_pose = now;
+    if (now >= next_pose) {
+      next_pose = now + std::chrono::milliseconds(500);
+      uint32_t xyz[3];
+      CallVector(ctx, base, sub_82C9ADD8, {ped, 1}, xyz);
+      const float heading = std::bit_cast<float>(Call(ctx, base, sub_82C9AF18, {ped}));
+      gtav::native::SetPlayerPose(std::bit_cast<float>(xyz[0]), std::bit_cast<float>(xyz[1]),
+                                  std::bit_cast<float>(xyz[2]), heading, int(context));
+    }
     if (REXCVAR_GET(gtav_debug_commands)) {
       static auto next = now;
       if (now >= next) {
@@ -492,6 +516,18 @@ REX_HOOK_RAW(sub_82CE9CA8) {
           // "drivelog": log the player vehicle's position and heading ~30 times a second, with the
           // game timer and frame time ("[drive]" lines): frame-rate dependence of the handling (#12).
           if (cmd == "drivelog") g_drivelog = !(arg == "off");
+          if (cmd == "key") {  // "key <hex vk> [checks to hold, ~30 ms each]"
+            g_key = uint16_t(std::strtoul(arg.c_str(), nullptr, 16));
+            g_key_steps = rest.empty() ? 4 : std::max(1, std::atoi(rest.c_str()));
+            rex::input::mnk::InjectFocus(true);
+            rex::input::mnk::InjectKey(g_key, true);
+          }
+          if (cmd == "look") {
+            g_look[0] = std::strtof(arg.c_str(), nullptr) / 30.0f;
+            g_look[1] = std::strtof(rest.c_str(), nullptr) / 30.0f;
+            g_look_steps = 30;
+            rex::input::mnk::InjectFocus(true);
+          }
           // "drivetest": the same car (a Blista), place and heading every run: teleport to the
           // airport tarmac, then (below) spawn it once the map and model are in, and log.
           if (cmd == "drivetest") {

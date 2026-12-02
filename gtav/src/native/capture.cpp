@@ -18,6 +18,12 @@
 #include <vector>
 #include <algorithm>
 #include <rex/cvar.h>
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#if TARGET_OS_IPHONE
+#include <os/proc.h>
+#endif
+#endif
 #include <rex/kernel.h>
 #include <rex/logging.h>
 #include <rex/system.h>
@@ -111,13 +117,17 @@ REXCVAR_DEFINE_INT32(gtav_native_fence_wait_ms, GTAV_FENCE_WAIT_MS_DEFAULT, "GTA
 // (11-27: memory warnings at 464 MB left, and one run ended there with no report). Past this
 // many MB held in copies, a draw is not copied: the renderer reads its guest memory as Linux
 // always does (a one-frame wrong mesh at worst, against the app being closed).
+// iPhone: half of the memory iOS still gives the app (os_proc_available_memory), at least 96 MB.
+// A fixed 96 MB (iPhone 13 mini) left 1,099 draws uncopied in an iPhone 17's startup burst, each a
+// one-frame stretched mesh, with 1.7 GB still free; the jetsam limit is what must not be reached.
 #if defined(__APPLE__) && TARGET_OS_IPHONE
-#define GTAV_FENCE_COPY_BUDGET_MB 96
+#define GTAV_FENCE_COPY_BUDGET_MB -1
 #else
 #define GTAV_FENCE_COPY_BUDGET_MB 0
 #endif
 REXCVAR_DEFINE_INT32(gtav_native_fence_copy_budget_mb, GTAV_FENCE_COPY_BUDGET_MB, "GTAV",
-                     "Most MB of memory held for fence copies at once; past it draws are not copied (0: no limit)");
+                     "Most MB of memory held for fence copies at once; past it draws are not copied (0: no limit, "
+                     "-1: half the memory iOS still gives the app, at least 96)");
 REXCVAR_DEFINE_BOOL(gtav_native_fence_wait_draw, false, "GTAV",
                     "Experiment, with --gtav_native_fence_wait: wait only until the draw before the fence is "
                     "recorded, not its whole frame (the command processor then reaches the fences of the frame "
@@ -433,12 +443,15 @@ void OnDraw(uint32_t write, uint64_t vs_hash, const uint8_t* captured_vs) {
 }  // namespace pm4scan
 
 // Copies the index slice and the vertex range a draw reaches into the same arena.
+static std::atomic<uint32_t> g_snapshot_alloc_failures{0};  // fence copies dropped: no memory for the arena
 static void SnapshotDrawData(DrawCommand& d, ByteArena& arena) {
   auto* mem = REX_KERNEL_MEMORY();
   const size_t before = arena.size();
+  bool failed = false;  // the arena could not grow: no copy (as over the budget)
   auto push = [&](const uint8_t* data, uint32_t size) {
     uint32_t offset = uint32_t(arena.size());
-    std::memcpy(arena.Grow(size), data, size);
+    if (uint8_t* p = failed ? nullptr : arena.TryGrow(size)) std::memcpy(p, data, size);
+    else failed = true;
     return offset;
   };
   uint32_t first = d.start, last = d.start + d.count;  // vertices [first, last)
@@ -449,6 +462,10 @@ static void SnapshotDrawData(DrawCommand& d, ByteArena& arena) {
     if (ip && d.count && (uint64_t(d.start) + d.count) * isz <= d.index_size) {
       ip += size_t(d.start) * isz;
       d.snap_index = push(ip, d.count * isz);
+      if (failed) {
+        d.snap_index_size = 0;
+        return;
+      }
       d.snap_index_size = d.count * isz;
       // Streaming can change guest memory between the copy and the scan. Use the indices
       // that the renderer will actually replay to find the matching vertex range.
@@ -471,6 +488,10 @@ static void SnapshotDrawData(DrawCommand& d, ByteArena& arena) {
       d.snap_stream[s] = push(mem->TranslatePhysical(sb.address + sb.offset) + lo, uint32_t(hi - lo));
       d.snap_vertices = std::min<uint32_t>(d.snap_vertices, uint32_t((hi - lo) / sb.stride));
     }
+  }
+  if (failed) {
+    d.snap_vertices = 0;
+    g_snapshot_alloc_failures++;
   }
   if (!d.snap_vertices) {
     d.snap_index_size = 0;
@@ -632,7 +653,21 @@ static void FenceReached(uint32_t value) {
       g_pending_copies.pop_front();
       continue;
     }
-    if (const int budget_mb = REXCVAR_GET(gtav_native_fence_copy_budget_mb); budget_mb > 0) {
+    int budget_mb = REXCVAR_GET(gtav_native_fence_copy_budget_mb);
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    if (budget_mb < 0) {  // half of what is available, in MB, read at most every 50 ms
+      static int available_half_mb = 96;
+      static auto read_at = std::chrono::steady_clock::time_point{};
+      if (const auto now = std::chrono::steady_clock::now(); now >= read_at) {
+        // At most 256 MB: past that the arenas' blocks (each doubles when it fills) stopped fitting
+        // in the address space and a copy's allocation failed (12-02, a crash while driving).
+        available_half_mb = std::clamp<int>(int(os_proc_available_memory() >> 21), 96, 256);
+        read_at = now + std::chrono::milliseconds(50);
+      }
+      budget_mb = available_half_mb;
+    }
+#endif
+    if (budget_mb > 0) {
       // Memory held, not bytes used (a few frames at most). An arena doubles when it fills, so this
       // frame's arena past half full counts at its next size: with 96 MB no arena passes 64 MB.
       size_t held = 0;
@@ -953,9 +988,10 @@ void FenceCopiesRecorded(uint64_t frame) {
       auto& st = g_copy_stats;
       REXLOG_INFO("[native] fence copies per 300 frames: {} draws ({} KB, {} more not copied: over the budget), "
                   "GPU waited for the renderer {} times ({:.1f} ms, {} timeouts), {} queued; packet arenas grew {} "
-                  "times ({} MB moved)",
+                  "times ({} MB moved); {} copies dropped (no memory for the arena)",
                   st.copies, st.bytes / 1024, st.over_budget, st.waits, st.wait_ms, st.wait_timeouts,
-                  g_pending_copies.size(), g_arena_grows.exchange(0), g_arena_grow_bytes.exchange(0) >> 20);
+                  g_pending_copies.size(), g_arena_grows.exchange(0), g_arena_grow_bytes.exchange(0) >> 20,
+                  g_snapshot_alloc_failures.exchange(0));
       st = {};
     }
   }
@@ -1357,6 +1393,11 @@ void PublishQueryResult(uint32_t query, uint32_t serial, uint64_t samples) {
   if (it == g_queries.end() || serial < it->second.done) return;
   it->second.done = serial;
   it->second.samples = uint32_t(std::min<uint64_t>(samples, UINT32_MAX));
+  // GTAV_QUERY_LOG=1 (diagnostic): every 30th result; GTAV_QUERY_FORCE=N: report N samples.
+  static const bool log_q = std::getenv("GTAV_QUERY_LOG") != nullptr;
+  static const char* force_q = std::getenv("GTAV_QUERY_FORCE");
+  if (log_q && serial % 30 == 0) REXLOG_INFO("[native] query {:08X} #{}: {} samples", query, serial, samples);
+  if (force_q) it->second.samples = uint32_t(std::strtoul(force_q, nullptr, 10));
 }
 
 QueryOverride OverrideQueryResult(uint32_t query, uint32_t* samples) {

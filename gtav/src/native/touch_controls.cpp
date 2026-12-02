@@ -148,7 +148,7 @@ bool OnEvent(void*, SDL_Event* e) {
   // gone before the menu could be opened.
   static std::unordered_set<SDL_FingerID> down;
   if (e->type == SDL_EVENT_FINGER_DOWN) {
-    if (down.insert(e->tfinger.fingerID).second && down.size() == 4) RequestReplay();
+    if (down.insert(e->tfinger.fingerID).second && down.size() == 4) RequestCapture();
   } else if (e->type == SDL_EVENT_FINGER_UP || e->type == SDL_EVENT_FINGER_CANCELED) {
     down.erase(e->tfinger.fingerID);
   }

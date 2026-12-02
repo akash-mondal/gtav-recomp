@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <new>
 #include <vector>
 
 namespace gtav::native {
@@ -173,11 +174,19 @@ class ByteArena {
   void clear() { size_ = 0; }
   void Shrink(size_t n) { size_ -= std::min(n, size_); }
   uint8_t* Grow(size_t n) {
+    uint8_t* p = TryGrow(n);
+    if (!p) throw std::bad_alloc();
+    return p;
+  }
+  // nullptr when the larger buffer cannot be had (iPhone: a free account's address space runs out
+  // of room for one contiguous block long before memory does); the arena is then unchanged.
+  uint8_t* TryGrow(size_t n) {
     if (size_ + n > cap_) {
       size_t cap = std::max(size_ + n, cap_         ? cap_ * 2
                                        : peak_ ? std::max(size_t(4) << 20, peak_->load())
                                                : size_t(1) << 20);
-      auto buf = std::make_unique_for_overwrite<uint8_t[]>(cap);
+      std::unique_ptr<uint8_t[]> buf(new (std::nothrow) uint8_t[cap]);
+      if (!buf) return nullptr;
       if (size_) std::memcpy(buf.get(), buf_.get(), size_);
       g_arena_grows++, g_arena_grow_bytes += size_;
       buf_ = std::move(buf);

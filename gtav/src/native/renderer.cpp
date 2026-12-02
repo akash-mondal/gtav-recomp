@@ -81,6 +81,7 @@ REXCVAR_DEFINE_BOOL(gtav_native_record_thread, false, "GTAV",
                     "while the render thread prepares the next draws (deferred_list.h)");
 REXCVAR_DECLARE(int32_t, gtav_native_record_workers);
 REXCVAR_DECLARE(int32_t, gtav_fps_limit);
+REXCVAR_DECLARE(bool, gtav_native_metalfx_framegen);
 REXCVAR_DEFINE_BOOL(gtav_native_metal_pacing, true, "GTAV",
                     "Metal with --gtav_fps_limit: every frame stays on screen 1/limit s, on the display's refresh "
                     "grid (at 30 fps on a 120 Hz screen: 4 refreshes each, not 3 or 5)");
@@ -234,9 +235,18 @@ constexpr plume::RenderFormat kSwapchainFormat = plume::RenderFormat::R8G8B8A8_U
 constexpr plume::RenderFormat kSwapchainFormat = plume::RenderFormat::B8G8R8A8_UNORM;
 #endif
 
+// The player's position (SetPlayerPose), for captures and the track log.
+struct PlayerPose {
+  float x = 0, y = 0, z = 0, heading = 0;
+  int context = 0;
+  bool valid = false;
+};
+
 class Renderer {
  public:
   static inline std::atomic<bool> key_replay_{false};  // F8, RequestReplay
+  static inline std::atomic<bool> key_capture_{false};  // RequestCapture
+  static inline std::atomic<PlayerPose> player_pose_{};  // SetPlayerPose
 
   // The command processor only fakes the GPU (--gtav_native=on): it finishes a frame long before
   // this renderer replays it, and the fences after its swap tell the game that frame's memory is
@@ -594,9 +604,16 @@ class Renderer {
       // open the D-pad moves, A activates and B closes.
       case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
       case SDL_EVENT_GAMEPAD_BUTTON_UP: {
-        static bool rb = false, back = false;
+        static bool rb = false, back = false, ls = false, rs = false;
         const bool down = e->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN;
         const auto button = SDL_GamepadButton(e->gbutton.button);
+        // L3 + R3 (both sticks clicked, in either order): a capture bundle (RequestCapture).
+        if (button == SDL_GAMEPAD_BUTTON_LEFT_STICK || button == SDL_GAMEPAD_BUTTON_RIGHT_STICK) {
+          bool& held = button == SDL_GAMEPAD_BUTTON_LEFT_STICK ? ls : rs;
+          if (down && !held && (button == SDL_GAMEPAD_BUTTON_LEFT_STICK ? rs : ls)) RequestCapture();
+          held = down;
+          break;
+        }
         if (button == SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER || button == SDL_GAMEPAD_BUTTON_BACK) {
           bool& held = button == SDL_GAMEPAD_BUTTON_BACK ? back : rb;
           if (down && !held && (button == SDL_GAMEPAD_BUTTON_BACK ? rb : back)) menu::OnEscape();
@@ -712,7 +729,29 @@ class Renderer {
   }
 #endif
 
+  // Captures, replays, frame dumps and flicker sets pile up (each capture with its replay and dump
+  // is ~0.5 GB): at start, only the newest two of each are kept (12-02, the phone's storage filled).
+  static void PruneDiagnostics() {
+    std::error_code ec;
+    for (const char* name : {"capture", "replay", "native_dump"}) {
+      std::vector<std::filesystem::path> entries;
+      for (auto it = std::filesystem::directory_iterator(LogPath(name), ec); !ec && it != std::filesystem::directory_iterator();
+           it.increment(ec))
+        entries.push_back(it->path());
+      std::sort(entries.begin(), entries.end());  // named by frame: oldest first
+      for (size_t i = 0; i + 2 < entries.size(); i++) std::filesystem::remove_all(entries[i], ec);
+    }
+    // logs/flicker: files of up to 40 glitches, three frames each; the newest six sets stay.
+    std::vector<std::filesystem::path> files;
+    for (auto it = std::filesystem::directory_iterator(LogPath("flicker"), ec); !ec && it != std::filesystem::directory_iterator();
+         it.increment(ec))
+      files.push_back(it->path());
+    std::sort(files.begin(), files.end());
+    for (size_t i = 0; i + 36 < files.size(); i++) std::filesystem::remove(files[i], ec);
+  }
+
   bool Init() {
+    PruneDiagnostics();
 #ifdef __ANDROID__
     // Plume reports its Vulkan failures on stderr, which Android discards.
     std::freopen((ExeDir() / "logs" / "stderr.txt").string().c_str(), "w", stderr);
@@ -850,7 +889,7 @@ class Renderer {
                   // F8, or ` (the key left of 1: F8 needs Fn on Mac keyboards), which also dumps the
                   // frame's render targets (F9) with the replay.
                   if (e->key.scancode == SDL_SCANCODE_F8 || e->key.scancode == SDL_SCANCODE_GRAVE) key_replay_ = true;
-                  if (e->key.scancode == SDL_SCANCODE_GRAVE) key_dump_ = true;
+                  if (e->key.scancode == SDL_SCANCODE_GRAVE) key_capture_ = true;
                   if (e->key.scancode == SDL_SCANCODE_F9 || e->key.scancode == SDL_SCANCODE_N) key_dump_ = true;
                   // M as well: no fn key needed on Mac laptops, and no pad button uses it (mnk_mode).
                   if (e->key.scancode == SDL_SCANCODE_F10 || e->key.scancode == SDL_SCANCODE_M) key_shot_ = true;
@@ -936,7 +975,9 @@ class Renderer {
       for (int k = 0; k < 2; k++) {
         lists_[i][k] = queue_cmd_->createCommandList();
         present_lists_[i][k] = queue_cmd_->createCommandList();
+        gen_lists_[i][k] = queue_cmd_->createCommandList();
       }
+      gen_acquires_[i] = device_->createCommandSemaphore();
       fences_[i] = device_->createCommandFence();
       acquires_[i] = device_->createCommandSemaphore();
       gpu_times_[i] = device_->createQueryPool(2);
@@ -1381,6 +1422,138 @@ class Renderer {
     return !swapchain_->isEmpty();  // minimized
   }
 
+  // The frame into the window (bound: swap chain image `image`): MetalFX upscaling, the phone's
+  // bars, then the frame counter and the menu over it. The game's frame and a generated one alike.
+  void DrawWindow(plume::RenderCommandList* list, const plume::RenderFramebuffer* fb, plume::RenderTexture* front,
+                  uint32_t front_descriptor, ImDrawData* menu_data, bool upscale = true) {
+    uint32_t w = swapchain_->getWidth(), h = swapchain_->getHeight();
+    list->setFramebuffer(fb);
+    list->setViewports(plume::RenderViewport(0, 0, float(w), float(h)));
+    list->setScissors(plume::RenderRect(0, 0, int32_t(w), int32_t(h)));
+    if (front) {
+      // Metal: MetalFX upscales the frame to the size it is shown at (up to 2x; the blit stretches
+      // what is left), then that is presented in its place.
+      uint32_t present_descriptor = front_descriptor;
+      if (g_metal && backend_ok_ && REXCVAR_GET(gtav_native_metalfx) && upscale) {
+        float sw = float(w), sh = float(h);
+#if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IPHONE)
+        if (sw * 9.0f > sh * 16.0f) sw = sh * 16.0f / 9.0f; else sh = sw * 9.0f / 16.0f;
+#endif
+        if (uint32_t d = backend_.MetalFxUpscale(list, front, uint32_t(sw), uint32_t(sh))) {
+          present_descriptor = d;
+          list->setFramebuffer(fb);
+          list->setViewports(plume::RenderViewport(0, 0, float(w), float(h)));
+          list->setScissors(plume::RenderRect(0, 0, int32_t(w), int32_t(h)));
+        }
+      }
+#if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IPHONE)
+      // Phone screens are not 16:9: keep the game's aspect ratio, with bars on the longer side
+      // filled by a blurred copy of the frame (--gtav_native_ambient_bars) or black.
+      {
+        float fw = float(w), fh = float(h), vw = fw, vh = fh;
+        if (fw * 9.0f > fh * 16.0f) vw = fh * 16.0f / 9.0f; else vh = fw * 9.0f / 16.0f;
+        const bool bars = vw < fw - 1.0f || vh < fh - 1.0f;
+        const uint32_t ambient = bars && backend_ok_ && REXCVAR_GET(gtav_native_ambient_bars)
+                                     ? backend_.AmbientShrink(list, present_descriptor)
+                                     : 0;
+        if (ambient) {
+          list->setFramebuffer(fb);
+          list->setViewports(plume::RenderViewport(0, 0, fw, fh));
+          list->setScissors(plume::RenderRect(0, 0, int32_t(w), int32_t(h)));
+          backend_.AmbientFill(list, ambient, w, h, float(REXCVAR_GET(gtav_native_ambient_brightness)) / 100.0f,
+                               kSwapchainFormat);
+        } else {
+          list->clearColor(0, plume::RenderColor(0.0f, 0.0f, 0.0f, 1.0f));
+        }
+        list->setViewports(plume::RenderViewport((fw - vw) * 0.5f, (fh - vh) * 0.5f, vw, vh));
+      }
+#endif
+      backend_.Blit(list, present_descriptor, kSwapchainFormat);
+#if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IPHONE)
+      list->setViewports(plume::RenderViewport(0, 0, float(w), float(h)));
+#endif
+    } else {
+      list->clearColor(0, plume::RenderColor(0.12f, 0.0f, 0.12f, 1.0f));
+    }
+    if (backend_ok_ && REXCVAR_GET(gtav_native_fps))
+      backend_.DrawCounter(list, fps_value_, 8, 8, std::max(1u, h / 720), kSwapchainFormat);
+    if (menu_data) backend_.DrawMenu(list, menu_data, kSwapchainFormat);
+  }
+
+  // MetalFX frame generation (--gtav_native_metalfx_framegen): before the game's frame, the frame
+  // between it and the previous one goes to the window, in a command list and present of its own.
+  void PresentGenerated(uint32_t slot, plume::RenderTexture* front, ImDrawData* menu_data) {
+    auto now = std::chrono::steady_clock::now();
+    float dt = framegen_last_.time_since_epoch().count()
+                   ? float(std::chrono::duration<double>(now - framegen_last_).count())
+                   : 1.0f / 30.0f;
+    framegen_last_ = now;
+    dt = std::clamp(dt, 1.0f / 120.0f, 1.0f / 15.0f);
+    plume::RenderCommandList* list = gen_lists_[slot][pair_[slot]].get();
+    list->begin();
+    plume::RenderTexture* generated = nullptr;
+    const uint32_t descriptor = backend_.FrameGen(list, front, dt, &generated);
+    generated_descriptor_ = descriptor;
+    // Every 10 s: how many of the game's frames got a generated one before them, for the log.
+    (descriptor ? framegen_made_ : framegen_skipped_)++;
+    if (now - framegen_logged_ >= std::chrono::seconds(10)) {
+      if (framegen_logged_.time_since_epoch().count())
+        REXLOG_INFO("[native] frame generation: {} frames generated, {} without (no scene, a cut or a held frame), "
+                    "game frame interval {:.1f} ms",
+                    framegen_made_, framegen_skipped_, dt * 1000.0f);
+      framegen_made_ = framegen_skipped_ = 0;
+      framegen_logged_ = now;
+    }
+    uint32_t image = 0;
+    bool acquired = false;
+    if (descriptor) {
+      std::lock_guard lock(present_mutex_);
+      acquired = swapchain_->acquireTexture(gen_acquires_[slot].get(), &image);
+    }
+    if (!acquired) {
+      list->end();
+      submitter_.Push([this, list] {
+        const plume::RenderCommandList* l = list;
+        queue_cmd_->executeCommandLists(&l, 1, nullptr, 0, nullptr, 0, nullptr);
+      });
+      return;
+    }
+    plume::RenderTexture* target = swapchain_->getTexture(image);
+    list->barriers(plume::RenderBarrierStage::GRAPHICS,
+                   plume::RenderTextureBarrier(target, plume::RenderTextureLayout::COLOR_WRITE));
+    DrawWindow(list, framebuffers_[image].get(), generated, descriptor, menu_data);
+    list->barriers(plume::RenderBarrierStage::NONE,
+                   plume::RenderTextureBarrier(target, plume::RenderTextureLayout::PRESENT));
+    list->end();
+    plume::RenderCommandSemaphore* wait = gen_acquires_[slot].get();
+    plume::RenderCommandSemaphore* signal = release_[image].get();
+    submitter_.Push([this, list, wait, signal, image] {
+      plume::RenderCommandSemaphore* w = wait;
+      plume::RenderCommandSemaphore* sg = signal;
+      const plume::RenderCommandList* l = list;
+      queue_cmd_->executeCommandLists(&l, 1, &w, 1, &sg, 1, nullptr);
+      std::lock_guard lock(present_mutex_);
+      Pace(true);
+      swapchain_->present(image, &sg, 1);
+    });
+    fps_frames_++;
+  }
+
+  // Frame pacing (--gtav_native_metal_pacing): presents at least one frame interval apart (the
+  // limit's, half of it with frame generation: 30 fps shown as 60). Under present_mutex_.
+  void Pace(bool framegen) {
+    if (!g_metal) return;
+    const int32_t limit = REXCVAR_GET(gtav_fps_limit);
+    const int32_t rate = limit > 0 ? limit : (framegen ? 30 : 0);
+    const double duration =
+        rate > 0 && REXCVAR_GET(gtav_native_metal_pacing) ? 1.0 / (rate * (framegen ? 2 : 1)) - 0.001 : 0.0;
+    if (duration != present_minimum_) {
+      present_minimum_ = duration;
+      swapchain_->setPresentMinimumDuration(duration);
+      swapchain_->setVsyncEnabled(duration > 0 || vsync_);  // the duration counts refreshes
+    }
+  }
+
   // Two frames in flight: frame N+1 is recorded while the GPU runs frame N, so a frame costs
   // max(record, GPU) instead of record + GPU. Shot and dump frames are waited for at once.
   void Present(FramePacket& frame) {
@@ -1395,13 +1568,15 @@ class Renderer {
       resetting_[slot][used].store(1, std::memory_order_relaxed);
       plume::RenderCommandList* a = lists_[slot][used].get();
       plume::RenderCommandList* b = present_lists_[slot][used].get();
+      plume::RenderCommandList* g = gen_lists_[slot][used].get();
       std::vector<plume::RenderCommandList*> chunks;  // (record workers: the lists of the frame's other chunks)
       for (uint32_t i = 0; i < chunk_used_[slot][used]; i++) chunks.push_back(chunk_lists_[slot][used][i].get());
       chunk_used_[slot][used] = 0;
       std::atomic<int>* flag = &resetting_[slot][used];
-      resetter_.Push([a, b, flag, chunks = std::move(chunks)] {
+      resetter_.Push([a, b, g, flag, chunks = std::move(chunks)] {
         a->resetAhead();
         b->resetAhead();
+        g->resetAhead();
         for (plume::RenderCommandList* l : chunks) l->resetAhead();
         flag->store(0, std::memory_order_release);
       });
@@ -1428,7 +1603,8 @@ class Renderer {
     static const bool control_poller = [] {
       std::thread([] {
         const std::filesystem::path paths[] = {LogPath("dump_request"), LogPath("menu_toggle"),
-                                               LogPath("menu_set"), LogPath("diag_mode")};
+                                               LogPath("menu_set"), LogPath("diag_mode"),
+                                               LogPath("capture_request")};
         for (;;) {
           std::error_code ec;
           for (const auto& p : paths)
@@ -1445,6 +1621,12 @@ class Renderer {
       if (std::filesystem::exists(request, ec)) {
         std::filesystem::remove(request, ec);
         key_dump_ = true;
+      }
+      // logs/capture_request (any content): a capture bundle, as L3 + R3 (scripted tests).
+      auto capture = std::filesystem::path(LogPath("capture_request"));
+      if (std::filesystem::exists(capture, ec)) {
+        std::filesystem::remove(capture, ec);
+        key_capture_ = true;
       }
       // logs/menu_toggle (any content): same as Esc, for testing the menu without a keyboard.
       auto toggle = std::filesystem::path(LogPath("menu_toggle"));
@@ -1567,6 +1749,25 @@ class Renderer {
       });
     }
     auto main_submit_end = std::chrono::steady_clock::now();
+    // Frames presented over the last second, drawn in the top-left corner (--gtav_native_fps), and
+    // the menu: built once, drawn over the generated frame and the game's alike.
+    auto now = std::chrono::steady_clock::now();
+    fps_frames_++;
+    double fps_elapsed = std::chrono::duration<double>(now - fps_since_).count();
+    if (fps_elapsed >= 1.0) {
+      fps_value_ = uint32_t(fps_frames_ / fps_elapsed + 0.5);
+      fps_frames_ = 0;
+      fps_since_ = now;
+    }
+    ImDrawData* menu_data = nullptr;
+    if (backend_ok_) {
+      const uint32_t mw = swapchain_->getWidth(), mh = swapchain_->getHeight();
+      double frame_ms = fps_value_ ? 1000.0 / fps_value_ : 0.0;
+      menu_data = menu::Frame(mw, mh, fps_value_, frame_ms, PendingShaders() + backend_.Preparing());
+    }
+    const bool framegen = front && g_metal && backend_ok_ && REXCVAR_GET(gtav_native_metalfx_framegen);
+    generated_descriptor_ = 0;
+    if (framegen) PresentGenerated(slot, front, menu_data);
     uint32_t image = 0;
     list_ = present_lists_[slot][pair_[slot]].get();
     list_->begin();
@@ -1601,7 +1802,14 @@ class Renderer {
     uint32_t w = swapchain_->getWidth(), h = swapchain_->getHeight();
     list_->setViewports(plume::RenderViewport(0, 0, float(w), float(h)));
     list_->setScissors(plume::RenderRect(0, 0, int32_t(w), int32_t(h)));
-    bool shot = front && WantShot(frame.index);
+    const bool capture = front && backend_ok_ && key_capture_.exchange(false);
+    if (capture) {
+      capture_dir_ = fmt::format("{}/{:06}", LogPath("capture"), frame.index);
+      std::error_code ec;
+      std::filesystem::create_directories(capture_dir_, ec);
+      REXLOG_INFO("[native] capture: guest frame {} to {}", frame.index, capture_dir_);
+    }
+    bool shot = front && (capture || WantShot(frame.index));
     if (shot) {
       // Blit the front buffer (whatever its format) into an RGBA8 capture target, read it back
       // and write it as PPM once the fence passed.
@@ -1620,7 +1828,10 @@ class Renderer {
       list_->setFramebuffer(shot_fb_.get());
       list_->setViewports(plume::RenderViewport(0, 0, float(kShotW), float(kShotH)));
       list_->setScissors(plume::RenderRect(0, 0, int32_t(kShotW), int32_t(kShotH)));
-      backend_.Blit(list_, front_descriptor, plume::RenderFormat::R8G8B8A8_UNORM);
+      // GTAV_FRAMEGEN_SHOT=1 (testing): shots of the generated frame instead of the game's.
+      static const bool framegen_shot = std::getenv("GTAV_FRAMEGEN_SHOT") != nullptr;
+      backend_.Blit(list_, framegen_shot && generated_descriptor_ ? generated_descriptor_ : front_descriptor,
+                    plume::RenderFormat::R8G8B8A8_UNORM);
       list_->barriers(plume::RenderBarrierStage::COPY,
                       plume::RenderTextureBarrier(shot_tex_.get(), plume::RenderTextureLayout::COPY_SOURCE));
       list_->copyTextureRegion(plume::RenderTextureCopyLocation::PlacedFootprint(
@@ -1644,67 +1855,8 @@ class Renderer {
       FlickerCapture(slot, frame.index, front_descriptor, w, h);
     }
     if (key_replay_.exchange(false)) WriteReplay(frame.index);
-    if (front) {
-      // Metal: MetalFX upscales the frame to the size it is shown at (up to 2x; the blit stretches
-      // what is left), then that is presented in its place.
-      uint32_t present_descriptor = front_descriptor;
-      if (g_metal && backend_ok_ && REXCVAR_GET(gtav_native_metalfx)) {
-        float sw = float(w), sh = float(h);
-#if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IPHONE)
-        if (sw * 9.0f > sh * 16.0f) sw = sh * 16.0f / 9.0f; else sh = sw * 9.0f / 16.0f;
-#endif
-        if (uint32_t d = backend_.MetalFxUpscale(list_, front, uint32_t(sw), uint32_t(sh))) {
-          present_descriptor = d;
-          list_->setFramebuffer(framebuffers_[image].get());
-          list_->setViewports(plume::RenderViewport(0, 0, float(w), float(h)));
-          list_->setScissors(plume::RenderRect(0, 0, int32_t(w), int32_t(h)));
-        }
-      }
-#if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IPHONE)
-      // Phone screens are not 16:9: keep the game's aspect ratio, with bars on the longer side
-      // filled by a blurred copy of the frame (--gtav_native_ambient_bars) or black.
-      {
-        float fw = float(w), fh = float(h), vw = fw, vh = fh;
-        if (fw * 9.0f > fh * 16.0f) vw = fh * 16.0f / 9.0f; else vh = fw * 9.0f / 16.0f;
-        const bool bars = vw < fw - 1.0f || vh < fh - 1.0f;
-        const uint32_t ambient = bars && backend_ok_ && REXCVAR_GET(gtav_native_ambient_bars)
-                                     ? backend_.AmbientShrink(list_, present_descriptor)
-                                     : 0;
-        if (ambient) {
-          list_->setFramebuffer(framebuffers_[image].get());
-          list_->setViewports(plume::RenderViewport(0, 0, fw, fh));
-          list_->setScissors(plume::RenderRect(0, 0, int32_t(w), int32_t(h)));
-          backend_.AmbientFill(list_, ambient, w, h, float(REXCVAR_GET(gtav_native_ambient_brightness)) / 100.0f,
-                               kSwapchainFormat);
-        } else {
-          list_->clearColor(0, plume::RenderColor(0.0f, 0.0f, 0.0f, 1.0f));
-        }
-        list_->setViewports(plume::RenderViewport((fw - vw) * 0.5f, (fh - vh) * 0.5f, vw, vh));
-      }
-#endif
-      backend_.Blit(list_, present_descriptor, kSwapchainFormat);
-#if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IPHONE)
-      list_->setViewports(plume::RenderViewport(0, 0, float(w), float(h)));
-#endif
-    } else {
-      list_->clearColor(0, plume::RenderColor(0.12f, 0.0f, 0.12f, 1.0f));
-    }
-    // Frames presented over the last second, drawn in the top-left corner (--gtav_native_fps).
-    auto now = std::chrono::steady_clock::now();
-    fps_frames_++;
-    double fps_elapsed = std::chrono::duration<double>(now - fps_since_).count();
-    if (fps_elapsed >= 1.0) {
-      fps_value_ = uint32_t(fps_frames_ / fps_elapsed + 0.5);
-      fps_frames_ = 0;
-      fps_since_ = now;
-    }
-    if (backend_ok_ && REXCVAR_GET(gtav_native_fps))
-      backend_.DrawCounter(list_, fps_value_, 8, 8, std::max(1u, h / 720), kSwapchainFormat);
-    if (backend_ok_) {
-      double frame_ms = fps_value_ ? 1000.0 / fps_value_ : 0.0;
-      if (ImDrawData* menu_data = menu::Frame(w, h, fps_value_, frame_ms, PendingShaders() + backend_.Preparing()))
-        backend_.DrawMenu(list_, menu_data, kSwapchainFormat);
-    }
+    DrawWindow(list_, framebuffers_[image].get(), front, front_descriptor, menu_data);
+    if (capture) RecordCapture(front, front_descriptor, menu_data, w, h);
     list_->barriers(plume::RenderBarrierStage::NONE,
                     plume::RenderTextureBarrier(target, plume::RenderTextureLayout::PRESENT));
     list_->end();
@@ -1713,21 +1865,13 @@ class Renderer {
     plume::RenderCommandSemaphore* wait = acquires_[slot].get();
     plume::RenderCommandSemaphore* signal = release_[image].get();
     plume::RenderCommandFence* fence = fences_[slot].get();
-    submitter_.Push([this, lists, wait, signal, fence, image] {
+    submitter_.Push([this, lists, wait, signal, fence, image, framegen] {
       plume::RenderCommandSemaphore* w = wait;
       plume::RenderCommandSemaphore* sg = signal;
       const plume::RenderCommandList* l = lists;
       queue_cmd_->executeCommandLists(&l, 1, &w, 1, &sg, 1, fence);
       std::lock_guard lock(present_mutex_);
-      if (g_metal) {  // frame pacing (--gtav_native_metal_pacing)
-        const int32_t limit = REXCVAR_GET(gtav_fps_limit);
-        const double duration = limit > 0 && REXCVAR_GET(gtav_native_metal_pacing) ? 1.0 / limit - 0.001 : 0.0;
-        if (duration != present_minimum_) {
-          present_minimum_ = duration;
-          swapchain_->setPresentMinimumDuration(duration);
-          swapchain_->setVsyncEnabled(duration > 0 || vsync_);  // the duration counts refreshes
-        }
-      }
+      Pace(framegen);
       swapchain_->present(image, &sg, 1);
     });
     auto submit_end = std::chrono::steady_clock::now();
@@ -1754,14 +1898,15 @@ class Renderer {
         std::error_code ec;
         std::filesystem::create_directories(LogPath(""), ec);
         FILE* f = std::fopen(LogPath("frames.csv").c_str(), "w");
-        if (f) std::fprintf(f, "frame,interval_ms,wait_ms,record_ms,acquire_ms,submit_ms,new_pipelines,textures,draws,skipped\n");
+        if (f) std::fprintf(f, "frame,interval_ms,wait_ms,record_ms,acquire_ms,submit_ms,new_pipelines,textures,draws,skipped,generated\n");
         return f;
       }();
       if (frame_log) {
         auto st = backend_.LastStats();
-        std::fprintf(frame_log, "%llu,%.2f,%.2f,%.2f,%.2f,%.2f,%u,%u,%u,%u\n", (unsigned long long)frame.index, interval,
+        std::fprintf(frame_log, "%llu,%.2f,%.2f,%.2f,%.2f,%.2f,%u,%u,%u,%u,%d\n", (unsigned long long)frame.index, interval,
                      ms(wait_end - wait_start), ms(record_end - record_start), ms(acquire_end - record_end),
-                     ms(submit_end - acquire_end), st.pipelines_created, st.textures, st.draws, st.skipped);
+                     ms(submit_end - acquire_end), st.pipelines_created, st.textures, st.draws, st.skipped,
+                     generated_descriptor_ ? 1 : 0);
         if (frame.index % 30 == 0) std::fflush(frame_log);
       }
     }
@@ -1790,7 +1935,112 @@ class Renderer {
         backend_.FrameComplete(slot);
       }
       if (shot) WriteShot(frame.index, ab_slot_phase_[slot]);
+      if (capture) WriteCapture(frame.index);
     }
+    TrackLog(frame.index, interval);
+  }
+
+  // Capture bundle (RequestCapture): the window's picture drawn again into a texture of the swap
+  // chain's size and format, read back after the fence. The texture and its readback are freed
+  // once written (~25 MB at phone resolution; a capture with the replay and dump ran out of memory).
+  void RecordCapture(plume::RenderTexture* front, uint32_t front_descriptor, ImDrawData* menu_data, uint32_t w,
+                     uint32_t h) {
+    if (!capture_tex_[0] || capture_w_ != w || capture_h_ != h) {
+      for (int i = 0; i < 1; i++) {
+        capture_tex_[i] = device_->createTexture(plume::RenderTextureDesc::ColorTarget(w, h, kSwapchainFormat));
+        const plume::RenderTexture* color = capture_tex_[i].get();
+        plume::RenderFramebufferDesc fb;
+        fb.colorAttachments = &color;
+        fb.colorAttachmentsCount = 1;
+        capture_fb_[i] = device_->createFramebuffer(fb);
+        capture_rb_[i] = device_->createBuffer(plume::RenderBufferDesc::ReadbackBuffer(uint64_t(w) * h * 4));
+      }
+      capture_w_ = w, capture_h_ = h;
+    }
+    for (int i = 0; i < 1; i++) {
+      list_->barriers(plume::RenderBarrierStage::GRAPHICS,
+                      plume::RenderTextureBarrier(capture_tex_[i].get(), plume::RenderTextureLayout::COLOR_WRITE));
+      DrawWindow(list_, capture_fb_[i].get(), front, front_descriptor, menu_data);
+      list_->barriers(plume::RenderBarrierStage::COPY,
+                      plume::RenderTextureBarrier(capture_tex_[i].get(), plume::RenderTextureLayout::COPY_SOURCE));
+      list_->copyTextureRegion(plume::RenderTextureCopyLocation::PlacedFootprint(capture_rb_[i].get(), kSwapchainFormat,
+                                                                                 w, h, 1, w),
+                               plume::RenderTextureCopyLocation::Subresource(capture_tex_[i].get()));
+    }
+    // The swap chain image again (the menu and counter draws above changed the bound framebuffer).
+    list_->setFramebuffer(framebuffers_[swap_image_].get());
+    capture_report_ = backend_.CaptureReport();
+  }
+
+  void WriteCapture(uint64_t index) {
+    const bool bgra = kSwapchainFormat == plume::RenderFormat::B8G8R8A8_UNORM;
+    static const char* kNames[1] = {"window"};
+    for (int i = 0; i < 1; i++) {
+      const uint8_t* px = static_cast<const uint8_t*>(capture_rb_[i]->map());
+      if (FILE* f = std::fopen(fmt::format("{}/{}_{}x{}.ppm", capture_dir_, kNames[i], capture_w_, capture_h_).c_str(), "wb")) {
+        std::fprintf(f, "P6\n%u %u\n255\n", capture_w_, capture_h_);
+        std::vector<uint8_t> rgb(size_t(capture_w_) * 3);
+        for (uint32_t y = 0; y < capture_h_; y++) {
+          const uint8_t* p = px + size_t(y) * capture_w_ * 4;
+          for (uint32_t x = 0; x < capture_w_; x++) {
+            rgb[3 * x] = p[4 * x + (bgra ? 2 : 0)];
+            rgb[3 * x + 1] = p[4 * x + 1];
+            rgb[3 * x + 2] = p[4 * x + (bgra ? 0 : 2)];
+          }
+          std::fwrite(rgb.data(), 1, rgb.size(), f);
+        }
+        std::fclose(f);
+      }
+      capture_rb_[i]->unmap();
+    }
+    PlayerPose pose = player_pose_.load();
+    static const char* kContexts[] = {"on foot", "car", "motorbike", "bicycle", "aircraft", "boat", "submarine",
+                                      "parachute", "pause menu"};
+    std::string info = fmt::format("guest frame {}\nwindow {}x{} (swap chain), {} fps shown\n", index, capture_w_,
+                                   capture_h_, fps_value_);
+    if (pose.valid)
+      info += fmt::format("player position: {:.3f} {:.3f} {:.3f}, heading {:.1f}, {}\n", pose.x, pose.y, pose.z,
+                          pose.heading, kContexts[std::clamp(pose.context, 0, 8)]);
+    info += capture_report_;
+    info += "settings:";
+    for (const char* name : {"gtav_native_api", "gtav_native_render_scale", "gtav_native_metalfx", "gtav_native_metalfx_aa",
+                             "gtav_native_metalfx_framegen", "gtav_fps_limit", "gtav_native_metal_pacing",
+                             "gtav_native_ambient_bars", "gtav_native_texture_budget_mb", "gtav_native_fence_copy_budget_mb",
+                             "gtav_native_vsync"})
+      info += fmt::format(" {}={}", name, rex::cvar::GetFlagByName(name));
+    info += fmt::format("\nfiles: game_1280x720.ppm (the game's frame), {0}_{1}x{2}.ppm (as shown); the frames "
+                        "before: logs/replay/{3:06}; the next frame's targets: logs/native_dump\n",
+                        kNames[0], capture_w_, capture_h_, index);
+    std::ofstream(capture_dir_ + "/info.txt") << info;
+    REXLOG_INFO("[native] capture written: {}\n{}", capture_dir_, info);
+    menu::SetNotice("Capture saved", 3.0);
+    if (REXCVAR_GET(gtav_native_replay)) WriteReplay(index);
+    key_dump_ = true;  // the next frame's render targets (logs/native_dump)
+    capture_dir_.clear();
+    for (auto& t : capture_tex_) t.reset();
+    for (auto& f : capture_fb_) f.reset();
+    for (auto& b : capture_rb_) b.reset();
+  }
+
+  // logs/track.csv (--gtav_native_frame_log): once a second the player's position, the camera and
+  // the frame interval, to find where and when something was seen.
+  void TrackLog(uint64_t index, double interval) {
+    if (!REXCVAR_GET(gtav_native_frame_log) || !backend_ok_ || index % 30) return;
+    static FILE* track = [] {
+      FILE* f = std::fopen(LogPath("track.csv").c_str(), "w");
+      if (f) std::fprintf(f, "time_s,frame,x,y,z,heading,context,cam_x,cam_y,cam_z,fwd_x,fwd_y,fwd_z,interval_ms,fps\n");
+      return f;
+    }();
+    if (!track) return;
+    static const auto start = std::chrono::steady_clock::now();
+    const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    PlayerPose p = player_pose_.load();
+    float cam[3] = {}, fwd[3] = {};
+    backend_.CameraPose(cam, fwd);
+    std::fprintf(track, "%.1f,%llu,%.2f,%.2f,%.2f,%.1f,%d,%.2f,%.2f,%.2f,%.3f,%.3f,%.3f,%.1f,%u\n", t,
+                 (unsigned long long)index, p.x, p.y, p.z, p.heading, p.context, cam[0], cam[1], cam[2], fwd[0], fwd[1],
+                 fwd[2], interval, fps_value_);
+    std::fflush(track);
   }
 
   // GTAV_NATIVE_SHOT_DIR (+ GTAV_SHOT_SECS, default 10, or GTAV_SHOT_FRAMES): periodic PPM captures of the native
@@ -1830,8 +2080,9 @@ class Renderer {
   // ab_phase: the --gtav_native_ab side this frame was drawn with (-1: none), kept in the name so
   // captures can be compared per side (tools/android/walk_squares.sh).
   void WriteShot(uint64_t index, int ab_phase = -1) {
-    std::string path = ab_phase >= 0 ? fmt::format("{}/native_{:06}_ab{}.ppm", ShotDir(), index, ab_phase)
-                                     : fmt::format("{}/native_{:06}.ppm", ShotDir(), index);
+    std::string path = !capture_dir_.empty() ? capture_dir_ + "/game_1280x720.ppm"
+                       : ab_phase >= 0   ? fmt::format("{}/native_{:06}_ab{}.ppm", ShotDir(), index, ab_phase)
+                                         : fmt::format("{}/native_{:06}.ppm", ShotDir(), index);
     const uint8_t* px = static_cast<const uint8_t*>(readback_->map());
     if (FILE* f = std::fopen(path.c_str(), "wb")) {
       std::fprintf(f, "P6\n%u %u\n255\n", kShotW, kShotH);
@@ -2099,6 +2350,11 @@ class Renderer {
   }
 
   static inline std::atomic<bool> key_dump_{false}, key_shot_{false};  // F9 / F10 (window thread)
+  std::string capture_dir_, capture_report_;
+  uint32_t capture_w_ = 0, capture_h_ = 0;
+  std::unique_ptr<plume::RenderTexture> capture_tex_[1];
+  std::unique_ptr<plume::RenderFramebuffer> capture_fb_[1];
+  std::unique_ptr<plume::RenderBuffer> capture_rb_[1];
   std::string readback_restore_;  // readback_resolve to restore after a shadow-mode F9 dump
   uint64_t readback_restore_at_ = 0;
   uint64_t native_dump_at_ = 0;  // guest frame to dump (F9; delayed in shadow mode)
@@ -2162,6 +2418,12 @@ class Renderer {
   std::unique_ptr<plume::RenderCommandList> lists_[Backend::kFramesInFlight][2];
   std::unique_ptr<DeferredCommandList> deferred_;  // --gtav_native_record_thread
   std::unique_ptr<plume::RenderCommandList> present_lists_[Backend::kFramesInFlight][2];  // window copy
+  std::unique_ptr<plume::RenderCommandList> gen_lists_[Backend::kFramesInFlight][2];  // generated frame (PresentGenerated)
+  std::unique_ptr<plume::RenderCommandSemaphore> gen_acquires_[Backend::kFramesInFlight];
+  std::chrono::steady_clock::time_point framegen_last_;
+  uint32_t generated_descriptor_ = 0;  // this frame's generated frame (PresentGenerated), 0: none
+  uint32_t framegen_made_ = 0, framegen_skipped_ = 0;
+  std::chrono::steady_clock::time_point framegen_logged_;
   // Record workers: the command lists of a frame's chunks after the first, per slot and pair like
   // lists_ (reset with them); chunk_used_ of them were recorded into.
   std::vector<std::unique_ptr<plume::RenderCommandList>> chunk_lists_[Backend::kFramesInFlight][2];
@@ -2259,6 +2521,10 @@ void NoteGuestSwap(uint64_t frame_index) { g_renderer.NoteGuestSwap(frame_index)
 FramePacket TakeSpare() { return g_renderer.TakeSpare(); }
 
 void RequestReplay() { Renderer::key_replay_ = true; }
+void RequestCapture() { Renderer::key_capture_ = true; }
+void SetPlayerPose(float x, float y, float z, float heading, int context) {
+  Renderer::player_pose_.store({x, y, z, heading, context, true});
+}
 
 }  // namespace gtav::native
 

@@ -98,6 +98,17 @@ class Backend {
   // Metal: the front buffer upscaled to width x height by MetalFX's spatial scaler, as a texture
   // descriptor to present in its place; 0 when not available (Vulkan, an older device).
   uint32_t MetalFxUpscale(plume::RenderCommandList* list, plume::RenderTexture* front, uint32_t width, uint32_t height);
+  // Metal: MetalFX frame generation (--gtav_native_metalfx_framegen), recorded into list after the
+  // frame's own lists: the frame between the previous one and this one (front, as shown), its HUD
+  // over it. Its descriptor (*texture: the texture), or 0: none this frame.
+  uint32_t FrameGen(plume::RenderCommandList* list, plume::RenderTexture* front, float delta_time,
+                    plume::RenderTexture** texture);
+
+  // The last frame's camera: position and forward direction (world space), false when no scene
+  // draw showed it (menus, loading).
+  bool CameraPose(float position[3], float forward[3]);
+  // The last frame's camera, render sizes and MetalFX state, as text (captures: info.txt).
+  std::string CaptureReport();
   void AmbientFill(plume::RenderCommandList* list, uint32_t descriptor, uint32_t w, uint32_t h, float brightness,
                    plume::RenderFormat target_format);
 
