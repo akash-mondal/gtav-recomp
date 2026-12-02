@@ -123,6 +123,7 @@ REXCVAR_DEFINE_STRING(gtav_native_device, "NVIDIA", "GTAV",
                       "Substring of the Vulkan device name the native renderer prefers");
 REXCVAR_DEFINE_STRING(gtav_native_spirv_dir, "", "GTAV",
                       "Directory of precompiled shaders (<vs|ps>_<hash>.spv); default derive/native/census1/spirv");
+REXCVAR_DECLARE(bool, gtav_native_compile);
 
 namespace plume {
 std::unique_ptr<RenderInterface> CreateVulkanInterface();  // SDL3 build: window comes later
@@ -1334,9 +1335,7 @@ class Renderer {
     for (uint32_t i = 0; i < Backend::kFramesInFlight; i++) Retire((slot_ + i) % Backend::kFramesInFlight);
   }
 
-  // Two frames in flight: frame N+1 is recorded while the GPU runs frame N, so a frame costs
-  // max(record, GPU) instead of record + GPU. Shot and dump frames are waited for at once.
-  void Present(const FramePacket& frame) {
+  bool PrepareSwapchain() {
     ApplyFullscreen();
 #if !defined(_WIN32) && !defined(__ANDROID__) && !(defined(__APPLE__) && TARGET_OS_IPHONE)
     UpdateMouseLock();
@@ -1348,7 +1347,7 @@ class Renderer {
       swapchain_->setVsyncEnabled(vsync_);
     }
 #ifdef __ANDROID__
-    if (!SurfaceReady()) return;
+    if (!SurfaceReady()) return false;
 #endif
 #if defined(__APPLE__) && TARGET_OS_IPHONE
     // iOS stops an app that submits GPU work in the background: no frames until it is back, and
@@ -1359,7 +1358,7 @@ class Renderer {
         ios_drained_.store(true, std::memory_order_release);
         REXLOG_INFO("[native] app in the background: rendering paused");
       }
-      return;
+      return false;
     }
 #endif
     if (swapchain_->needsResize()) {
@@ -1373,7 +1372,12 @@ class Renderer {
       }
       CreateFramebuffers();
     }
-    if (swapchain_->isEmpty()) return;  // minimized
+    return !swapchain_->isEmpty();  // minimized
+  }
+
+  // Two frames in flight: frame N+1 is recorded while the GPU runs frame N, so a frame costs
+  // max(record, GPU) instead of record + GPU. Shot and dump frames are waited for at once.
+  void Present(FramePacket& frame) {
     const uint32_t slot = slot_;
     auto wait_start = std::chrono::steady_clock::now();
     Retire(slot);
@@ -1398,6 +1402,9 @@ class Renderer {
       pair_[slot] = next;
     }
     auto wait_end = std::chrono::steady_clock::now();
+    // Until the slot is ready, the fence thread can still snapshot geometry if its wait expires.
+    ApplyFenceCopies(frame);
+    Validate(frame);
     list_ = lists_[slot][pair_[slot]].get();
     list_->begin();
     plume::g_exactBarrierStages = REXCVAR_GET(gtav_native_exact_barriers);
@@ -1905,10 +1912,12 @@ class Renderer {
       space_cv_.notify_one();
       render_frame_ = frame.index;
       render_state_ = 1;  // recording + presenting
-      ApplyFenceCopies(frame);
-      Validate(frame);
       AbStep(presented);
-      Present(frame);
+      if (PrepareSwapchain()) {
+        Present(frame);
+      } else {
+        ApplyFenceCopies(frame);  // recycle snapshots for skipped frames too
+      }
       AbRecord(presented);
       if (fence_released_ != frame.index + 1) FenceCopiesRecorded(frame.index);
       render_state_ = 2;

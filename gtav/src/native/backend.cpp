@@ -219,6 +219,9 @@ REXCVAR_DEFINE_BOOL(gtav_native_rect_share, true, "GTAV",
 REXCVAR_DEFINE_STRING(gtav_native_skip_vs, "", "GTAV", "Diagnostic: drop draws with these vertex shader hashes");
 REXCVAR_DEFINE_BOOL(gtav_native_slot_targets, false, "GTAV",
                     "Native renderer: separate render targets per frame in flight (frames overlap on the GPU)");
+REXCVAR_DEFINE_BOOL(gtav_native_metalfx_aa, false, "GTAV",
+                    "Metal: MetalFX temporal anti-aliasing of the 3D scene (jittered camera, before the game's "
+                    "post-processing)");
 REXCVAR_DEFINE_BOOL(gtav_native_map_r8_writeback, true, "GTAV",
                     "Write tiled 128x128 R8 resolves back to guest memory");
 REXCVAR_DEFINE_BOOL(gtav_native_defer_writebacks, true, "GTAV",
@@ -1405,6 +1408,13 @@ class PipelineWarmer {
 
   bool Active() const { return remaining_.load(std::memory_order_acquire) != 0; }
 
+  void WaitForStartup(int32_t max_ms) {
+    if (max_ms <= 0) return;
+    std::unique_lock lock(mutex_);
+    if (!cv_.wait_for(lock, std::chrono::milliseconds(max_ms), [&] { return workers_ == 0; }))
+      REXLOG_INFO("[native] pipeline warm-up: continuing in background after {} ms", max_ms);
+  }
+
   // The warmed pipeline for `key` if its description equals `bytes`. *busy: it is compiling right
   // now and did not finish within `budget_ms` (the caller skips the draw this frame, as for its own
   // background compiles). A record still queued is dropped: the caller compiles it itself.
@@ -1589,7 +1599,12 @@ class PipelineWarmer {
       }
       cv_.notify_all();
     }
-    if (--workers_ == 0) {
+    {
+      std::lock_guard lock(mutex_);
+      if (--workers_ != 0) return;
+    }
+    cv_.notify_all();
+    {
       std::lock_guard lock(shader_mutex_);
       shaders_.clear();  // pipelines keep what they need of their modules
       REXLOG_INFO("[native] pipeline warm-up done: {} of {} compiled in {:.1f} s", compiled_, total_,
@@ -2198,7 +2213,7 @@ struct Backend::Impl {
   std::atomic<bool> dump_request{false};
   int32_t dump_frames_left = 0;  // further consecutive frames to dump (--gtav_native_dump_frames)
 
-  // Raw texels of dumped resolves in their host format (the PPMs are clamped 8-bit views):
+  // Raw texels of dumped resolves at their host size and format (the PPMs are scaled 8-bit views):
   // <slot>_<address>_f<format>_<w>x<h>_r<row texels>.raw, for numeric comparisons with the emulator.
   static constexpr uint64_t kRawDumpSize = 256ull << 20;
   std::unique_ptr<RenderBuffer> dump_raw_readback;
@@ -2279,19 +2294,21 @@ struct Backend::Impl {
     uint32_t slot = uint32_t(dump_infos.size());
     DumpTexture(list, t.descriptor, uint32_t(t.format), t.width, t.height, address, flags, words);
     uint32_t bpt = BytesPerTexel(t.format);
-    if (!bpt || !t.texture || t.width > 2048 || t.height > kMaxTargetRows) return;
-    uint32_t row = (t.width + 63) & ~63u;
-    uint64_t size = uint64_t(row) * t.height * bpt;
+    if (slot == dump_infos.size() || !bpt || !t.texture || t.width > 2048 || t.height > kMaxTargetRows) return;
+    // Vulkan copies the full source subresource. Its extent can be larger than the guest size.
+    const uint32_t width = Sz(t.width, t.scale), height = Sz(t.height, t.scale);
+    const uint32_t row = (width + 63) & ~63u;
+    const uint64_t size = uint64_t(row) * height * bpt;
     uint64_t offset = (dump_raw_used + 255) & ~255ull;
     if (offset + size > kRawDumpSize) return;
     if (!dump_raw_readback) dump_raw_readback = device->createBuffer(RenderBufferDesc::ReadbackBuffer(kRawDumpSize));
     dump_raw_used = offset + size;
     Transition(list, t.texture.get(), RenderTextureLayout::COPY_SOURCE);
-    list->copyTextureRegion(RenderTextureCopyLocation::PlacedFootprint(dump_raw_readback.get(), t.format, t.width,
-                                                                       t.height, 1, row, offset),
+    list->copyTextureRegion(RenderTextureCopyLocation::PlacedFootprint(dump_raw_readback.get(), t.format, width,
+                                                                       height, 1, row, offset),
                             RenderTextureCopyLocation::Subresource(t.texture.get()));
     Transition(list, t.texture.get(), RenderTextureLayout::SHADER_READ);
-    dump_raw.push_back({slot, uint32_t(t.format), t.width, t.height, row, offset, size});
+    dump_raw.push_back({slot, uint32_t(t.format), width, height, row, offset, size});
   }
 
   // Snapshot of a bound render target (flags 0xF00000 + index), for checking a pass before resolves.
@@ -2694,6 +2711,215 @@ struct Backend::Impl {
   // Key: base | MSAA pitch << 12 | depth << 31.
   std::unordered_set<uint64_t> msaa_redirect;
   bool redirect2x = false;  // ActiveTargets redirected this draw/clear (viewport x2)
+
+  // MetalFX temporal anti-aliasing (--gtav_native_metalfx_aa, Metal). The scene's draws (depth
+  // tested into the full-size scene depth at EDRAM 0) are jittered through g_HalfPixelOffset; at
+  // the frame's last resolve of the HDR scene target, before the game's post-processing reads it,
+  // a pass writes camera motion (depth reprojected with the previous frame's view-projection, read
+  // from the scene draws' gWorld c0-c3 and gWorldViewProj c8-c11) and depth, MetalFX resolves the
+  // history, and the result goes back into the scene target.
+  struct TemporalAA {
+    bool active = false;                  // this frame
+    size_t resolve_command = ~size_t(0);  // f.commands index of the scene's last HDR resolve
+    float jitter[2] = {};                 // this frame's, in pixels
+    bool camera = false, previous = false;
+    float vp[16] = {}, previous_vp[16] = {};  // row vectors, as GTA's shaders
+    uint32_t width = 0, height = 0;
+    std::unique_ptr<RenderTexture> motion, depth, output;
+    std::unique_ptr<RenderFramebuffer> framebuffer;
+    std::unique_ptr<RenderPipelineLayout> layout;
+    std::unique_ptr<RenderShader> ps;
+    std::unique_ptr<RenderPipeline> pipeline;
+    RenderFormat output_format = RenderFormat::UNKNOWN;
+    bool failed = false;
+    uint32_t logged = 0;
+  } taa;
+  size_t current_command = 0;
+
+  static float Halton(uint32_t index, uint32_t base) {
+    float f = 1.0f, r = 0.0f;
+    for (; index; index /= base) f /= float(base), r += f * float(index % base);
+    return r;
+  }
+  // c = a * b (4x4, row-major)
+  static void MatMul(const float* a, const float* b, float* c) {
+    for (int i = 0; i < 4; i++)
+      for (int j = 0; j < 4; j++) {
+        float v = 0;
+        for (int k = 0; k < 4; k++) v += a[i * 4 + k] * b[k * 4 + j];
+        c[i * 4 + j] = v;
+      }
+  }
+  static bool MatInvert(const float* m, float* out) {
+    double a[4][8];
+    for (int i = 0; i < 4; i++)
+      for (int j = 0; j < 8; j++) a[i][j] = j < 4 ? m[i * 4 + j] : (j - 4 == i ? 1.0 : 0.0);
+    for (int c = 0; c < 4; c++) {
+      int p = c;
+      for (int r = c + 1; r < 4; r++)
+        if (std::fabs(a[r][c]) > std::fabs(a[p][c])) p = r;
+      if (std::fabs(a[p][c]) < 1e-12) return false;
+      if (p != c)
+        for (int j = 0; j < 8; j++) std::swap(a[p][j], a[c][j]);
+      const double d = a[c][c];
+      for (int j = 0; j < 8; j++) a[c][j] /= d;
+      for (int r = 0; r < 4; r++)
+        if (r != c) {
+          const double f = a[r][c];
+          for (int j = 0; j < 8; j++) a[r][j] -= f * a[c][j];
+        }
+    }
+    for (int i = 0; i < 4; i++)
+      for (int j = 0; j < 4; j++) out[i * 4 + j] = float(a[i][j + 4]);
+    return true;
+  }
+  // At the scene's last HDR resolve: camera motion and depth, MetalFX, the result back into `scene`.
+  void RunTemporalAA(RenderCommandList* list, const uint8_t* r, RenderTarget* scene) {
+    auto dt = regs::Depth(r);
+    RenderTarget* depth = Target(dt.base, dt.float24, true, regs::Surface(r).pitch, 0, 720);
+    if (!scene || !scene->texture || scene->msaa || !depth || !depth->descriptor) return;
+    const uint32_t w = uint32_t(1280 * scene->scale + 0.5f), h = uint32_t(720 * scene->scale + 0.5f);
+    if (!taa.pipeline) {
+      RenderDescriptorSetBuilder set;
+      RenderPipelineLayoutBuilder lb;
+      lb.begin(false, true);
+      set.begin();
+      set.addTexture(0, kTextureDescriptors);
+      set.end(true, kTextureDescriptors);
+      lb.addDescriptorSet(set);
+      lb.addPushConstant(0, 4, 80, RenderShaderStageFlag::VERTEX | RenderShaderStageFlag::PIXEL);
+      lb.end();
+      taa.layout = lb.create(device);
+      taa.ps = CreateShader(device, g_native_taa_motion_ps, sizeof(g_native_taa_motion_ps), "PSMotion");
+      RenderGraphicsPipelineDesc desc;
+      desc.pipelineLayout = taa.layout.get();
+      desc.vertexShader = blit_vs.get();
+      desc.pixelShader = taa.ps.get();
+      desc.renderTargetCount = 1;
+      desc.renderTargetFormat[0] = RenderFormat::R16G16_FLOAT;
+      desc.renderTargetBlend[0] = RenderBlendDesc::Copy();
+      desc.depthTargetFormat = RenderFormat::D32_FLOAT;
+      desc.depthEnabled = true;
+      desc.depthWriteEnabled = true;
+      desc.depthFunction = RenderComparisonFunction::ALWAYS;
+      if (taa.layout && taa.ps) taa.pipeline = device->createGraphicsPipeline(desc);
+      if (!taa.pipeline) {
+        taa.failed = true;
+        REXLOG_WARN("[metal] MetalFX anti-aliasing: the motion pass could not be created; off");
+        return;
+      }
+    }
+    if (taa.width != w || taa.height != h || taa.output_format != scene->format) {
+      taa.framebuffer.reset();
+      taa.motion = device->createTexture(RenderTextureDesc::ColorTarget(w, h, RenderFormat::R16G16_FLOAT));
+      taa.depth = device->createTexture(RenderTextureDesc::DepthTarget(w, h, RenderFormat::D32_FLOAT));
+      RenderTextureDesc out = RenderTextureDesc::ColorTarget(w, h, scene->format);
+      out.flags |= RenderTextureFlag::UNORDERED_ACCESS;
+      taa.output = device->createTexture(out);
+      const RenderTexture* motion = taa.motion.get();
+      taa.framebuffer = device->createFramebuffer(RenderFramebufferDesc(&motion, 1, taa.depth.get()));
+      taa.width = w, taa.height = h, taa.output_format = scene->format;
+      taa.previous = false;
+    }
+    // This frame's clip space to the previous frame's: inverse(VP) * VP_previous (row vectors).
+    float reproject[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}, inv[16];
+    bool reset = !taa.camera || !taa.previous;
+    if (!reset && MatInvert(taa.vp, inv)) MatMul(inv, taa.previous_vp, reproject);
+    else reset = true;
+    // A cut (the camera jumped): no history.
+    if (!reset && (std::fabs(reproject[12]) > 0.5f || std::fabs(reproject[13]) > 0.5f)) reset = true;
+
+    InvalidateDrawState();
+    Transition(list, depth->texture.get(), RenderTextureLayout::SHADER_READ);
+    Transition(list, taa.motion.get(), RenderTextureLayout::COLOR_WRITE);
+    Transition(list, taa.depth.get(), RenderTextureLayout::DEPTH_WRITE);
+    list->setFramebuffer(taa.framebuffer.get());
+    bound_fb = nullptr;
+    list->setViewports(RenderViewport(0, 0, float(w), float(h)));
+    list->setScissors(RenderRect(0, 0, int32_t(w), int32_t(h)));
+    list->setGraphicsPipelineLayout(taa.layout.get());
+    list->setPipeline(taa.pipeline.get());
+    list->setGraphicsDescriptorSet(texture_set.get(), 0);
+    struct {
+      uint32_t depth, pad;
+      float size[2];
+      float reproject[16];
+    } push{depth->descriptor, 0, {float(w), float(h)}, {}};
+    std::memcpy(push.reproject, reproject, sizeof(reproject));
+    list->setGraphicsPushConstants(0, &push, 0, sizeof(push));
+    list->drawInstanced(3, 1, 0, 0);
+    Transition(list, taa.motion.get(), RenderTextureLayout::SHADER_READ);
+    Transition(list, taa.depth.get(), RenderTextureLayout::SHADER_READ);
+    Transition(list, scene->texture.get(), RenderTextureLayout::SHADER_READ);
+    metalfx::TemporalInputs in;
+    in.color = scene->texture.get();
+    in.color_width = w, in.color_height = h;
+    in.depth = taa.depth.get();
+    in.motion = taa.motion.get();
+    in.output = taa.output.get();
+    in.jitter_x = taa.jitter[0] * scene->scale;
+    in.jitter_y = taa.jitter[1] * scene->scale;
+    in.reset = reset;
+    in.depth_reversed = true;  // GTA V: near is 1 (GEQUAL tests, depth cleared to 0)
+    // GTAV_TAA_DEBUG (bring-up): 1 history reset every frame, 2 no MetalFX (output = the scene),
+    // 3 auto exposure off.
+    static const int taa_debug = [] { const char* e = std::getenv("GTAV_TAA_DEBUG"); return e ? std::atoi(e) : 0; }();
+    if (taa_debug == 1) in.reset = true;
+    in.auto_exposure = taa_debug != 3;
+    if (taa_debug == 2) {
+      Transition(list, scene->texture.get(), RenderTextureLayout::COPY_SOURCE);
+      Transition(list, taa.output.get(), RenderTextureLayout::COPY_DEST);
+      RenderBox sbox{0, 0, 0, int32_t(w), int32_t(h), 1};
+      list->copyTextureRegion(RenderTextureCopyLocation::Subresource(taa.output.get()),
+                              RenderTextureCopyLocation::Subresource(scene->texture.get()), 0, 0, 0, &sbox);
+    } else if (!metalfx::TemporalScale(list, in)) {
+      taa.failed = true;
+      REXLOG_WARN("[metal] MetalFX anti-aliasing is not available on this device; off");
+      return;
+    }
+    Transition(list, taa.output.get(), RenderTextureLayout::COPY_SOURCE);
+    Transition(list, scene->texture.get(), RenderTextureLayout::COPY_DEST);
+    RenderBox box{0, 0, 0, int32_t(w), int32_t(h), 1};
+    list->copyTextureRegion(RenderTextureCopyLocation::Subresource(scene->texture.get()),
+                            RenderTextureCopyLocation::Subresource(taa.output.get()), 0, 0, 0, &box);
+    Transition(list, scene->texture.get(), RenderTextureLayout::SHADER_READ);
+    InvalidateDrawState();
+    if (taa.logged++ == 0)
+      REXLOG_INFO("[metal] MetalFX anti-aliasing at {}x{} (camera {}, depth descriptor {})", w, h,
+                  taa.camera ? "found" : "missing", depth->descriptor);
+  }
+
+  // A draw into the 3D scene: depth tested into the full-width scene depth at EDRAM 0.
+  bool SceneDraw(const uint8_t* r, uint32_t dc, const RenderTarget* depth) const {
+    return depth && (dc & 2) && regs::Depth(r).base == 0 && regs::Surface(r).pitch == 1280;
+  }
+  // The scene's view-projection from a scene draw's world and world-view-projection matrices.
+  void CaptureCamera(const FramePacket& f, const DrawCommand& d) {
+    if (!d.vs_consts) return;
+    if (d.vs_use) {  // only the registers the shader reads were copied: it must read c0-c3 and c8-c11
+      auto covered = [&](uint16_t first, uint16_t count) {
+        for (const auto& run : d.vs_use->runs)
+          if (run.first <= first && run.first + run.count >= first + count) return true;
+        return false;
+      };
+      if (!covered(0, 4) || !covered(8, 4)) return;
+    }
+    const uint8_t* c = f.At(d.vs_consts);
+    float w[16], wvp[16], iw[16];
+    for (int i = 0; i < 16; i++) {
+      uint32_t a = be32(c + 4 * i), b = be32(c + 128 + 4 * i);  // c0-c3, c8-c11
+      std::memcpy(&w[i], &a, 4);
+      std::memcpy(&wvp[i], &b, 4);
+    }
+    // An affine world matrix (last column 0 0 0 1) and a projective clip matrix.
+    if (std::fabs(w[3]) > 1e-3f || std::fabs(w[7]) > 1e-3f || std::fabs(w[11]) > 1e-3f || std::fabs(w[15] - 1.0f) > 1e-3f)
+      return;
+    for (float v : wvp)
+      if (!std::isfinite(v)) return;
+    if (!MatInvert(w, iw)) return;
+    MatMul(iw, wvp, taa.vp);
+    taa.camera = true;
+  }
   static uint64_t RedirectKey(uint32_t base, uint32_t msaa_pitch, bool depth) {
     return uint64_t(base) | uint64_t(msaa_pitch) << 12 | uint64_t(depth) << 31;
   }
@@ -2781,12 +3007,8 @@ struct Backend::Impl {
   }
   RenderTarget* bound_depth = nullptr;
 
-  // Guest textures stay cached after the game streams them out, so a long drive filled the
-  // 32768-entry descriptor heap (and VRAM). At frame start, when under 10% of the heap is left,
-  // the least recently bound textures (unused for 10 s or more) are released down to 20% free;
-  // their descriptors and textures go through the per-frame deferred frees (in use by frames
-  // still on the GPU). The slot memo and fetch cache are reset per frame, so nothing still
-  // holds an evicted descriptor.
+  // Guest textures stay cached after the game streams them out. Reclaim idle textures before
+  // the descriptor heap fills, and retire them in batches after the owning frame's fence.
   uint32_t textures_evicted = 0;
   // Texture memory budget (--gtav_native_texture_budget_mb): the descriptor-based eviction below only
   // runs when the heap is nearly full, and the open world reached ~23,000 cached textures (several
@@ -2867,9 +3089,7 @@ struct Backend::Impl {
       CachedTexture& t = it->second;
       if (t.descriptor >= kFirstTextureDescriptor) pending_free_descriptors.push_back(t.descriptor);
       if (t.texture) freed_bytes += t.bytes;
-      if (t.view) dead_views.push_back(std::move(t.view));
-      if (t.texture) dead_textures.push_back(std::move(t.texture));
-      texture_bytes_total -= t.bytes;
+      RetireCachedTexture(t);
       textures.erase(it);
       released++;
     }
@@ -2880,36 +3100,54 @@ struct Backend::Impl {
                   freed_bytes / 1048576.0, textures.size(), (total - freed_bytes) / 1048576.0);
   }
   uint32_t budget_logs = 0, buffer_budget_logs = 0, low_memory_logs = 0, total_drift_logs = 0;
+  uint32_t descriptor_eviction_batches = 0;
+
+  void RetireCachedTexture(CachedTexture& texture) {
+    if (texture.view) dead_views.push_back(std::move(texture.view));
+    if (texture.texture) {
+      layouts.erase(texture.texture.get());
+      dead_textures.push_back(std::move(texture.texture));
+    }
+    texture_bytes_total -= texture.bytes;
+  }
 
   void EvictTextures() {
     EvictTexturesOverBudget();
-    auto available = [&] { return kTextureDescriptors - next_descriptor + uint32_t(free_descriptors.size()); };
-    if (available() >= kTextureDescriptors / 10) return;
+    constexpr uint32_t kReclaimThreshold = kTextureDescriptors / 4;
+    constexpr uint32_t kUrgentThreshold = kTextureDescriptors / 10;
+    constexpr uint32_t kEmergencyThreshold = 1024;
+    constexpr uint32_t kBatch = 128;
+    constexpr uint32_t kEmergencyBatch = 512;
+    const uint32_t available = kTextureDescriptors - next_descriptor + uint32_t(free_descriptors.size());
+    if (available >= kReclaimThreshold || (available >= kUrgentThreshold && frame % 8)) return;
+
+    uint32_t pending = uint32_t(pending_free_descriptors.size());
+    for (const auto& p : parked) pending += uint32_t(p.pending_free_descriptors.size());
+    if (available + pending >= kReclaimThreshold) return;
+
     constexpr uint64_t kMinIdleFrames = 600;
     std::vector<std::pair<uint64_t, uint64_t>> idle;  // used_frame, key
     for (const auto& [key, t] : textures)
-      if (frame - t.used_frame >= kMinIdleFrames && (t.texture || t.failed)) idle.emplace_back(t.used_frame, key);
-    std::sort(idle.begin(), idle.end());
-    uint32_t want = kTextureDescriptors / 5, freed = 0, released = 0;
-    for (const auto& [used, key] : idle) {
-      if (available() + freed >= want) break;
+      if (t.descriptor >= kFirstTextureDescriptor && frame - t.used_frame >= kMinIdleFrames)
+        idle.emplace_back(t.used_frame, key);
+    const uint32_t batch = available < kEmergencyThreshold ? kEmergencyBatch : kBatch;
+    const size_t count = std::min({idle.size(), size_t(batch), size_t(kReclaimThreshold - available - pending)});
+    if (!count) return;
+    std::partial_sort(idle.begin(), idle.begin() + count, idle.end());
+    for (size_t i = 0; i < count; ++i) {
+      const uint64_t key = idle[i].second;
       auto it = textures.find(key);
       CachedTexture& t = it->second;
-      if (t.descriptor >= kFirstTextureDescriptor) {
-        pending_free_descriptors.push_back(t.descriptor);
-        freed++;
-      }
-      if (t.view) dead_views.push_back(std::move(t.view));
-      if (t.texture) dead_textures.push_back(std::move(t.texture));
-      texture_bytes_total -= t.bytes;
+      pending_free_descriptors.push_back(t.descriptor);
+      RetireCachedTexture(t);
       textures.erase(it);
-      released++;
     }
-    if (released) texture_memo.fill({});
-    textures_evicted += released;
-    REXLOG_INFO("[native] texture cache: {} free descriptors left, released {} textures idle for {}+ frames "
-                "({} descriptors back after this frame; {} released so far, {} cached)",
-                available(), released, kMinIdleFrames, freed, textures_evicted, textures.size());
+    texture_memo.fill({});
+    textures_evicted += uint32_t(count);
+    if (++descriptor_eviction_batches <= 20 || descriptor_eviction_batches % 100 == 0)
+      REXLOG_INFO("[native] texture cache: {} free descriptors left, queued {} idle textures for retirement "
+                  "({} descriptors already pending; {} released so far, {} cached)",
+                  available, count, pending, textures_evicted, textures.size());
   }
 
   uint32_t AllocDescriptor() {
@@ -4108,8 +4346,8 @@ struct Backend::Impl {
     VertexElement elements[kMaxVertexElements];
     vertex_layout::HostLayout vl;
     uint64_t layout_hash = 0;
-    uint64_t stream_hash[kMaxStreams] = {};
-  };
+    uint64_t conversion_hash = 0;
+    };
 
   RenderPipeline* Pipeline(uint64_t key, RenderShader* vs, RenderShader* ps, const vertex_layout::HostLayout& vl,
                            RenderTarget* const color[4], uint32_t count, RenderTarget* depth, const uint8_t* r,
@@ -4245,6 +4483,7 @@ struct Backend::Impl {
     // Warm-up records: only pipelines whose shaders are the SPIR-V files of their hashes. Not while
     // the pixel shader is still being translated: the draw then goes out depth-only under the same
     // key, and a record of that (ps 0) made every later run draw those surfaces unlit (grey world).
+    // Shader variants bypass warm-up records, which only identify the base shader hashes.
     if (vs && ps != diag_flat_ps.get() && !TileOverride(ps_hash) && (ps || !ps_hash)) {
       PipelineBytesWriter w;
       uint8_t has_gs = desc.geometryShader != nullptr;
@@ -4609,7 +4848,7 @@ struct Backend::Impl {
     // What last_shared's block was built from (null: something a record does not name).
     const uint32_t* shared_slots = nullptr;
     uint32_t shared_words[32];
-    std::vector<uint8_t> convert_scratch;
+    std::vector<uint8_t> convert_scratch, guest_buffer_scratch;
     // CPU rect lists (no geometry shaders, see rect_gs). rect_src: the source vertex of every rect
     // corner as the draw fetches it (host stream index, ~0u when out of range); rect_conv: each
     // stream converted to the host layout.
@@ -4827,8 +5066,8 @@ struct Backend::Impl {
         std::memcpy(m.elements, d.elements, bytes);
         vertex_layout::Build(d, &m.vl);
         m.layout_hash = LayoutHash(m.vl);
-        for (uint32_t s = 0; s < kMaxStreams; s++)
-          m.stream_hash[s] = Hash(m.vl.elements, sizeof(RenderInputElement) * m.vl.element_count, s);
+        // The guest layout also determines how each converted stream is decoded.
+        m.conversion_hash = Hash(d.elements, bytes, m.layout_hash);
       } else if (slot->count != d.element_count || std::memcmp(slot->elements, d.elements, bytes) != 0) {
         continue;
       }
@@ -5177,6 +5416,8 @@ struct Backend::Impl {
     RenderTarget* color[4] = {};
     RenderTarget* depth = nullptr;
     uint32_t count = ActiveTargets(r, std::min(height, kMaxTargetRows), color, &depth, (dc & 3) != 0);
+    const bool taa_scene = taa.active && SceneDraw(r, dc, depth);
+    if (taa_scene && !taa.camera) CaptureCamera(f, d);
     if (count == 0 && !depth) {
       stat_skipped++;
       return false;
@@ -5386,6 +5627,15 @@ struct Backend::Impl {
       float half[2] = {sx != 0 ? 0.5f / sx : 0.0f, sy != 0 ? 0.5f / sy : 0.0f};
       std::memcpy(word(130), half, sizeof(half));
     }
+    // MetalFX anti-aliasing: the scene's draws move by this frame's sub-pixel jitter (NDC: y up).
+    static const int taa_debug_jitter = [] { const char* e = std::getenv("GTAV_TAA_DEBUG"); return e ? std::atoi(e) : 0; }();
+    if (taa_scene && tw && th && taa_debug_jitter != 4) {
+      float half[2];
+      std::memcpy(half, word(130), sizeof(half));
+      half[0] += 2.0f * taa.jitter[0] / float(tw);
+      half[1] -= 2.0f * taa.jitter[1] / float(th);
+      std::memcpy(word(130), half, sizeof(half));
+    }
     // g_ColorScale[4] at 560: RB_COLOR_INFO exponent bias, and 1/32 for the 16-bit fixed formats.
     for (uint32_t i = 0; i < 4; i++) {
       static constexpr uint32_t kInfo[4] = {regs::RB_COLOR_INFO, regs::RB_COLOR1_INFO, regs::RB_COLOR2_INFO,
@@ -5428,7 +5678,7 @@ struct Backend::Impl {
       }
       const bool snapped = d.snap_vertices && !inline_data && !rec.indirect;
       if (rect_cpu || inline_data || snapped) continue;
-      rec.stream_key[s] = Hash(&sb, sizeof(sb), decl.stream_hash[s]);
+      rec.stream_key[s] = Hash(&sb, sizeof(sb), decl.conversion_hash ^ s);
       rec.stream_buffer[s] = LookupBuffer(rec.stream_key[s]);
     }
     for (auto& a : rec.raw) a = 0;
@@ -5457,7 +5707,7 @@ struct Backend::Impl {
         uint64_t layout, vs;
         uint32_t start, count, base_vertex, index_address, indexed;
         uint32_t pad = 0;  // explicit: hashed as bytes, and the initialiser below left the padding as it was
-      } k{decl.layout_hash, rec.rect_share ? reinterpret_cast<uintptr_t>(&decl) ^ uint64_t(rec.indirect) : d.vs_hash,
+      } k{decl.conversion_hash, rec.rect_share ? reinterpret_cast<uintptr_t>(&decl) ^ uint64_t(rec.indirect) : d.vs_hash,
           d.start, d.count, uint32_t(d.base_vertex), d.index_address, d.indexed};
       rec.rect_site = Hash(&d.streams, sizeof(d.streams), Hash(&k, sizeof(k)));
       rec.rect = &rect_cache[rec.rect_site];
@@ -5655,10 +5905,16 @@ struct Backend::Impl {
     b.full_frame = frame;
     if (guest_size > kSmallBuffer) b.sampled = SampledHash(guest, guest_size);
     if (!b.buffer || b.content != content || b.size != host_size) {
+      // The buffer can change during streaming. Hash the bytes used for conversion.
+      if (rc.guest_buffer_scratch.size() < guest_size) rc.guest_buffer_scratch.resize(size_t(guest_size));
+      uint8_t* source = rc.guest_buffer_scratch.data();
+      if (guest_size) std::memcpy(source, guest, size_t(guest_size));
+      content = Hash(source, guest_size);
+      if (guest_size > kSmallBuffer) b.sampled = SampledHash(source, guest_size);
       if (b.buffer) rc.dead_buffers.push_back(std::move(b.buffer));  // an in-flight frame may read it
       b.buffer = device->createBuffer(RenderBufferDesc::UploadBuffer(
           std::max<uint64_t>(host_size, 16), RenderBufferFlag::VERTEX | RenderBufferFlag::INDEX));
-      ConvertInto(rc, static_cast<uint8_t*>(b.buffer->map()), host_size, convert);
+      ConvertInto(rc, static_cast<uint8_t*>(b.buffer->map()), host_size, [&](uint8_t* out) { convert(out, source); });
       rc.conv_bytes[3] += host_size;
       rc.conv_draws[3]++;
       b.content = content;
@@ -5971,8 +6227,9 @@ struct Backend::Impl {
         if (vl.elements[n].slotIndex != s) continue;
         job.elements[job.count++] = {vl.info[n], d.elements[vl.guest_index[n]].offset, vl.host_offset[n]};
       }
-      auto convert = [&](uint8_t* out) {
+      auto convert = [&](uint8_t* out, const uint8_t* source) {
         StreamJob j = job;
+        j.guest = source;
         j.out = out;
         ConvertStream(j);
       };
@@ -5994,7 +6251,7 @@ struct Backend::Impl {
         // The snapshot's bytes are the key: the same vehicle/ped data frame after frame is
         // converted once. Entries unused for a few frames are dropped (EvictSnapCache).
         const uint64_t bytes = uint64_t(vertices) * stride, host = uint64_t(vertices) * host_stride;
-        const uint64_t key = Hash(&sb, sizeof(sb), decl.stream_hash[s]);
+        const uint64_t key = Hash(&sb, sizeof(sb), decl.conversion_hash ^ s);
         const uint64_t skey = Hash(guest, bytes, key ^ (host << 20));
         SnapEntry* entry;
         {
@@ -6007,7 +6264,7 @@ struct Backend::Impl {
           if (e.buffer) rc.dead_buffers.push_back(std::move(e.buffer));
           e.buffer = device->createBuffer(
               RenderBufferDesc::UploadBuffer(std::max<uint64_t>(host, 16), RenderBufferFlag::VERTEX));
-          ConvertInto(rc, static_cast<uint8_t*>(e.buffer->map()), host, convert);
+          ConvertInto(rc, static_cast<uint8_t*>(e.buffer->map()), host, [&](uint8_t* out) { convert(out, guest); });
           e.size = host;
           rc.snap_bytes += host;
           rc.conv_bytes[2] += host;
@@ -6026,7 +6283,7 @@ struct Backend::Impl {
           job.out = a.cpu;
           converter->Push(job);
         } else {
-          ConvertInto(rc, a.cpu, uint64_t(vertices) * host_stride, convert);
+          ConvertInto(rc, a.cpu, uint64_t(vertices) * host_stride, [&](uint8_t* out) { convert(out, guest); });
         }
         ref = RenderBufferReference(a.buffer, a.offset);
       } else {
@@ -6178,11 +6435,11 @@ struct Backend::Impl {
     } else if (d.indexed) {
       const uint8_t* guest = ix.data;
       uint32_t unit = d.index32 ? 4 : 2;
-      auto swap = [&](uint8_t* out) { SwapIndices(out, guest, ix.bytes, unit); };
+      auto swap = [&](uint8_t* out, const uint8_t* source) { SwapIndices(out, source, ix.bytes, unit); };
       RenderBufferReference ib_ref;
       if (ix.inline_indices) {  // CPU-written per draw: per-frame upload memory, never cached
         auto a = ContextUpload(rc, ix.bytes, 16);
-        ConvertInto(rc, a.cpu, ix.bytes, swap);
+        ConvertInto(rc, a.cpu, ix.bytes, [&](uint8_t* out) { swap(out, guest); });
         ib_ref = RenderBufferReference(a.buffer, a.offset);
       } else {
         ib_ref = RenderBufferReference(ValidateBuffer(rc, *rec.index_buffer, rec.index_key, d.index_address, guest,
@@ -6774,7 +7031,7 @@ struct Backend::Impl {
   // encoder plus tile loads/stores: ~70 resolves a frame cost ~9 ms on the M1).
   static constexpr uint32_t kFetchDests = 4096;
   bool fetch_resolves = false;      // available (macOS, unless GTAV_NATIVE_FETCH_RESOLVE=0 at start)
-  bool use_fetch_resolves = true;   // --gtav_native_fetch_resolves (live)
+  bool use_fetch_resolves = false;  // --gtav_native_fetch_resolves (live)
   std::unique_ptr<RenderShader> fetch_vs, fetch_ps[4];
   std::unique_ptr<RenderDescriptorSet> fetch_dest_set;  // storage views of the resolve textures
   std::unique_ptr<RenderPipelineLayout> fetch_layout;
@@ -7049,6 +7306,8 @@ struct Backend::Impl {
       auto c = regs::Color(r, int(source));
       src = Target(c.base, uint32_t(c.format), false, surface.pitch, surface.msaa, dh);
       FlushClears(list, src);
+      static const bool taa_skip = [] { const char* e = std::getenv("GTAV_TAA_DEBUG"); return e && std::atoi(e) == 5; }();
+      if (taa.active && current_command == taa.resolve_command && !taa_skip) RunTemporalAA(list, r, src);
     } else {
       auto d = regs::Depth(r);
       src = Target(d.base, d.float24, true, surface.pitch, surface.msaa, dh);
@@ -7060,6 +7319,18 @@ struct Backend::Impl {
                                                                     : src->format;
     // A multisampled source is resolved by the hardware, which needs matching formats.
     if (!depth_resolve && src->msaa) dst_format = src->format;
+    // The ocean updates its tiled height and velocity fields through the same 128x128 EDRAM
+    // region several times per frame. MoltenVK's in-pass copies corrupt that feedback loop:
+    // heights reach the game's +/-2000 limit and stretch the surface above the beach.
+    const bool wave_field = !depth_resolve && dst_format == RenderFormat::R32_FLOAT &&
+                            dw == 128 && dh == 128 && (words[0] >> 31) && surface.pitch == 160 &&
+                            source == 0 && regs::Color(r, 0).base == 0;
+    // The rain simulation samples its previous position and velocity textures each frame.
+    // MoltenVK's in-pass copies lose that state, leaving the drops at a single position.
+    const bool rain_state = source < 2 && dst_format == RenderFormat::R16G16B16A16_FLOAT &&
+                            dw == 32 && (dh == 8 || dh == 32 || dh == 512) && (words[0] >> 31) &&
+                            surface.pitch == 80 && regs::Color(r, 0).base == 0x180;
+    const bool allow_fetch = !wave_field && !rain_state;
     // Cube destinations get six faces, mip-chained ones their mips. These are written by the
     // copy shader; a multisampled source is first resolved into a single-sampled scratch target.
     bool cube = ((words[5] >> 9) & 3) == 3 && dw == dh;
@@ -7097,7 +7368,8 @@ struct Backend::Impl {
                                              : RenderTextureDesc::Texture2D(Sz(dw, s), Sz(dh, s), 1, dst_format);
         // Storage use costs the texture its lossless compression on Apple GPUs (every later read
         // and the copy got slower): only small destinations, where the pass saved matters more.
-        const bool storage = (fetch_resolves || compute_resolves) && shader_copy && !depth_resolve && s == 1.0f &&
+        const bool storage = (compute_resolves || (fetch_resolves && allow_fetch)) && shader_copy &&
+                             !depth_resolve && s == 1.0f &&
                              FetchStorable(dst_format) && fetch_dest_next < kFetchDests &&
                              uint64_t(dw) * dh <= uint64_t(std::max(0, REXCVAR_GET(gtav_native_storage_max_texels)));
         if (storage) desc.flags |= RenderTextureFlag::STORAGE;
@@ -7172,7 +7444,7 @@ struct Backend::Impl {
       src_descriptor = scratch.descriptor;
     }
     bool in_pass = false;
-    if (shader_copy && !depth_resolve && s == 1.0f &&
+    if (allow_fetch && shader_copy && !depth_resolve && s == 1.0f &&
         FetchResolve(list, r, src, int(source), dst, dst_format, x1, y1, x2, y2, px, py)) {
       in_pass = true;  // copied inside the source's render pass, which goes on
       if (seqdiag) {
@@ -7470,12 +7742,35 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
   };
   size_t next_draw = 0;  // index in f.commands of the first kDraw after the current command
   s.MarkCubeSkips(f);
+  // MetalFX anti-aliasing: this frame's jitter (Halton 2,3 over 8 frames) and the resolve it runs at,
+  // the frame's last colour resolve of a 1280x720 16_16_16_16 copy (the HDR scene the
+  // post-processing reads).
+  s.taa.active = g_metal && REXCVAR_GET(gtav_native_metalfx_aa) && !s.taa.failed;
+  s.taa.camera = false;
+  s.taa.resolve_command = ~size_t(0);
+  if (s.taa.active) {
+    const uint32_t phase = uint32_t(s.frame % 8) + 1;
+    s.taa.jitter[0] = Impl::Halton(phase, 2) - 0.5f;
+    s.taa.jitter[1] = Impl::Halton(phase, 3) - 0.5f;
+    for (size_t ci = 0; ci < f.commands.size(); ci++) {
+      if (f.commands[ci].kind != CommandKind::kResolve) continue;
+      const auto& rc = f.resolves[f.commands[ci].index];
+      const uint32_t* words = rc.dest_words + 7;
+      const uint32_t dw = (words[2] & 0x1FFF) + 1, dh = ((words[2] >> 13) & 0x1FFF) + 1;
+      const uint32_t guest = words[1] & 0x3F;
+      if ((rc.flags & 7) < 4 && dw == 1280 && dh == 720 && (guest == 7 || guest == 54) &&
+          regs::Surface(f.At(rc.regs)).pitch == 1280)
+        s.taa.resolve_command = ci;
+    }
+    if (s.taa.resolve_command == ~size_t(0)) s.taa.active = false;  // no scene this frame (menus, loading)
+  }
   const double setup_ms = ms_since(exec_start);
   const auto loop_start = SlowClock::now();
   double kind_ms[4] = {}, slowest_ms = 0;
   size_t slowest = ~size_t(0);
   for (size_t ci = 0; ci < f.commands.size(); ci++) {
     const auto& c = f.commands[ci];
+    s.current_command = ci;
     const auto command_start = SlowClock::now();
     struct CommandTimer {  // charges the command's time on every path out of this iteration
       double* kind_ms; double* slowest_ms; size_t* slowest; size_t ci; uint32_t kind; SlowClock::time_point t;
@@ -7536,6 +7831,12 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
     s.stream = nullptr;
   }
   const double loop_ms = ms_since(loop_start);
+  if (s.taa.camera) {
+    std::memcpy(s.taa.previous_vp, s.taa.vp, sizeof(s.taa.vp));
+    s.taa.previous = true;
+  } else if (!s.taa.active) {
+    s.taa.previous = false;  // no scene: the next one starts without history
+  }
   const auto end_start = SlowClock::now();
   s.MergeContext(s.main_ctx);
   s.EndActiveQuery(list);  // a query is ended in the command list it began in
@@ -7877,14 +8178,18 @@ void Backend::WriteDump() {
   std::string dir = LogPath(fmt::format("native_dump/frame_{}", s.dump_frame));
   std::filesystem::create_directories(dir);
   const uint8_t* px = static_cast<const uint8_t*>(s.dump_readback->map());
+  constexpr uint32_t pixels_per_image = Impl::kDumpW * Impl::kDumpH;
+  std::vector<uint8_t> image_rgb(pixels_per_image * 3);
   FILE* index = std::fopen((dir + "/index.txt").c_str(), "w");
   for (size_t i = 0; i < s.dump_infos.size(); i++) {
     const auto& d = s.dump_infos[i];
     std::string name = fmt::format("{}/{:03}_{:08X}_f{}_{}x{}.ppm", dir, i, d.address, d.format, d.width, d.height);
     if (FILE* f = std::fopen(name.c_str(), "wb")) {
       std::fprintf(f, "P6\n%u %u\n255\n", Impl::kDumpW, Impl::kDumpH);
-      const uint8_t* p = px + i * Impl::kDumpW * Impl::kDumpH * 4;
-      for (uint32_t k = 0; k < Impl::kDumpW * Impl::kDumpH; k++) std::fwrite(p + 4 * k, 1, 3, f);
+      const uint8_t* p = px + i * pixels_per_image * 4;
+      for (uint32_t k = 0; k < pixels_per_image; k++)
+        std::memcpy(image_rgb.data() + 3 * k, p + 4 * k, 3);
+      std::fwrite(image_rgb.data(), 1, image_rgb.size(), f);
       std::fclose(f);
     }
     if (index)
@@ -7901,10 +8206,9 @@ void Backend::WriteDump() {
         for (uint32_t y = 0; y < Impl::kDumpH; y++)
           for (uint32_t x = 0; x < Impl::kDumpW; x++) {
             uint32_t sx = x * emu.width / Impl::kDumpW, sy = y * emu.height / Impl::kDumpH;
-            uint8_t rgb[3];
-            DisplayTexel(emu, sx, sy, rgb);
-            std::fwrite(rgb, 1, 3, f);
+            DisplayTexel(emu, sx, sy, image_rgb.data() + (y * Impl::kDumpW + x) * 3);
           }
+        std::fwrite(image_rgb.data(), 1, image_rgb.size(), f);
         std::fclose(f);
       }
     }

@@ -96,8 +96,8 @@ REXCVAR_DEFINE_INT32(gtav_native_fence_lag, 0, "GTAV",
 REXCVAR_DEFINE_BOOL(gtav_native_fence_wait, GTAV_FENCE_WAIT_DEFAULT, "GTAV",
                     "The command processor waits at a GPU fence until the renderer recorded the draws before "
                     "it (textures too) when their frame is complete, instead of copying their vertex data");
-// The phone records slowly enough that 100 ms timed out every few frames (slab flicker).
-#if defined(__APPLE__) && TARGET_OS_IPHONE
+// Short timeouts let the game recycle buffers during slow iOS recording or MoltenVK slot waits.
+#if defined(__APPLE__)
 #define GTAV_FENCE_WAIT_MS_DEFAULT 1000
 #else
 #define GTAV_FENCE_WAIT_MS_DEFAULT 100
@@ -432,20 +432,27 @@ void OnDraw(uint32_t write, uint64_t vs_hash, const uint8_t* captured_vs) {
 }
 }  // namespace pm4scan
 
-// Copies the index slice and the vertex range a draw reaches (all or nothing), through push(data,
-// size) -> offset, into d.snap_*.
-template <class Push>
-static void SnapshotDrawData(DrawCommand& d, Push&& push) {
+// Copies the index slice and the vertex range a draw reaches into the same arena.
+static void SnapshotDrawData(DrawCommand& d, ByteArena& arena) {
   auto* mem = REX_KERNEL_MEMORY();
+  const size_t before = arena.size();
+  auto push = [&](const uint8_t* data, uint32_t size) {
+    uint32_t offset = uint32_t(arena.size());
+    std::memcpy(arena.Grow(size), data, size);
+    return offset;
+  };
   uint32_t first = d.start, last = d.start + d.count;  // vertices [first, last)
   if (d.indexed) {
     uint32_t isz = d.index32 ? 4 : 2;
     const uint8_t* ip = d.index_address ? mem->TranslatePhysical(d.index_address) : nullptr;
     first = ~0u, last = 0;
-    if (ip && uint64_t(d.start + d.count) * isz <= d.index_size) {
+    if (ip && d.count && (uint64_t(d.start) + d.count) * isz <= d.index_size) {
       ip += size_t(d.start) * isz;
       d.snap_index = push(ip, d.count * isz);
       d.snap_index_size = d.count * isz;
+      // Streaming can change guest memory between the copy and the scan. Use the indices
+      // that the renderer will actually replay to find the matching vertex range.
+      ip = arena.data() + d.snap_index;
       for (uint32_t i = 0; i < d.count; i++) {
         uint32_t v = isz == 4 ? be32(ip + 4 * i) : uint32_t(ip[2 * i] << 8 | ip[2 * i + 1]);
         if (isz == 4 || v != 0xFFFF) first = std::min(first, v), last = std::max(last, v + 1);
@@ -465,7 +472,10 @@ static void SnapshotDrawData(DrawCommand& d, Push&& push) {
       d.snap_vertices = std::min<uint32_t>(d.snap_vertices, uint32_t((hi - lo) / sb.stride));
     }
   }
-  if (!d.snap_vertices) d.snap_index_size = 0;  // all or nothing
+  if (!d.snap_vertices) {
+    d.snap_index_size = 0;
+    arena.Shrink(arena.size() - before);
+  }
 }
 
 // --gtav_native_fence_copy: the renderer records a frame after its Swap, but the command processor
@@ -478,7 +488,7 @@ static void SnapshotDrawData(DrawCommand& d, Push&& push) {
 struct PendingCopy {
   uint64_t frame;
   uint32_t draw, fence;
-  bool indexed, index32;
+  bool indexed, index32, is_inline;
   int32_t base_vertex;
   uint32_t start, count, index_address, index_size;
   StreamBinding streams[kMaxStreams];
@@ -531,6 +541,7 @@ static struct {
 static void FenceReached(uint32_t value) {
   std::unique_lock lock(g_copy_mutex);
   DrainIncomingCopies();
+  bool frame_wait_timed_out = false;
   while (!g_pending_copies.empty() && int32_t(value - g_pending_copies.front().fence) >= 0) {
     const PendingCopy& p = g_pending_copies.front();
     if (p.frame < g_copy_floor) {
@@ -600,11 +611,15 @@ static void FenceReached(uint32_t value) {
     if (p.frame == g_recording ||
         (REXCVAR_GET(gtav_native_fence_wait) && p.frame < g_frame.load(std::memory_order_relaxed))) {
       uint64_t frame = p.frame;
-      auto start = std::chrono::steady_clock::now();
-      g_copy_stats.waits++;
-      if (!g_copy_cv.wait_for(lock, std::chrono::milliseconds(REXCVAR_GET(gtav_native_fence_wait_ms)), [&] { return g_copy_floor > frame; }))
-        g_copy_stats.wait_timeouts++;
-      g_copy_stats.wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+      // After a timeout, copy the rest of this fence's queued draws in one pass.
+      if (!frame_wait_timed_out) {
+        auto start = std::chrono::steady_clock::now();
+        g_copy_stats.waits++;
+        frame_wait_timed_out = !g_copy_cv.wait_for(
+            lock, std::chrono::milliseconds(REXCVAR_GET(gtav_native_fence_wait_ms)), [&] { return g_copy_floor > frame; });
+        if (frame_wait_timed_out) g_copy_stats.wait_timeouts++;
+        g_copy_stats.wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+      }
       if (g_copy_floor <= frame) {
         if (frame != g_recording) goto copy;  // timed out (the game waits on its own frame): copy
         break;
@@ -612,6 +627,11 @@ static void FenceReached(uint32_t value) {
       continue;
     }
   copy:
+    // Inline draws own their geometry. Their fences still protect textures.
+    if (p.is_inline) {
+      g_pending_copies.pop_front();
+      continue;
+    }
     if (const int budget_mb = REXCVAR_GET(gtav_native_fence_copy_budget_mb); budget_mb > 0) {
       // Memory held, not bytes used (a few frames at most). An arena doubles when it fills, so this
       // frame's arena past half full counts at its next size: with 96 MB no arena passes 64 MB.
@@ -641,17 +661,11 @@ static void FenceReached(uint32_t value) {
       }
       ByteArena& arena = found->second;
       const size_t before = arena.size();
-      SnapshotDrawData(c.d, [&](const uint8_t* data, uint32_t size) {
-        uint32_t at = uint32_t(arena.size());
-        std::memcpy(arena.Grow(size), data, size);
-        return at;
-      });
+      SnapshotDrawData(c.d, arena);
       if (c.d.snap_vertices) {
         g_copy_stats.copies++;
         g_copy_stats.bytes += arena.size() - before;
         g_fence_copies[{p.frame, p.draw}] = std::move(c);
-      } else {
-        arena.Shrink(arena.size() - before);
       }
     }
     g_pending_copies.pop_front();
@@ -952,7 +966,7 @@ void FenceCopiesRecorded(uint64_t frame) {
 static uint64_t g_copy_bytes[3][2];
 
 static DrawCommand* RecordDraw(uint32_t device, bool indexed, uint32_t primitive, int32_t base_vertex,
-                               uint32_t start, uint32_t count) {
+                               uint32_t start, uint32_t count, bool is_inline = false) {
 #if defined(__ANDROID__)
   // The thread placement (android_threads.cpp) treats the game's render thread on its own.
   if (thread_local bool told = false; !told) {
@@ -973,6 +987,7 @@ static DrawCommand* RecordDraw(uint32_t device, bool indexed, uint32_t primitive
   const uint8_t* dev = Guest(device);
   DrawCommand d;
   d.indexed = indexed;
+  d.is_inline = is_inline;
   d.primitive = primitive;
   d.base_vertex = base_vertex;
   d.start = start;
@@ -1060,7 +1075,7 @@ static DrawCommand* RecordDraw(uint32_t device, bool indexed, uint32_t primitive
   // only writer, so the hooked value can be stale.
   uint32_t index_buffer = be32(dev + d3d::kDevIndexBuffer);
   if (!index_buffer) index_buffer = g_bound.index_buffer;
-  if (indexed && index_buffer) {
+  if (indexed && !d.is_inline && index_buffer) {
     const uint8_t* ib = Guest(index_buffer);
     d.index32 = (be32(ib) & d3d::kIndexBuffer32Flag) != 0;
     d.index_address = GuestPhysical(be32(ib + kResourceHeader));
@@ -1092,9 +1107,9 @@ static DrawCommand* RecordDraw(uint32_t device, bool indexed, uint32_t primitive
   d.depth_stencil = be32(dev + d3d::kDevDepthStencil);
   if (REXCVAR_GET(gtav_native_check_draw_data))
     d.data_hash = DrawDataHash(d, [](uint32_t a) { return REX_KERNEL_MEMORY()->TranslatePhysical(a); });
-  if (REXCVAR_GET(gtav_native_snapshot_draws) && !d.is_inline) {
-    SnapshotDrawData(d, [](const uint8_t* data, uint32_t size) { return g_packet.Push(data, size); });
-  } else if (!d.is_inline && REXCVAR_GET(gtav_native_fence_copy)) {
+  if (REXCVAR_GET(gtav_native_snapshot_draws)) {
+    if (!d.is_inline) SnapshotDrawData(d, g_packet.arena);
+  } else if (REXCVAR_GET(gtav_native_fence_copy)) {
     // (Stored only when it changes, which is once: a store per draw kept the line in this
     // thread's hands, and the command processor reads it at every fence.)
     if (uint32_t done = be32(dev + kDevFenceDone)) {
@@ -1102,7 +1117,7 @@ static DrawCommand* RecordDraw(uint32_t device, bool indexed, uint32_t primitive
       if (g_fence_address.load(std::memory_order_relaxed) != address) g_fence_address = address;
     }
     PendingCopy p{GuestFrame(), uint32_t(g_packet.draws.size()), be32(dev + kDevFence), d.indexed, d.index32,
-                  d.base_vertex, d.start, d.count, d.index_address, d.index_size, {}};
+                  d.is_inline, d.base_vertex, d.start, d.count, d.index_address, d.index_size, {}};
     std::copy(std::begin(d.streams), std::end(d.streams), p.streams);
     std::lock_guard lock(g_incoming_mutex);
     g_incoming_copies.push_back(p);
@@ -1119,9 +1134,8 @@ static uint32_t g_inline_ptr = 0, g_inline_bytes = 0;
 
 void OnBeginVertices(uint32_t device, uint32_t primitive, uint32_t count, uint32_t stride, uint32_t data) {
   g_inline_draw = -1;
-  DrawCommand* d = RecordDraw(device, false, primitive, 0, 0, count);
+  DrawCommand* d = RecordDraw(device, false, primitive, 0, 0, count, /*is_inline=*/true);
   if (!d || !data) return;
-  d->is_inline = true;
   d->streams[0] = {0, count * stride, 0, stride, 2};
   g_inline_draw = int64_t(g_packet.draws.size() - 1);
   g_inline_ptr = data;
@@ -1162,12 +1176,9 @@ void OnBeginIndexedVertices(uint32_t device, uint32_t primitive, int32_t base_ve
   FlushIndexedVertices();
   const uint8_t* dev = Guest(device);
   uint32_t vertices = be32(dev + d3d::kDevUpVertices), indices = be32(dev + d3d::kDevUpIndices);
-  DrawCommand* d = RecordDraw(device, true, primitive, base_vertex, 0, index_count);
+  DrawCommand* d = RecordDraw(device, true, primitive, base_vertex, 0, index_count, /*is_inline=*/true);
   if (!d || !vertices || !indices) return;
-  d->is_inline = true;
   d->index32 = (index_format & 4) != 0;
-  d->index_address = 0;
-  d->index_size = 0;
   d->streams[0] = {0, vertex_count * stride, 0, stride, 2};
   g_up_draw = int64_t(g_packet.draws.size() - 1);
   g_up_vertices = vertices;
