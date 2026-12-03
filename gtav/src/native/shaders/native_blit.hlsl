@@ -45,7 +45,8 @@ float3 TvLook(float3 c) {
 // 8: HUD size. SourceMinusDest.x: the frame without its HUD (the scene); SourceMinusDest.y: the
 //    HUD region table (Backend::PrepareHudScale, from GTA V's own HUD layout): per region (row 0)
 //    the box it is drawn in and (row 1) the larger box it is shown in, about its own corner of the
-//    screen; [0, 2].x the region count; (row 3) a box in it that is HUD throughout (the minimap). A pixel in a shown box takes the frame from the region's box
+//    screen; [0, 2].x the region count, [i, 2].y 1 for an exclusive region (later regions over its
+//    box leave its pixels); (row 3) a box in it that is HUD throughout (the minimap). A pixel in a shown box takes the frame from the region's box
 //    there (where it differs from the scene: the HUD); one where a region was drawn but is not shown
 //    any more, the scene; any other, the frame as it is (the wheels, the reticle, menus).
 float HudMask(float3 frame, float3 scene) {
@@ -75,6 +76,10 @@ float4 PSMain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
                 hud = HudMask(frame, scene_tex.SampleLevel(smp, from, 0).rgb);
                 float4 opaque = table.Load(int3(i, 3, 0));  // a box that is HUD throughout (the minimap)
                 if (all(from >= opaque.xy) && all(from <= opaque.zw) && opaque.z > opaque.x) hud = 1.0;
+                for (int k = 0; k < i; k++) {  // an earlier exclusive region's pixels are its own
+                    float4 other = table.Load(int3(k, 0, 0));
+                    if (table.Load(int3(k, 2, 0)).y > 0.5 && all(from >= other.xy) && all(from <= other.zw)) hud = 0.0;
+                }
                 c = lerp(scene, frame, hud);
                 shown_here = true;
             }

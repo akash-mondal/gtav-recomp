@@ -84,6 +84,9 @@ REXCVAR_DECLARE(int32_t, gtav_native_record_workers);
 REXCVAR_DECLARE(int32_t, gtav_fps_limit);
 REXCVAR_DECLARE(bool, gtav_native_metalfx_framegen);
 REXCVAR_DECLARE(bool, gtav_native_tv_look);
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+extern "C" float gtav_ios_screen_points();
+#endif
 REXCVAR_DECLARE(bool, gtav_native_hdr);
 REXCVAR_DECLARE(double, gtav_native_hdr_peak);
 REXCVAR_DEFINE_BOOL(gtav_native_metal_pacing, true, "GTAV",
@@ -131,9 +134,10 @@ REXCVAR_DEFINE_BOOL(gtav_native_metalfx, true, "GTAV",
 REXCVAR_DEFINE_BOOL(gtav_widescreen, GTAV_WIDESCREEN_DEFAULT, "GTAV",
                     "Widescreen: the game's 16:9 aspect ratio is replaced by the screen's (a wider view, no "
                     "bars; the HUD laid out for the wider screen). Off: the Xbox's 16:9 picture. Read at start");
-REXCVAR_DEFINE_DOUBLE(gtav_hud_scale, 1.0, "GTAV",
-                      "HUD size: the HUD, menus and subtitles shown this many times larger (1: the game's own "
-                      "size), still inside the screen's safe area. Live");
+REXCVAR_DEFINE_DOUBLE(gtav_hud_scale, 0.0, "GTAV",
+                      "HUD size: the HUD shown this many times larger (1: the game's own size), still inside the "
+                      "screen's safe area; 0: automatic, from the screen's physical size (~1.35 on a phone, 1 on "
+                      "an iPad or a Mac). Live");
 REXCVAR_DEFINE_DOUBLE(gtav_widescreen_aspect, 0.0, "GTAV",
                       "Widescreen: the aspect ratio to use (0: the screen's own; 4:3 to 2.4)");
 REXCVAR_DEFINE_BOOL(gtav_native_frame_log, false, "GTAV",
@@ -1493,7 +1497,7 @@ class Renderer {
       // HUD size: this frame's HUD elements, laid out for the shown frame (before the window's
       // framebuffer is bound again: the coarse mask is drawn into a target of its own).
       // The HUD-less copy is taken for Auto HDR and for the HUD size (captures show it too).
-      backend_.SetHudlessForHdr(hdr_ || REXCVAR_GET(gtav_hud_scale) > 1.001);
+      backend_.SetHudlessForHdr(hdr_ || HudScaleSetting() > 1.001f);
       const float hud_scale = HudScale();
       const uint32_t hud_table = hud_scale > 1.0f ? backend_.PrepareHudScale(list, present_descriptor, hud_scale) : 0;
       if (hud_scale > 1.0f) {
@@ -2474,7 +2478,7 @@ class Renderer {
   float HudScale() const {
     // Not in the pause menu: it fills the screen as it is (larger, its top went off screen).
     if (rex::input::mnk::GetInputContext() == rex::input::mnk::InputContext::kFrontend) return 1.0f;
-    const float s = std::clamp(float(REXCVAR_GET(gtav_hud_scale)), 1.0f, 1.6f);
+    const float s = std::clamp(HudScaleSetting(), 1.0f, 1.6f);
     return s > 1.001f && backend_ok_ && backend_.HudlessCaptured() ? s : 1.0f;
   }
   float PresentPeak() const {
@@ -2595,6 +2599,18 @@ bool Active() { return REXCVAR_GET(gtav_native) != "off"; }
 
 static std::atomic<float> g_widescreen_aspect{16.0f / 9.0f};
 float WidescreenAspect() { return g_widescreen_aspect.load(std::memory_order_relaxed); }
+
+float HudScaleSetting() {
+  const float set = float(REXCVAR_GET(gtav_hud_scale));
+  if (set > 0) return set;
+  // Automatic: the Xbox's HUD was made for a TV seen across a room; a phone a hand's length away,
+  // ~400 points tall, wants it ~1.35x (540 / height in points), an iPad or a Mac its own size.
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+  const float points = gtav_ios_screen_points();
+  if (points > 0) return std::clamp(540.0f / points, 1.0f, 1.6f);
+#endif
+  return 1.0f;
+}
 
 static std::mutex g_hud_regions_mutex;
 static std::vector<HudRegion> g_hud_regions;

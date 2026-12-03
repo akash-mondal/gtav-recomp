@@ -388,8 +388,32 @@ REX_HOOK_RAW(sub_82CE9CA8) {
         // Corner zones: from the screen's corner to the group's inner extent (whatever its movies draw
         // in that corner is in it: they place themselves differently in widescreen), growing about the
         // safe corner (the game's safe margin, which is the screen's: the radar's too).
-        gtav::native::HudRegion out[8];
+        gtav::native::HudRegion out[12];
         int n = 0;
+        // First the components GTA V's HUD movie lays out on a 16:9 stage in the middle of a wider
+        // screen (the help text, the vehicle, area and street names): their own boxes, moved out to
+        // the screen's true safe edge (the minimap's), exclusive (the corner zones skip them).
+        for (uint32_t id : {10u, 6u, 7u, 9u}) {
+          const uint32_t e = 0x839F9820u + id * 0x78;
+          const char h = char(base[e + 0x40]), v = char(base[e + 0x42]);
+          auto f = [&](uint32_t o) { return std::bit_cast<float>(Load32(base, e + o)); };
+          const float ox = f(0x54), oy = f(0x58), w = f(0x5C), hgt = f(0x60);
+          if (!(w > 0.002f && hgt > 0.002f) || (h != 'L' && h != 'R')) continue;
+          // These movies keep the game's default safe zone (0.90: a margin of 0.05) whatever the
+          // setting is now (the help box sat at the 0.90 edge with the setting at 0 and 5).
+          const float ms = 0.05f;
+          const float x0 = h == 'L' ? ms + ox : 1 - ms - w + ox;
+          const float y0 = v == 'T' ? m + oy : v == 'B' ? 1 - m - hgt + oy : 0.5f - hgt * 0.5f + oy;
+          gtav::native::HudRegion r;
+          r.x0 = std::max(0.0f, screen_x(x0) - 0.01f), r.x1 = std::min(1.0f, screen_x(x0 + w) + 0.01f);
+          r.y0 = std::max(0.0f, y0 - 0.03f), r.y1 = std::min(1.0f, y0 + hgt + 0.03f);
+          r.ax = h == 'L' ? screen_x(ms) : screen_x(1 - ms);
+          r.ay = v == 'T' ? std::max(0.0f, y0) : v == 'B' ? std::min(1.0f, y0 + hgt) : (r.y0 + r.y1) * 0.5f;
+          // Out to the minimap's edge (the screen's safe margin).
+          r.dx = h == 'L' ? m - r.ax : (1 - m) - r.ax;
+          r.exclusive = true;
+          out[n++] = r;
+        }
         for (const Group& g : groups) {
           if (!g.any) continue;
           gtav::native::HudRegion r;
@@ -402,9 +426,9 @@ REX_HOOK_RAW(sub_82CE9CA8) {
           r.ax = g.h == 'L' ? m : g.h == 'R' ? 1 - m : (r.x0 + r.x1) * 0.5f;
           r.ay = g.v == 'T' ? m : g.v == 'B' ? 1 - m : (r.y0 + r.y1) * 0.5f;
           r.dx = 0;
+          r.exclusive = false;
           out[n++] = r;
         }
-        (void)screen_x;
         gtav::native::SetHudRegions(out, n);
         static int logged = 0;
         if (std::getenv("GTAV_HUD_REGIONS_LOG") && logged++ % 25 == 0)

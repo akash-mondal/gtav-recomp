@@ -3484,7 +3484,7 @@ struct Backend::Impl {
     if (!up) up = device->createBuffer(RenderBufferDesc::UploadBuffer(kHudMax * 4 * 16));
     if (!up) return 0;
     HudRegion regions[kHudMax];
-    int count = HudRegions(regions, int(kHudMax) - 1);
+    int count = 0;
     int radar_region = -1;  // its viewport is opaque: all HUD (the map's greys pass for the scene)
     if (hud.radar_frame + 2 >= frame && hud.radar[2] > hud.radar[0]) {
       // The minimap's corner (its health bars are in its viewport): from the viewport to the screen's
@@ -3493,8 +3493,10 @@ struct Backend::Impl {
       r.x0 = 0, r.y0 = hud.radar[1], r.x1 = hud.radar[2], r.y1 = 1;
       r.ax = hud.radar[0], r.ay = hud.radar[3];
       r.dx = 0;
+      r.exclusive = true;
       radar_region = count - 1;
     }
+    count += HudRegions(regions + count, int(kHudMax) - count);
     float* t = static_cast<float*>(up->map());
     std::memset(t, 0, kHudMax * 4 * 16);
     uint32_t n = 0;
@@ -3518,6 +3520,7 @@ struct Backend::Impl {
       s = fit(r.ay, r.y0 <= 0.001f ? r.ay : r.y0, r.y1 >= 0.999f ? r.ay : r.y1, s);
       float* drawn = t + (0 * kHudMax + n) * 4;
       float* shown = t + (1 * kHudMax + n) * 4;
+      t[(2 * kHudMax + n) * 4 + 1] = r.exclusive ? 1.0f : 0.0f;  // row 2 .y: exclusive
       drawn[0] = r.x0, drawn[1] = r.y0, drawn[2] = r.x1, drawn[3] = r.y1;
       shown[0] = r.ax + r.dx + (r.x0 - r.ax) * s, shown[1] = r.ay + (r.y0 - r.ay) * s;
       shown[2] = r.ax + r.dx + (r.x1 - r.ax) * s, shown[3] = r.ay + (r.y1 - r.ay) * s;
@@ -6589,6 +6592,12 @@ struct Backend::Impl {
     uint32_t w = count ? color[0]->width : depth->width, h = count ? color[0]->height : depth->height;
     RenderRect scissor(0, 0, int32_t(w), int32_t(h));
     if (REXCVAR_GET(gtav_native_scissor)) scissor = GuestScissor(r, w, h);
+    // The radar map composite (ps BDD15BDA) fills the minimap's scissor, its frame's border sits 6 px
+    // inside it: the map's own edge kept it in at 16:9, in widescreen the map spilled past the frame.
+    if (d.ps_hash == 0xBDD15BDA8062F1BCull && scissor.right - scissor.left > 64) {
+      const int32_t k = redirect2x ? 2 : 1;  // (the frame's border begins 4 px in on the left)
+      scissor.left += 4 * k, scissor.right -= 6 * k;
+    }
     if (const float ts = count ? color[0]->scale : depth->scale; ts != 1.0f) {
       vp = ScaleViewport(vp, ts);
       scissor = ScaleRect(scissor, ts);

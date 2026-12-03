@@ -478,6 +478,12 @@ extern "C" int gtav_ios_supports_bc() {
   return 0;
 }
 
+// The screen's height in points in landscape (its physical size: the automatic HUD size).
+extern "C" float gtav_ios_screen_points() {
+  const CGRect b = UIScreen.mainScreen.bounds;
+  return float(std::min(b.size.width, b.size.height));
+}
+
 // The screen in landscape, in pixels (widescreen: the game's aspect ratio is the screen's).
 extern "C" void gtav_ios_screen(float* w, float* h) {
   CGRect b = UIScreen.mainScreen.nativeBounds;

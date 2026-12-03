@@ -19,6 +19,9 @@ bool Active();
 float WidescreenAspect();
 void SetWidescreenAspect(float aspect);
 
+// HUD size as set (--gtav_hud_scale; 0: automatic from the screen's physical size).
+float HudScaleSetting();
+
 // HUD size: the regions of GTA V's HUD by alignment (its component table, read on the game
 // thread): each a box in screen fractions, the point it scales about, and how far it moves out
 // sideways to the screen's true safe edge (widescreen: the components movie keeps a 16:9 stage).
@@ -26,6 +29,7 @@ struct HudRegion {
   float x0, y0, x1, y1;  // where it is drawn
   float ax, ay;          // the corner or centre it grows from
   float dx;              // its shift to the true safe edge
+  bool exclusive;        // its pixels are its own (later regions over it leave them)
 };
 void SetHudRegions(const HudRegion* regions, int count);
 int HudRegions(HudRegion* out, int max);
