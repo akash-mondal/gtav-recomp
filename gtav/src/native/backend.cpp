@@ -3503,7 +3503,8 @@ struct Backend::Impl {
     for (int i = 0; i < count; i++) {
       const HudRegion& r = regions[i];
       if (r.opaque[2] > r.opaque[0]) std::memcpy(t + (3 * kHudMax + n) * 4, r.opaque, 16);
-      if (i == radar_region) {  // row 3: the part that is HUD throughout
+      if (i == radar_region) {  // row 3: the part that is HUD throughout (row 2 .w: whatever its colour)
+        t[(2 * kHudMax + n) * 4 + 3] = 1.0f;
         float* opaque = t + (3 * kHudMax + n) * 4;
         // (The map inside the frame: the viewport's margins outside the frame show the world,
         // copied scaled they made a second border.)
@@ -9221,6 +9222,8 @@ uint32_t Backend::PrepareHudScale(RenderCommandList* list, uint32_t frame_descri
 }
 
 bool Backend::HudlessCaptured() const { return impl_->fg.captured; }
+
+bool Backend::SceneThisFrame() const { return impl_->taa.camera; }
 
 void Backend::SetHudlessForHdr(bool on) { impl_->fg.for_hdr = on; }
 

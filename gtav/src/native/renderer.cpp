@@ -1484,7 +1484,7 @@ class Renderer {
       if (g_metal && backend_ok_ && REXCVAR_GET(gtav_native_metalfx) && upscale) {
         float sw = float(w), sh = float(h);
 #if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IPHONE)
-        const float aspect = WidescreenAspect();  // the shape it is shown in
+        const float aspect = ShownAspect();  // the shape it is shown in
         if (sw > sh * aspect) sw = sh * aspect; else sh = sw / aspect;
 #endif
         if (uint32_t d = backend_.MetalFxUpscale(list, front, uint32_t(sw), uint32_t(sh))) {
@@ -1510,7 +1510,7 @@ class Renderer {
       // filled by a blurred copy of the frame (--gtav_native_ambient_bars) or black.
       {
         // (Widescreen: the game's aspect ratio is the screen's, and the picture fills it.)
-        const float aspect = WidescreenAspect();
+        const float aspect = ShownAspect();
         float fw = float(w), fh = float(h), vw = fw, vh = fh;
         if (fw > fh * aspect) vw = fh * aspect; else vh = fw / aspect;
         const bool bars = vw < fw - 1.0f || vh < fh - 1.0f;
@@ -2477,9 +2477,18 @@ class Renderer {
   // apart; 1 otherwise.
   float HudScale() const {
     // Not in the pause menu: it fills the screen as it is (larger, its top went off screen).
-    if (rex::input::mnk::GetInputContext() == rex::input::mnk::InputContext::kFrontend) return 1.0f;
+    if (PauseMenuOpen() || rex::input::mnk::GetInputContext() == rex::input::mnk::InputContext::kFrontend) return 1.0f;
     const float s = std::clamp(HudScaleSetting(), 1.0f, 1.6f);
     return s > 1.001f && backend_ok_ && backend_.HudlessCaptured() ? s : 1.0f;
+  }
+  // Widescreen: the screen's shape while the game draws its world; 16:9 with the blurred side bars
+  // for the logos, videos and loading screens (made for 16:9: they were stretched), after a second
+  // without a world (no switching on the odd frame without one).
+  int frames_without_world_ = 0;
+  float ShownAspect() {
+    if (backend_ok_ && backend_.SceneThisFrame()) frames_without_world_ = 0;
+    else frames_without_world_ = std::min(frames_without_world_ + 1, 1000);
+    return frames_without_world_ > 30 ? 16.0f / 9.0f : WidescreenAspect();
   }
   float PresentPeak() const {
     return hdr_ ? std::clamp(std::min(float(REXCVAR_GET(gtav_native_hdr_peak)), display_hdr::Headroom()), 1.0f, 16.0f)
@@ -2599,6 +2608,17 @@ bool Active() { return REXCVAR_GET(gtav_native) != "off"; }
 
 static std::atomic<float> g_widescreen_aspect{16.0f / 9.0f};
 float WidescreenAspect() { return g_widescreen_aspect.load(std::memory_order_relaxed); }
+
+static std::atomic<bool> g_pause_menu{false};
+void SetPauseMenuOpen(bool open) { g_pause_menu.store(open, std::memory_order_relaxed); }
+bool PauseMenuOpen() {
+  // The pause menu's flags in the game's memory (as pc_controls.cpp's context poll reads them).
+  if (auto* mem = REX_KERNEL_MEMORY()) {
+    const uint8_t* base = mem->TranslateVirtual<uint8_t*>(0);
+    if (base[0x839F64F1] || base[0x839F64DB]) return true;
+  }
+  return g_pause_menu.load(std::memory_order_relaxed);
+}
 
 float HudScaleSetting() {
   const float set = float(REXCVAR_GET(gtav_hud_scale));

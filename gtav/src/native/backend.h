@@ -105,6 +105,8 @@ class Backend {
   uint32_t PrepareHudScale(plume::RenderCommandList* list, uint32_t frame_descriptor, float scale);
   // This frame's HUD-less copy was taken (HUD size and Auto HDR need it).
   bool HudlessCaptured() const;
+  // This frame drew the 3D world (its camera was found): not a logo, video or loading screen.
+  bool SceneThisFrame() const;
   // Auto HDR: take the frame's HUD-less copy (as frame generation does) also without frame generation.
   void SetHudlessForHdr(bool on);
 

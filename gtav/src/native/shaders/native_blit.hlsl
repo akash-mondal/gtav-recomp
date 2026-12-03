@@ -51,7 +51,8 @@ float3 TvLook(float3 c) {
 //    any more, the scene; any other, the frame as it is (the wheels, the reticle, menus).
 float HudMask(float3 frame, float3 scene) {
     float3 d = abs(saturate(frame) - saturate(scene));
-    return saturate(max(d.r, max(d.g, d.b)) * 8.0 - 0.4);
+    // (Against the game's own frame, not the upscale: soft text edges count, the names stay whole.)
+    return saturate(max(d.r, max(d.g, d.b)) * 14.0 - 0.2);
 }
 
 float4 PSMain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
@@ -66,6 +67,16 @@ float4 PSMain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
             Texture2D<float4> table = g_Textures[g_Push.SourceMinusDest.y];
             int count = int(table.Load(int3(0, 2, 0)).x + 0.5);
             Texture2D<float4> game = g_Textures[asuint(table.Load(int3(0, 2, 0)).z)];  // not upscaled
+            // Something over the whole picture after the HUD-less copy (a fade, a loading screen):
+            // no HUD to tell apart, the frame as it is (else it came apart into scaled patches).
+            float over = 0.0;
+            for (int gy = 0; gy < 3; gy++)
+                for (int gx = 0; gx < 3; gx++) {
+                    float2 p = float2(0.35 + 0.15 * gx, 0.35 + 0.15 * gy);
+                    float3 dd = abs(game.SampleLevel(smp, p, 0).rgb - scene_tex.SampleLevel(smp, p, 0).rgb);
+                    over += max(dd.r, max(dd.g, dd.b)) > 0.03 ? 1.0 : 0.0;
+                }
+            if (over >= 5.0) count = 0;
             bool shown_here = false, drawn_here = false;
             for (int i = 0; i < count; i++) {
                 float4 drawn = table.Load(int3(i, 0, 0));
@@ -86,7 +97,7 @@ float4 PSMain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
                     float3 sc = scene_tex.SampleLevel(smp, from, 0).rgb;
                     const float3 kLuma = float3(0.2126, 0.7152, 0.0722);
                     float fl = dot(saturate(raw), kLuma), sl = dot(saturate(sc), kLuma);
-                    if (sl > 0.02 && fl < sl * 0.8) hud = max(hud, 1.0);
+                    if ((sl > 0.02 && fl < sl * 0.8) || table.Load(int3(i, 2, 0)).w > 0.5) hud = 1.0;
                 }
                 for (int k = 0; k < i; k++) {  // an earlier exclusive region's pixels are its own
                     float4 other = table.Load(int3(k, 0, 0));

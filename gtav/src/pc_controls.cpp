@@ -331,6 +331,9 @@ REX_HOOK_RAW(sub_82CE9CA8) {
   }
   if (ped) {
     const InputContext context = Classify(ctx, base, ped);
+    // The pause menu's flags (as StartVehicleContextPoll reads them; that poll is desktop only).
+    const bool pause_menu = base[0x839F64F1] || base[0x839F64DB];
+    gtav::native::SetPauseMenuOpen(pause_menu);
     if (context != g_context) {
       g_context = context;
       rex::input::mnk::SetInputContext(context);
@@ -448,10 +451,14 @@ REX_HOOK_RAW(sub_82CE9CA8) {
 #if defined(__APPLE__) && TARGET_OS_IPHONE
     if (REXCVAR_GET(gtav_widescreen)) {
       static auto next_zone = now;
-      if (now >= next_zone) {
+      // Within the game's own 0..10, written when it differs, never with the pause menu open (its
+      // settings page owns the value then).
+      if (now >= next_zone && !pause_menu) {
         next_zone = now + std::chrono::milliseconds(500);
-        if (const float zone = gtav_ios_hud_safe_zone(); zone > 0)
-          Store32(base, 0x839F61A4, uint32_t(int(std::lround(10.0 - (0.95 - zone) / 0.01))));
+        if (const float zone = gtav_ios_hud_safe_zone(); zone > 0) {
+          const uint32_t want = uint32_t(std::clamp(int(std::lround(10.0 - (0.95 - zone) / 0.01)), 0, 10));
+          if (Load32(base, 0x839F61A4) != want) Store32(base, 0x839F61A4, want);
+        }
       }
     }
 #endif

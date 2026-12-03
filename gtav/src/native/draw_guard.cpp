@@ -15,6 +15,13 @@
 
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
+#endif
+// Not on the iPhone (12-04): with it the game's pause menu crashed there now and then (a half-built
+// Scaleform object; the Mac never did), and the menu opened every time without it; fence copies
+// keep the queued draws' data there instead.
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+#define GTAV_DRAW_GUARD_DEFAULT false
+#elif defined(__APPLE__)
 #define GTAV_DRAW_GUARD_DEFAULT true
 #else
 #define GTAV_DRAW_GUARD_DEFAULT false

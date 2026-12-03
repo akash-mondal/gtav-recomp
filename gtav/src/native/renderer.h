@@ -22,6 +22,10 @@ void SetWidescreenAspect(float aspect);
 // HUD size as set (--gtav_hud_scale; 0: automatic from the screen's physical size).
 float HudScaleSetting();
 
+// The game's pause menu is open (pc_controls.cpp, every platform): no HUD scaling.
+void SetPauseMenuOpen(bool open);
+bool PauseMenuOpen();
+
 // HUD size: the regions of GTA V's HUD by alignment (its component table, read on the game
 // thread): each a box in screen fractions, the point it scales about, and how far it moves out
 // sideways to the screen's true safe edge (widescreen: the components movie keeps a 16:9 stage).
