@@ -84,9 +84,6 @@ REXCVAR_DECLARE(int32_t, gtav_native_record_workers);
 REXCVAR_DECLARE(int32_t, gtav_fps_limit);
 REXCVAR_DECLARE(bool, gtav_native_metalfx_framegen);
 REXCVAR_DECLARE(bool, gtav_native_tv_look);
-#if defined(__APPLE__) && TARGET_OS_IPHONE
-extern "C" float gtav_ios_screen_points();
-#endif
 REXCVAR_DECLARE(bool, gtav_native_hdr);
 REXCVAR_DECLARE(double, gtav_native_hdr_peak);
 REXCVAR_DEFINE_BOOL(gtav_native_metal_pacing, true, "GTAV",
@@ -134,12 +131,8 @@ REXCVAR_DEFINE_BOOL(gtav_native_metalfx, true, "GTAV",
 REXCVAR_DEFINE_BOOL(gtav_widescreen, GTAV_WIDESCREEN_DEFAULT, "GTAV",
                     "Widescreen: the game's 16:9 aspect ratio is replaced by the screen's (a wider view, no "
                     "bars; the HUD laid out for the wider screen). Off: the Xbox's 16:9 picture. Read at start");
-REXCVAR_DEFINE_DOUBLE(gtav_hud_scale, 1.0, "GTAV",
-                      "HUD size: the HUD shown this many times larger (1: the game's own size), still inside the "
-                      "screen's safe area; 0: automatic, from the screen's physical size (~1.35 on a phone, 1 on "
-                      "an iPad or a Mac). Live");
 REXCVAR_DEFINE_DOUBLE(gtav_widescreen_aspect, 0.0, "GTAV",
-                      "Widescreen: the aspect ratio to use (0: the screen's own; 4:3 to 2.4)");
+                      "Widescreen: the aspect ratio to use (0: the screen's own; at most 2.4)");
 REXCVAR_DEFINE_BOOL(gtav_native_frame_log, false, "GTAV",
                     "Native renderer: one line per presented frame in logs/frames.csv (frame pacing analysis)");
 REXCVAR_DEFINE_BOOL(gtav_native_hidden, false, "GTAV",
@@ -203,6 +196,14 @@ static void PinToCores(int) {}
 #endif
 
 namespace gtav::native {
+// The game's pause menu is open (its flags, as pc_controls.cpp's context poll reads them).
+static bool PauseMenuOpen() {
+  if (auto* mem = REX_KERNEL_MEMORY()) {
+    const uint8_t* base = mem->TranslateVirtual<uint8_t*>(0);
+    return base[0x839F64F1] || base[0x839F64DB];
+  }
+  return false;
+}
 namespace {
 
 #ifdef __APPLE__
@@ -1494,17 +1495,6 @@ class Renderer {
           list->setScissors(plume::RenderRect(0, 0, int32_t(w), int32_t(h)));
         }
       }
-      // HUD size: this frame's HUD elements, laid out for the shown frame (before the window's
-      // framebuffer is bound again: the coarse mask is drawn into a target of its own).
-      // The HUD-less copy is taken for Auto HDR and for the HUD size (captures show it too).
-      backend_.SetHudlessForHdr(hdr_ || HudScaleSetting() > 1.001f);
-      const float hud_scale = HudScale();
-      const uint32_t hud_table = hud_scale > 1.0f ? backend_.PrepareHudScale(list, front_descriptor, hud_scale) : 0;
-      if (hud_scale > 1.0f) {
-        list->setFramebuffer(fb);
-        list->setViewports(plume::RenderViewport(0, 0, float(w), float(h)));
-        list->setScissors(plume::RenderRect(0, 0, int32_t(w), int32_t(h)));
-      }
 #if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IPHONE)
       // Phone screens are not 16:9: keep the game's aspect ratio, with bars on the longer side
       // filled by a blurred copy of the frame (--gtav_native_ambient_bars) or black.
@@ -1529,10 +1519,8 @@ class Renderer {
         list->setViewports(plume::RenderViewport((fw - vw) * 0.5f, (fh - vh) * 0.5f, vw, vh));
       }
 #endif
-      uint32_t mode = sdr ? PresentMode() & ~Backend::kPresentHdr : PresentMode();
-      if (!hud_table) mode &= ~Backend::kPresentHudScale;
-      backend_.Blit(list, present_descriptor, target_format, mode, PresentPeak(), (hdr_ && !sdr) || hud_table != 0,
-                    hud_table);
+      const uint32_t mode = sdr ? PresentMode() & ~Backend::kPresentHdr : PresentMode();
+      backend_.Blit(list, present_descriptor, target_format, mode, PresentPeak(), hdr_ && !sdr);
 #if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IPHONE)
       list->setViewports(plume::RenderViewport(0, 0, float(w), float(h)));
 #endif
@@ -2470,25 +2458,16 @@ class Renderer {
   bool hdr_ = false;
   plume::RenderFormat swap_format_ = kSwapchainFormat;
   uint32_t PresentMode() const {
-    return (REXCVAR_GET(gtav_native_tv_look) ? Backend::kPresentTvLook : 0) | (hdr_ ? Backend::kPresentHdr : 0) |
-           (HudScale() > 1.0f ? Backend::kPresentHudScale : 0);
-  }
-  // HUD size (--gtav_hud_scale): applied while the frame's HUD-less copy is there to tell the HUD
-  // apart; 1 otherwise.
-  float HudScale() const {
-    // Not in the pause menu: it fills the screen as it is (larger, its top went off screen).
-    if (PauseMenuOpen() || rex::input::mnk::GetInputContext() == rex::input::mnk::InputContext::kFrontend) return 1.0f;
-    const float s = std::clamp(HudScaleSetting(), 1.0f, 1.6f);
-    return s > 1.001f && backend_ok_ && backend_.HudlessCaptured() ? s : 1.0f;
+    return (REXCVAR_GET(gtav_native_tv_look) ? Backend::kPresentTvLook : 0) | (hdr_ ? Backend::kPresentHdr : 0);
   }
   // Widescreen: the screen's shape while the game draws its world or its pause menu; 16:9 with the
   // blurred side bars for the logos, videos and loading screens (made for 16:9: they were
   // stretched), after a second without a world (no switching on the odd frame without one).
   int frames_without_world_ = 0;
   float ShownAspect() {
-    if (backend_ok_ && backend_.SceneThisFrame()) frames_without_world_ = 0;
+    if ((backend_ok_ && backend_.SceneThisFrame()) || PauseMenuOpen()) frames_without_world_ = 0;
     else frames_without_world_ = std::min(frames_without_world_ + 1, 1000);
-    return frames_without_world_ > 30 && !PauseMenuOpen() ? 16.0f / 9.0f : WidescreenAspect();
+    return frames_without_world_ > 30 ? 16.0f / 9.0f : WidescreenAspect();
   }
   float PresentPeak() const {
     return hdr_ ? std::clamp(std::min(float(REXCVAR_GET(gtav_native_hdr_peak)), display_hdr::Headroom()), 1.0f, 16.0f)
@@ -2608,42 +2587,6 @@ bool Active() { return REXCVAR_GET(gtav_native) != "off"; }
 
 static std::atomic<float> g_widescreen_aspect{16.0f / 9.0f};
 float WidescreenAspect() { return g_widescreen_aspect.load(std::memory_order_relaxed); }
-
-static std::atomic<bool> g_pause_menu{false};
-void SetPauseMenuOpen(bool open) { g_pause_menu.store(open, std::memory_order_relaxed); }
-bool PauseMenuOpen() {
-  // The pause menu's flags in the game's memory (as pc_controls.cpp's context poll reads them).
-  if (auto* mem = REX_KERNEL_MEMORY()) {
-    const uint8_t* base = mem->TranslateVirtual<uint8_t*>(0);
-    if (base[0x839F64F1] || base[0x839F64DB]) return true;
-  }
-  return g_pause_menu.load(std::memory_order_relaxed);
-}
-
-float HudScaleSetting() {
-  const float set = float(REXCVAR_GET(gtav_hud_scale));
-  if (set > 0) return set;
-  // Automatic: the Xbox's HUD was made for a TV seen across a room; a phone a hand's length away,
-  // ~400 points tall, wants it ~1.35x (540 / height in points), an iPad or a Mac its own size.
-#if defined(__APPLE__) && TARGET_OS_IPHONE
-  const float points = gtav_ios_screen_points();
-  if (points > 0) return std::clamp(540.0f / points, 1.0f, 1.6f);
-#endif
-  return 1.0f;
-}
-
-static std::mutex g_hud_regions_mutex;
-static std::vector<HudRegion> g_hud_regions;
-void SetHudRegions(const HudRegion* regions, int count) {
-  std::lock_guard lock(g_hud_regions_mutex);
-  g_hud_regions.assign(regions, regions + count);
-}
-int HudRegions(HudRegion* out, int max) {
-  std::lock_guard lock(g_hud_regions_mutex);
-  const int n = std::min(max, int(g_hud_regions.size()));
-  std::copy_n(g_hud_regions.begin(), n, out);
-  return n;
-}
 void SetWidescreenAspect(float aspect) { g_widescreen_aspect.store(aspect, std::memory_order_relaxed); }
 
 void Submit(FramePacket&& frame) { g_renderer.Submit(std::move(frame)); }

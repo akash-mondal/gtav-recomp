@@ -478,42 +478,11 @@ extern "C" int gtav_ios_supports_bc() {
   return 0;
 }
 
-// The screen's height in points in landscape (its physical size: the automatic HUD size).
-extern "C" float gtav_ios_screen_points() {
-  const CGRect b = UIScreen.mainScreen.bounds;
-  return float(std::min(b.size.width, b.size.height));
-}
-
 // The screen in landscape, in pixels (widescreen: the game's aspect ratio is the screen's).
 extern "C" void gtav_ios_screen(float* w, float* h) {
   CGRect b = UIScreen.mainScreen.nativeBounds;
   *w = float(std::max(b.size.width, b.size.height));
   *h = float(std::min(b.size.width, b.size.height));
-}
-
-// Widescreen: GTA V's HUD safe zone (the share of the screen the HUD keeps inside, 0.85-0.95 in
-// the game's own setting) that keeps it off the screen's unsafe edges (Dynamic Island or notch,
-// rounded corners, home indicator), from the window's safe area. 0 until the main thread has read it.
-extern "C" float gtav_ios_hud_safe_zone() {
-  static std::atomic<float> zone{0.0f};
-  static std::atomic<bool> asked{false};
-  if (!asked.exchange(true)) {
-    dispatch_async(dispatch_get_main_queue(), ^{
-      for (UIScene* scene in UIApplication.sharedApplication.connectedScenes) {
-        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
-        for (UIWindow* window in ((UIWindowScene*)scene).windows) {
-          const CGSize size = window.bounds.size;
-          if (size.width <= 0 || size.height <= 0) continue;
-          const UIEdgeInsets in = window.safeAreaInsets;
-          const double margin = std::max({std::max(in.left, in.right) / size.width,
-                                          std::max(in.top, in.bottom) / size.height});
-          zone = float(std::clamp(1.0 - 2.0 * margin - 0.01, 0.70, 0.95));
-          return;
-        }
-      }
-    });
-  }
-  return zone.load();
 }
 
 namespace gtav::ios_setup {

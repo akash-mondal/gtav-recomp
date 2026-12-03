@@ -95,20 +95,13 @@ class Backend {
   // Draws `descriptor` (a 2D texture in the heap) over the bound framebuffer.
   // mode, scale: the present options of native_blit.hlsl's PSMain (1: Xbox 360 TV look, 2: Auto HDR
   // up to scale). hudless: with Auto HDR, keep the HUD at SDR white (the frame's HUD-less copy).
-  // kPresentHudScale: the HUD's elements shown larger (hud_table: PrepareHudScale's).
-  static constexpr uint32_t kPresentTvLook = 1, kPresentHdr = 2, kPresentHudScale = 8;
+  static constexpr uint32_t kPresentTvLook = 1, kPresentHdr = 2;
   void Blit(plume::RenderCommandList* list, uint32_t descriptor, plume::RenderFormat target_format, uint32_t mode = 0,
-            float scale = 1.0f, bool hudless = false, uint32_t hud_table = 0);
-  // HUD size: this frame's HUD elements, each to be shown `scale` times larger towards its own edge
-  // of the screen (as far as it fits). Before the window's framebuffer is bound. The table's
-  // descriptor for Blit, 0: none.
-  uint32_t PrepareHudScale(plume::RenderCommandList* list, uint32_t frame_descriptor, float scale);
-  // This frame's HUD-less copy was taken (HUD size and Auto HDR need it).
-  bool HudlessCaptured() const;
-  // This frame drew the 3D world (its camera was found): not a logo, video or loading screen.
-  bool SceneThisFrame() const;
+            float scale = 1.0f, bool hudless = false);
   // Auto HDR: take the frame's HUD-less copy (as frame generation does) also without frame generation.
   void SetHudlessForHdr(bool on);
+  // This frame drew the 3D world (its camera was found): not a logo, video or loading screen.
+  bool SceneThisFrame() const;
 
   // Ambient bars: shrinks `descriptor` into a tiny target of the backend's (binding its framebuffer:
   // the caller binds its own again) and returns that target's descriptor, 0 when unavailable;

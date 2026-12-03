@@ -1,5 +1,4 @@
 #include "menu.h"
-#include "renderer.h"
 
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
