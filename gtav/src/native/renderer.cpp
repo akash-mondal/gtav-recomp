@@ -131,8 +131,11 @@ REXCVAR_DEFINE_BOOL(gtav_native_metalfx, true, "GTAV",
 REXCVAR_DEFINE_BOOL(gtav_widescreen, GTAV_WIDESCREEN_DEFAULT, "GTAV",
                     "Widescreen: the game's 16:9 aspect ratio is replaced by the screen's (a wider view, no "
                     "bars; the HUD laid out for the wider screen). Off: the Xbox's 16:9 picture. Read at start");
+REXCVAR_DEFINE_DOUBLE(gtav_hud_scale, 1.0, "GTAV",
+                      "HUD size: the HUD, menus and subtitles shown this many times larger (1: the game's own "
+                      "size), still inside the screen's safe area. Live");
 REXCVAR_DEFINE_DOUBLE(gtav_widescreen_aspect, 0.0, "GTAV",
-                      "Widescreen: the aspect ratio to use (0: the screen's own; at most 2.4)");
+                      "Widescreen: the aspect ratio to use (0: the screen's own; 4:3 to 2.4)");
 REXCVAR_DEFINE_BOOL(gtav_native_frame_log, false, "GTAV",
                     "Native renderer: one line per presented frame in logs/frames.csv (frame pacing analysis)");
 REXCVAR_DEFINE_BOOL(gtav_native_hidden, false, "GTAV",
@@ -1477,7 +1480,8 @@ class Renderer {
       if (g_metal && backend_ok_ && REXCVAR_GET(gtav_native_metalfx) && upscale) {
         float sw = float(w), sh = float(h);
 #if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IPHONE)
-        if (sw * 9.0f > sh * 16.0f) sw = sh * 16.0f / 9.0f; else sh = sw * 9.0f / 16.0f;
+        const float aspect = WidescreenAspect();  // the shape it is shown in
+        if (sw > sh * aspect) sw = sh * aspect; else sh = sw / aspect;
 #endif
         if (uint32_t d = backend_.MetalFxUpscale(list, front, uint32_t(sw), uint32_t(sh))) {
           present_descriptor = d;
@@ -1485,6 +1489,17 @@ class Renderer {
           list->setViewports(plume::RenderViewport(0, 0, float(w), float(h)));
           list->setScissors(plume::RenderRect(0, 0, int32_t(w), int32_t(h)));
         }
+      }
+      // HUD size: this frame's HUD elements, laid out for the shown frame (before the window's
+      // framebuffer is bound again: the coarse mask is drawn into a target of its own).
+      // The HUD-less copy is taken for Auto HDR and for the HUD size (captures show it too).
+      backend_.SetHudlessForHdr(hdr_ || REXCVAR_GET(gtav_hud_scale) > 1.001);
+      const float hud_scale = HudScale();
+      const uint32_t hud_table = hud_scale > 1.0f ? backend_.PrepareHudScale(list, present_descriptor, hud_scale) : 0;
+      if (hud_scale > 1.0f) {
+        list->setFramebuffer(fb);
+        list->setViewports(plume::RenderViewport(0, 0, float(w), float(h)));
+        list->setScissors(plume::RenderRect(0, 0, int32_t(w), int32_t(h)));
       }
 #if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IPHONE)
       // Phone screens are not 16:9: keep the game's aspect ratio, with bars on the longer side
@@ -1510,8 +1525,10 @@ class Renderer {
         list->setViewports(plume::RenderViewport((fw - vw) * 0.5f, (fh - vh) * 0.5f, vw, vh));
       }
 #endif
-      const uint32_t mode = sdr ? PresentMode() & ~Backend::kPresentHdr : PresentMode();
-      backend_.Blit(list, present_descriptor, target_format, mode, PresentPeak(), hdr_ && !sdr);
+      uint32_t mode = sdr ? PresentMode() & ~Backend::kPresentHdr : PresentMode();
+      if (!hud_table) mode &= ~Backend::kPresentHudScale;
+      backend_.Blit(list, present_descriptor, target_format, mode, PresentPeak(), (hdr_ && !sdr) || hud_table != 0,
+                    hud_table);
 #if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IPHONE)
       list->setViewports(plume::RenderViewport(0, 0, float(w), float(h)));
 #endif
@@ -2449,7 +2466,16 @@ class Renderer {
   bool hdr_ = false;
   plume::RenderFormat swap_format_ = kSwapchainFormat;
   uint32_t PresentMode() const {
-    return (REXCVAR_GET(gtav_native_tv_look) ? Backend::kPresentTvLook : 0) | (hdr_ ? Backend::kPresentHdr : 0);
+    return (REXCVAR_GET(gtav_native_tv_look) ? Backend::kPresentTvLook : 0) | (hdr_ ? Backend::kPresentHdr : 0) |
+           (HudScale() > 1.0f ? Backend::kPresentHudScale : 0);
+  }
+  // HUD size (--gtav_hud_scale): applied while the frame's HUD-less copy is there to tell the HUD
+  // apart; 1 otherwise.
+  float HudScale() const {
+    // Not in the pause menu: it fills the screen as it is (larger, its top went off screen).
+    if (rex::input::mnk::GetInputContext() == rex::input::mnk::InputContext::kFrontend) return 1.0f;
+    const float s = std::clamp(float(REXCVAR_GET(gtav_hud_scale)), 1.0f, 1.6f);
+    return s > 1.001f && backend_ok_ && backend_.HudlessCaptured() ? s : 1.0f;
   }
   float PresentPeak() const {
     return hdr_ ? std::clamp(std::min(float(REXCVAR_GET(gtav_native_hdr_peak)), display_hdr::Headroom()), 1.0f, 16.0f)

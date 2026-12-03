@@ -98,7 +98,8 @@ class GtavApp : public rex::ReXApp {
     }
 #endif
     if (!(aspect > 0)) return;
-    aspect = std::clamp(aspect, 16.0f / 9.0f, 2.4f);
+    // 4:3 (an iPad; GTA V has a 4:3 mode of its own) to 2.4 (the widest phones).
+    aspect = std::clamp(aspect, 4.0f / 3.0f, 2.4f);
     auto* constant = REX_KERNEL_MEMORY()->TranslateVirtual(0x82003A4C);
     uint32_t bits = 0;
     std::memcpy(&bits, constant, 4);

@@ -2458,7 +2458,7 @@ struct Backend::Impl {
 
   // mode, scale, hudless: PSMain's present options (native_blit.hlsl).
   void BlitTo(RenderCommandList* list, uint32_t descriptor, RenderFormat format, bool alpha_view = false,
-              uint32_t mode = 0, float scale = 1.0f, uint32_t hudless = 0) {
+              uint32_t mode = 0, float scale = 1.0f, uint32_t hudless = 0, uint32_t hud_table = 0) {
     InvalidateDrawState();
     auto& pipeline = blit_pipelines[uint32_t(format) | (alpha_view ? 0x10000u : 0u)];
     if (!pipeline) {
@@ -2477,7 +2477,7 @@ struct Backend::Impl {
     list->setGraphicsDescriptorSet(texture_set.get(), 1);
     list->setGraphicsDescriptorSet(texture_set.get(), 2);
     list->setGraphicsDescriptorSet(sampler_set.get(), 3);
-    uint32_t push[6] = {descriptor, blit_sampler, hudless, 0, std::bit_cast<uint32_t>(scale), mode};
+    uint32_t push[6] = {descriptor, blit_sampler, hudless, hud_table, std::bit_cast<uint32_t>(scale), mode};
     list->setGraphicsPushConstants(0, push, 0, sizeof(push));
     list->drawInstanced(3, 1, 0, 0);
   }
@@ -3455,6 +3455,135 @@ struct Backend::Impl {
       sum = 0;
     }
     return taa.objects_moved;
+  }
+
+  // HUD size (native_blit.hlsl, mode 8): the HUD's elements found in a coarse mask of where the
+  // frame differs from its HUD-less copy (160x90, read back kFramesInFlight frames later), each
+  // shown larger towards its own edge or corner of the screen, or around its centre as far as it
+  // fits: nothing goes off the screen whatever its shape. Returns the element table's descriptor
+  // (0: none this frame).
+  static constexpr uint32_t kHudW = 160, kHudH = 90, kHudMax = 32;
+  struct HudScaleState {
+    std::unique_ptr<RenderTexture> mask, table;
+    std::unique_ptr<RenderFramebuffer> mask_fb;
+    std::unique_ptr<RenderBuffer> readback[Backend::kFramesInFlight], upload[Backend::kFramesInFlight];
+    bool written[Backend::kFramesInFlight] = {};
+    uint32_t table_descriptor = 0;
+  } hud;
+  uint32_t PrepareHudScale(RenderCommandList* list, uint32_t frame_descriptor, float scale) {
+    if (!fg.captured || !fg.hudless[fg.last]) return 0;
+    const uint32_t hudless = fg.hudless_descriptors[fg.last];
+    if (!hud.mask) {
+      hud.mask = device->createTexture(RenderTextureDesc::ColorTarget(kHudW, kHudH, RenderFormat::R8_UNORM));
+      hud.table = device->createTexture(RenderTextureDesc::Texture2D(kHudMax, 3, 1, RenderFormat::R32G32B32A32_FLOAT));
+      if (!hud.mask || !hud.table) return 0;
+      const RenderTexture* color = hud.mask.get();
+      hud.mask_fb = device->createFramebuffer(RenderFramebufferDesc(&color, 1));
+      hud.table_descriptor = AllocDescriptor();
+      texture_set->setTexture(hud.table_descriptor, hud.table.get(), RenderTextureLayout::SHADER_READ);
+    }
+    auto& rb = hud.readback[slot];
+    if (!rb) rb = device->createBuffer(RenderBufferDesc::ReadbackBuffer(kHudW * kHudH));
+    auto& up = hud.upload[slot];
+    if (!up) up = device->createBuffer(RenderBufferDesc::UploadBuffer(kHudMax * 3 * 16));
+    if (!rb || !up) return 0;
+    // The elements, from this slot's mask (its frame's GPU work is done when the slot comes back).
+    struct Box { float x0, y0, x1, y1; int cells; };
+    std::vector<Box> boxes;
+    if (hud.written[slot]) {
+      const uint8_t* m = static_cast<const uint8_t*>(rb->map());
+      // On where it differs, grown by 2 texels so that the letters of a word make one element.
+      static uint8_t on[kHudW * kHudH], seen[kHudW * kHudH];
+      std::memset(on, 0, sizeof(on));
+      for (uint32_t y = 0; y < kHudH; y++)
+        for (uint32_t x = 0; x < kHudW; x++)
+          if (m[y * kHudW + x] > 24)
+            for (int dy = -2; dy <= 2; dy++)
+              for (int dx = -2; dx <= 2; dx++) {
+                const int xx = int(x) + dx, yy = int(y) + dy;
+                if (xx >= 0 && yy >= 0 && xx < int(kHudW) && yy < int(kHudH)) on[yy * kHudW + xx] = 1;
+              }
+      rb->unmap();
+      std::memset(seen, 0, sizeof(seen));
+      std::vector<uint32_t> stack;
+      for (uint32_t i = 0; i < kHudW * kHudH; i++) {
+        if (!on[i] || seen[i]) continue;
+        Box b{1e9f, 1e9f, -1, -1, 0};
+        stack.assign(1, i);
+        seen[i] = 1;
+        while (!stack.empty()) {
+          const uint32_t c = stack.back();
+          stack.pop_back();
+          const int x = int(c % kHudW), y = int(c / kHudW);
+          b.x0 = std::min(b.x0, float(x)), b.y0 = std::min(b.y0, float(y));
+          b.x1 = std::max(b.x1, float(x + 1)), b.y1 = std::max(b.y1, float(y + 1));
+          b.cells++;
+          const int nx[4] = {x - 1, x + 1, x, x}, ny[4] = {y, y, y - 1, y + 1};
+          for (int k = 0; k < 4; k++) {
+            if (nx[k] < 0 || ny[k] < 0 || nx[k] >= int(kHudW) || ny[k] >= int(kHudH)) continue;
+            const uint32_t n = uint32_t(ny[k]) * kHudW + uint32_t(nx[k]);
+            if (on[n] && !seen[n]) seen[n] = 1, stack.push_back(n);
+          }
+        }
+        // Without the 2-texel growth again (it is no part of the element).
+        b.x0 = std::min(b.x0 + 2, b.x1), b.y0 = std::min(b.y0 + 2, b.y1);
+        b.x1 = std::max(b.x1 - 2, b.x0), b.y1 = std::max(b.y1 - 2, b.y0);
+        if (b.x1 - b.x0 >= 1 && b.y1 - b.y0 >= 1)
+          boxes.push_back({b.x0 / kHudW, b.y0 / kHudH, b.x1 / kHudW, b.y1 / kHudH, b.cells});
+      }
+    }
+    // Small elements first (the shader takes the first box a pixel is in).
+    std::sort(boxes.begin(), boxes.end(), [](const Box& a, const Box& b) {
+      return (a.x1 - a.x0) * (a.y1 - a.y0) < (b.x1 - b.x0) * (b.y1 - b.y0);
+    });
+    if (boxes.size() > kHudMax) boxes.resize(kHudMax);
+    float* t = static_cast<float*>(up->map());
+    std::memset(t, 0, kHudMax * 3 * 16);
+    uint32_t n = 0;
+    for (const Box& b : boxes) {
+      const float w = b.x1 - b.x0, h = b.y1 - b.y0;
+      // Most of the screen (a menu, the weapon or radio wheel): as it is.
+      float s = w * h > 0.35f ? 1.0f : scale;
+      // The anchor on each axis: the element's own edge on the screen's side it is on, else its centre.
+      auto anchor = [](float lo, float hi) {
+        const float c = (lo + hi) * 0.5f;
+        return c < 0.38f ? lo : c > 0.62f ? hi : c;
+      };
+      const float ax = anchor(b.x0, b.x1), ay = anchor(b.y0, b.y1);
+      // As large as fits on the screen (a centred element must not pass the edges).
+      auto fit = [](float a, float lo, float hi, float s) {
+        if (lo < a) s = std::min(s, std::max(1.0f, (a - 0.0f) / std::max(a - lo, 1e-4f)));
+        if (hi > a) s = std::min(s, std::max(1.0f, (1.0f - a) / std::max(hi - a, 1e-4f)));
+        return s;
+      };
+      s = fit(ax, b.x0, b.x1, s);
+      s = fit(ay, b.y0, b.y1, s);
+      float* drawn = t + (0 * kHudMax + n) * 4;
+      float* shown = t + (1 * kHudMax + n) * 4;
+      drawn[0] = b.x0, drawn[1] = b.y0, drawn[2] = b.x1, drawn[3] = b.y1;
+      shown[0] = ax + (b.x0 - ax) * s, shown[1] = ay + (b.y0 - ay) * s;
+      shown[2] = ax + (b.x1 - ax) * s, shown[3] = ay + (b.y1 - ay) * s;
+      n++;
+    }
+    t[(2 * kHudMax + 0) * 4] = float(n);
+    up->unmap();
+    Transition(list, hud.table.get(), RenderTextureLayout::COPY_DEST);
+    list->copyTextureRegion(RenderTextureCopyLocation::Subresource(hud.table.get()),
+                            RenderTextureCopyLocation::PlacedFootprint(up.get(), RenderFormat::R32G32B32A32_FLOAT, kHudMax,
+                                                                       3, 1, kHudMax));
+    Transition(list, hud.table.get(), RenderTextureLayout::SHADER_READ);
+    // This frame's mask, for the frame that comes back to this slot.
+    Transition(list, hud.mask.get(), RenderTextureLayout::COLOR_WRITE);
+    list->setFramebuffer(hud.mask_fb.get());
+    bound_fb = nullptr;
+    list->setViewports(RenderViewport(0, 0, float(kHudW), float(kHudH)));
+    list->setScissors(RenderRect(0, 0, int32_t(kHudW), int32_t(kHudH)));
+    BlitTo(list, frame_descriptor, RenderFormat::R8_UNORM, false, 16, 1.0f, hudless);
+    Transition(list, hud.mask.get(), RenderTextureLayout::COPY_SOURCE);
+    list->copyTextureRegion(RenderTextureCopyLocation::PlacedFootprint(rb.get(), RenderFormat::R8_UNORM, kHudW, kHudH, 1, kHudW),
+                            RenderTextureCopyLocation::Subresource(hud.mask.get()));
+    hud.written[slot] = true;
+    return n ? hud.table_descriptor : 0;
   }
 
   // The scene's view-projection from a scene draw's world and world-view-projection matrices.
@@ -9107,11 +9236,17 @@ void Backend::DrawCounter(RenderCommandList* list, uint32_t value, int32_t x, in
 }
 
 void Backend::Blit(RenderCommandList* list, uint32_t descriptor, RenderFormat target_format, uint32_t mode,
-                   float scale, bool hudless) {
+                   float scale, bool hudless, uint32_t hud_table) {
   const auto& fg = impl_->fg;
   const uint32_t hud = hudless && fg.captured && fg.hudless[fg.last] ? fg.hudless_descriptors[fg.last] : 0;
-  impl_->BlitTo(list, descriptor, target_format, false, mode, scale, hud);
+  impl_->BlitTo(list, descriptor, target_format, false, mode, scale, hud, hud_table);
 }
+
+uint32_t Backend::PrepareHudScale(RenderCommandList* list, uint32_t frame_descriptor, float scale) {
+  return impl_->PrepareHudScale(list, frame_descriptor, scale);
+}
+
+bool Backend::HudlessCaptured() const { return impl_->fg.captured; }
 
 void Backend::SetHudlessForHdr(bool on) { impl_->fg.for_hdr = on; }
 

@@ -42,18 +42,58 @@ float3 TvLook(float3 c) {
     return saturate(c * float3(1.033, 0.991, 0.976));
 }
 
+// 8: HUD size. SourceMinusDest.x: the frame without its HUD (the scene); SourceMinusDest.y: the
+//    HUD element table (Backend::PrepareHudScale): per element (row 0) the box it was drawn in and
+//    (row 1) the larger box it is shown in, anchored to its own edge or corner of the screen (or its
+//    centre, as far as it fits); [0, 2].x the element count. A pixel in a shown box takes the frame
+//    from the element's box there (where it differs from the scene: the HUD), else the scene.
+// 16: the HUD mask, coarse (the 160x90 target PrepareHudScale reads back): per texel the largest
+//    difference between the frame and the scene over its 8x8 samples.
+float HudMask(float3 frame, float3 scene) {
+    float3 d = abs(saturate(frame) - saturate(scene));
+    return saturate(max(d.r, max(d.g, d.b)) * 12.0 - 0.25);
+}
+
 float4 PSMain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
-    float3 c = g_Textures[g_Push.TextureIndex].SampleLevel(g_Samplers[g_Push.SamplerIndex], uv, 0).rgb;
+    SamplerState smp = g_Samplers[g_Push.SamplerIndex];
+    float3 c = g_Textures[g_Push.TextureIndex].SampleLevel(smp, uv, 0).rgb;
+    float hud = 0.0;
+    const bool hudless = g_Push.SourceMinusDest.x != 0;
+    if (hudless) {
+        Texture2D<float4> scene_tex = g_Textures[g_Push.SourceMinusDest.x];
+        if (g_Push.Mode & 16) {  // the coarse mask
+            float m = 0.0;
+            for (int y = 0; y < 8; y++)
+                for (int x = 0; x < 8; x++) {
+                    float2 p = (floor(position.xy) + (float2(x, y) + 0.5) / 8.0) / float2(160.0, 90.0);
+                    m = max(m, HudMask(g_Textures[g_Push.TextureIndex].SampleLevel(smp, p, 0).rgb,
+                                       scene_tex.SampleLevel(smp, p, 0).rgb));
+                }
+            return float4(m, m, m, 1.0);
+        }
+        float3 scene = scene_tex.SampleLevel(smp, uv, 0).rgb;
+        if ((g_Push.Mode & 8) && g_Push.SourceMinusDest.y != 0) {
+            Texture2D<float4> table = g_Textures[g_Push.SourceMinusDest.y];
+            int count = int(table.Load(int3(0, 2, 0)).x + 0.5);
+            c = scene;
+            for (int i = 0; i < count; i++) {
+                float4 shown = table.Load(int3(i, 1, 0));
+                if (any(uv < shown.xy) || any(uv > shown.zw)) continue;
+                float4 drawn = table.Load(int3(i, 0, 0));
+                float2 from = drawn.xy + (uv - shown.xy) * (drawn.zw - drawn.xy) / max(shown.zw - shown.xy, 1e-5);
+                float3 frame = g_Textures[g_Push.TextureIndex].SampleLevel(smp, from, 0).rgb;
+                hud = HudMask(frame, scene_tex.SampleLevel(smp, from, 0).rgb);
+                c = lerp(scene, frame, hud);
+                break;
+            }
+        } else {
+            hud = HudMask(c, scene);
+        }
+    }
     if (g_Push.Mode & 1) c = TvLook(c);
     if (g_Push.Mode & 2) {
         float3 sdr = SrgbToLinear(c);
-        float hud = 0.0;
-        if (g_Push.SourceMinusDest.x != 0) {
-            float3 scene = g_Textures[g_Push.SourceMinusDest.x].SampleLevel(g_Samplers[g_Push.SamplerIndex], uv, 0).rgb;
-            if (g_Push.Mode & 1) scene = TvLook(scene);
-            float3 d = abs(saturate(c) - saturate(scene));
-            hud = saturate(max(d.r, max(d.g, d.b)) * 12.0 - 0.25);
-        }
+        if (!hudless) hud = 0.0;
         // By the brightest channel, not luminance: a yellow sun, red tail lights and neon are as
         // bright as white for this (by luminance, pale pavement went brighter than the sun). Gain 1
         // up to the knee (55% of SDR white, linear: lit walls, pavement and sky stay as in SDR),
