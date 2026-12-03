@@ -313,9 +313,10 @@ void Build(uint32_t fps, double frame_ms) {
   auto metalfx = [&] {
     if (rex::cvar::GetFlagByName("gtav_native_api") != "metal") return;
     static const char* kNames[] = {"Off", "Native AA (100%)", "Quality (81%)", "Balanced (63%)", "Performance (50%)",
-                                   "Spatial Quality (81%)", "Spatial Balanced (63%)", "Spatial Performance (50%)"};
-    int choice = std::clamp(std::atoi(rex::cvar::GetFlagByName("gtav_native_metalfx_aa").c_str()), 0, 7);
-    if (ImGui::Combo(wide("MetalFX", 260.0f), &choice, kNames, 8)) {
+                                   "Spatial Quality (81%)", "Spatial Balanced (63%)", "Spatial Performance (50%)",
+                                   "Spatial Native (100%)"};
+    int choice = std::clamp(std::atoi(rex::cvar::GetFlagByName("gtav_native_metalfx_aa").c_str()), 0, 8);
+    if (ImGui::Combo(wide("MetalFX", 260.0f), &choice, kNames, 9)) {
       rex::cvar::SetFlagByName("gtav_native_metalfx_aa", std::to_string(choice));
       changed = true;
     }

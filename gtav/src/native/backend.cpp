@@ -223,7 +223,8 @@ REXCVAR_DEFINE_INT32(gtav_native_metalfx_aa, 0, "GTAV",
                      "Metal: MetalFX temporal anti-aliasing of the 3D scene, rendered at a share of the Xbox 360's "
                      "1280x720 and upscaled before the game's post-processing: 0 off, 1 native (100%), "
                      "2 quality (80%), 3 balanced (60%), 4 performance (50%); 5-7: those sizes with the spatial "
-                     "scaler instead (anti-aliased by CMAA2 first, gtav_native_cmaa2)");
+                     "scaler instead (anti-aliased by CMAA2 first, gtav_native_cmaa2); 8: CMAA2 alone at 100% "
+                     "(the screen's MetalFX upscale of the finished frame still applies)");
 REXCVAR_DEFINE_BOOL(gtav_native_cmaa2, true, "GTAV",
                     "Metal: CMAA2 anti-aliasing of the scene before the MetalFX spatial upscaler "
                     "(gtav_native_metalfx_aa 5-7), which keeps jagged edges as they are. Live");
@@ -3054,11 +3055,20 @@ struct Backend::Impl {
       RenderTexture* src = scene->texture.get();
       if (REXCVAR_GET(gtav_native_cmaa2))
         if (RenderTexture* aa = RunCmaa2(list, scene, w, h)) src = aa;
-      Transition(list, src, RenderTextureLayout::SHADER_READ);
-      if (!metalfx::SpatialUpscale(list, src, w, h, taa.output.get(), true)) {
-        taa.failed = true;
-        REXLOG_WARN("[metal] MetalFX spatial upscaling of the scene is not available; off");
-        return scene;
+      if (w == ow && h == oh) {  // 8: nothing to upscale here
+        Transition(list, src, RenderTextureLayout::COPY_SOURCE);
+        Transition(list, taa.output.get(), RenderTextureLayout::COPY_DEST);
+        RenderBox sbox(0, 0, int32_t(w), int32_t(h));
+        list->copyTextureRegion(RenderTextureCopyLocation::Subresource(taa.output.get()),
+                                RenderTextureCopyLocation::Subresource(src), 0, 0, 0, &sbox);
+        Transition(list, src, RenderTextureLayout::SHADER_READ);
+      } else {
+        Transition(list, src, RenderTextureLayout::SHADER_READ);
+        if (!metalfx::SpatialUpscale(list, src, w, h, taa.output.get(), true)) {
+          taa.failed = true;
+          REXLOG_WARN("[metal] MetalFX spatial upscaling of the scene is not available; off");
+          return scene;
+        }
       }
     } else {
     InvalidateDrawState();
@@ -8250,8 +8260,8 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
   // the frame's last colour resolve of a 1280x720 16_16_16_16 copy (the HDR scene the
   // post-processing reads).
   // 5-7: the spatial scaler instead (no jitter, no history), for comparison on phones.
-  static constexpr float kTaaScale[8] = {1.0f, 1.0f, 0.8f, 0.6f, 0.5f, 0.8f, 0.6f, 0.5f};
-  const int32_t taa_preset = std::clamp(REXCVAR_GET(gtav_native_metalfx_aa), 0, 7);
+  static constexpr float kTaaScale[9] = {1.0f, 1.0f, 0.8f, 0.6f, 0.5f, 0.8f, 0.6f, 0.5f, 1.0f};
+  const int32_t taa_preset = std::clamp(REXCVAR_GET(gtav_native_metalfx_aa), 0, 8);
   s.taa.active = g_metal && taa_preset > 0 && !s.taa.failed;
   s.taa.spatial = taa_preset >= 5;
   // In sixteenths: every 16-pixel boundary of the Xbox's 1280x720 stays on a whole pixel (the
