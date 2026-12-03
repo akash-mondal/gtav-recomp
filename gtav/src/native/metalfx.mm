@@ -7,6 +7,14 @@
 #include <mutex>
 
 namespace gtav::native::metalfx {
+
+bool SupportsBC() {
+  id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+  if (!device) return false;
+  if (@available(iOS 16.4, macOS 11.0, *)) return device.supportsBCTextureCompression;
+  return false;
+}
+
 namespace {
 
 // The scaler of the last sizes and formats (making one costs milliseconds: kept while they hold).

@@ -1055,10 +1055,13 @@ bool IsFixed16(RenderFormat f) {
 // destination. GTA V resolves most of its 16_16 targets with -5, which keeps the fixed formats'
 // value/32 (and SSAO), but some with 0, and those textures are read as the value itself: the
 // water's 128x1 fresnel and fog table (Mirror Park lake without reflection, only refraction).
+// Only for 16_16 destinations: the player's headshot is a 16_16_16_16 resolve whose texels are BC1
+// blocks (TryBC1Resolve), resolved without a bias but read as raw bits (it went to noise with it).
 float ResolveScale(RenderFormat src, RenderFormat dst, uint32_t flags) {
   const float from = IsFixed16(src) ? 32.0f : 1.0f;
   static const bool off = std::getenv("GTAV_NO_RESOLVE_BIAS") != nullptr;  // (A/B comparisons)
   if (!IsFixed16(dst)) return from;
+  if (dst != RenderFormat::R16G16_SNORM) return from / 32.0f;
   if (off) return from / 32.0f;
   const int32_t bias = int32_t(flags) >> 26;
   return from * std::bit_cast<float>(uint32_t(bias + 127) << 23);
@@ -2857,6 +2860,20 @@ struct Backend::Impl {
     float view_inverse[16] = {};
     bool has_view_inverse = false;  // --gtav_native_metalfx_aa 5-7: spatial upscaling of the scene instead
     float fov = 60.0f, aspect = 16.0f / 9.0f, near_plane = 0.1f, far_plane = 10000.0f;
+    // Object motion (MetalFX gets each car's and person's own motion, not only the camera's): the
+    // G-buffer draws of vehicles and peds, by mesh (shader, vertex and index buffers, range), with
+    // their world matrix (gWorld, c0-c3) and G-buffer stencil class. Matched with the previous
+    // frame's instance of the same mesh nearest to it; the motion pass gives each vehicle or ped
+    // pixel the motion of the nearest moved object of its class.
+    struct MovingObject {
+      float world[16];
+      uint32_t cls;
+    };
+    std::unordered_map<uint64_t, std::vector<MovingObject>> objects, previous_objects;
+    static constexpr uint32_t kMaxObjects = 64;  // the table: kMaxObjects + 1 columns (the last: inverse VP) x 5 rows
+    std::unique_ptr<RenderTexture> object_tex;
+    std::unique_ptr<RenderBuffer> object_upload[Backend::kFramesInFlight];
+    uint32_t object_descriptor = 0, objects_moved = 0;
   } taa;
   size_t current_command = 0;
 
@@ -3107,6 +3124,8 @@ struct Backend::Impl {
       }
     } else {
     InvalidateDrawState();
+    static const bool object_motion = !std::getenv("GTAV_TAA_NO_OBJECTS");  // (A/B)
+    const uint32_t objects = object_motion && !reset && taa.gbuffer_stencil ? UploadObjects(list) : 0;
     Transition(list, depth->texture.get(), RenderTextureLayout::SHADER_READ);
     Transition(list, taa.motion.get(), RenderTextureLayout::COLOR_WRITE);
     Transition(list, taa.depth.get(), RenderTextureLayout::DEPTH_WRITE);
@@ -3121,8 +3140,9 @@ struct Backend::Impl {
       uint32_t depth, stencil;
       float size[2];
       float reproject[16];
-      uint32_t still_bits, debug, pad[2];
-    } push{depth->descriptor, taa.gbuffer_stencil, {float(w), float(h)}, {}, 0, 0, {}};
+      uint32_t still_bits, debug, object_table, object_count;
+    } push{depth->descriptor, taa.gbuffer_stencil, {float(w), float(h)}, {}, 0, 0, objects ? taa.object_descriptor : 0,
+           objects};
     std::memcpy(push.reproject, reproject, sizeof(reproject));
     static const uint32_t still_bits = [] {
       const char* e = std::getenv("GTAV_TAA_STILL_BITS");
@@ -3327,6 +3347,116 @@ struct Backend::Impl {
   bool SceneDraw(const uint8_t* r, uint32_t dc, const RenderTarget* depth) const {
     return depth && (dc & 2) && regs::Depth(r).base == 0 && regs::Surface(r).pitch == 1280;
   }
+  // A G-buffer draw of a vehicle or ped (its stencil reference: the class, 0x80 the player, who
+  // moves with the camera): its mesh and world matrix (see TemporalAA::MovingObject).
+  void CaptureObject(const FramePacket& f, const DrawCommand& d, uint32_t stencil) {
+    const uint32_t ref = stencil & 0xFF, cls = ref & 0x7F;
+    if (!((stencil >> 16) & 0xFF) || (ref & 0x80) || !(cls == 1 || cls == 2 || cls == 5) || !d.vs_consts) return;
+    if (d.vs_use) {
+      bool covered = false;
+      for (const auto& run : d.vs_use->runs) covered = covered || (run.first == 0 && run.count >= 4);
+      if (!covered) return;
+    }
+    TemporalAA::MovingObject o;
+    const uint8_t* c = f.At(d.vs_consts);
+    for (int i = 0; i < 16; i++) {
+      const uint32_t v = be32(c + 4 * i);
+      std::memcpy(&o.world[i], &v, 4);
+    }
+    if (std::fabs(o.world[15] - 1.0f) > 1e-3f || !std::isfinite(o.world[12]) || !std::isfinite(o.world[13]) ||
+        !std::isfinite(o.world[14]))
+      return;
+    o.cls = cls;
+    uint64_t key = d.vs_hash;
+    for (uint64_t v : {uint64_t(d.streams[0].address) + d.streams[0].offset, uint64_t(d.index_address),
+                       uint64_t(d.start), uint64_t(d.count), uint64_t(uint32_t(d.base_vertex))})
+      key = (key ^ v) * 0x100000001B3ull;
+    taa.objects[key].push_back(o);
+  }
+
+  // The object table of the motion pass (TemporalAA::MovingObject): per moved object, this frame's
+  // clip space to the previous frame's through its own motion (inverse VP, inverse world, previous
+  // world, previous VP) and its position and class; the last column the inverse VP. Returns the
+  // number of objects (0: camera motion only).
+  uint32_t UploadObjects(RenderCommandList* list) {
+    taa.objects_moved = 0;
+    float ivp[16];
+    if (!taa.previous || taa.objects.empty() || taa.previous_objects.empty() || !MatInvert(taa.vp, ivp)) return 0;
+    struct Row {
+      float m[16], center[4], dist;
+    };
+    std::vector<Row> rows;
+    const float* eye = taa.has_view_inverse ? taa.view_inverse + 12 : nullptr;
+    for (const auto& [key, list_now] : taa.objects) {
+      auto it = taa.previous_objects.find(key);
+      if (it == taa.previous_objects.end()) continue;
+      for (const auto& o : list_now) {
+        // The previous frame's instance of this mesh nearest to it (identical cars share meshes).
+        const TemporalAA::MovingObject* best = nullptr;
+        float best_d2 = 25.0f;  // at most 5 m a frame (~540 km/h at 30 fps)
+        for (const auto& p : it->second) {
+          const float dx = o.world[12] - p.world[12], dy = o.world[13] - p.world[13], dz = o.world[14] - p.world[14];
+          const float d2 = dx * dx + dy * dy + dz * dz;
+          if (d2 < best_d2) best_d2 = d2, best = &p;
+        }
+        if (!best) continue;
+        float moved = 0;
+        for (int i = 0; i < 16; i++) moved = std::max(moved, std::fabs(o.world[i] - best->world[i]));
+        if (moved < 1e-4f) continue;  // still: the camera's motion is right
+        float iw[16], a[16], b[16];
+        if (!MatInvert(o.world, iw)) continue;
+        Row row;
+        MatMul(ivp, iw, a);                 // clip -> object (this frame)
+        MatMul(a, best->world, b);          // -> world (previous frame)
+        MatMul(b, taa.previous_vp, row.m);  // -> clip (previous frame)
+        row.center[0] = o.world[12], row.center[1] = o.world[13], row.center[2] = o.world[14];
+        row.center[3] = float(o.cls);
+        row.dist = 0;
+        if (eye)
+          for (int k = 0; k < 3; k++) row.dist += (o.world[12 + k] - eye[k]) * (o.world[12 + k] - eye[k]);
+        rows.push_back(row);
+      }
+    }
+    if (rows.empty()) return 0;
+    if (rows.size() > TemporalAA::kMaxObjects) {  // the nearest
+      std::nth_element(rows.begin(), rows.begin() + TemporalAA::kMaxObjects, rows.end(),
+                       [](const Row& x, const Row& y) { return x.dist < y.dist; });
+      rows.resize(TemporalAA::kMaxObjects);
+    }
+    constexpr uint32_t kW = TemporalAA::kMaxObjects + 1, kH = 5;
+    if (!taa.object_tex) {
+      taa.object_tex = device->createTexture(RenderTextureDesc::Texture2D(kW, kH, 1, RenderFormat::R32G32B32A32_FLOAT));
+      if (!taa.object_tex) return 0;
+      taa.object_descriptor = AllocDescriptor();
+      texture_set->setTexture(taa.object_descriptor, taa.object_tex.get(), RenderTextureLayout::SHADER_READ);
+    }
+    auto& upload = taa.object_upload[slot];
+    if (!upload) upload = device->createBuffer(RenderBufferDesc::UploadBuffer(kW * kH * 16));
+    if (!upload) return 0;
+    float* t = static_cast<float*>(upload->map());
+    std::memset(t, 0, kW * kH * 16);
+    auto texel = [&](uint32_t x, uint32_t y) { return t + (size_t(y) * kW + x) * 4; };
+    for (uint32_t i = 0; i < rows.size(); i++) {
+      for (uint32_t r = 0; r < 4; r++) std::memcpy(texel(i, r), rows[i].m + 4 * r, 16);
+      std::memcpy(texel(i, 4), rows[i].center, 16);
+    }
+    for (uint32_t r = 0; r < 4; r++) std::memcpy(texel(kW - 1, r), ivp + 4 * r, 16);
+    upload->unmap();
+    Transition(list, taa.object_tex.get(), RenderTextureLayout::COPY_DEST);
+    list->copyTextureRegion(RenderTextureCopyLocation::Subresource(taa.object_tex.get()),
+                            RenderTextureCopyLocation::PlacedFootprint(upload.get(), RenderFormat::R32G32B32A32_FLOAT, kW, kH,
+                                                                       1, kW));
+    Transition(list, taa.object_tex.get(), RenderTextureLayout::SHADER_READ);
+    taa.objects_moved = uint32_t(rows.size());
+    static uint32_t calls = 0, sum = 0;
+    sum += taa.objects_moved;
+    if (++calls % 300 == 0) {
+      REXLOG_INFO("[metal] MetalFX object motion: {:.1f} moved vehicles/peds a frame", sum / 300.0);
+      sum = 0;
+    }
+    return taa.objects_moved;
+  }
+
   // The scene's view-projection from a scene draw's world and world-view-projection matrices.
   void CaptureCamera(const FramePacket& f, const DrawCommand& d) {
     if (!d.vs_consts) return;
@@ -4207,7 +4337,12 @@ struct Backend::Impl {
 
   uint32_t TryBC1Resolve(RenderCommandList* list, uint32_t address, ResolvedTexture& r,
                          const uint32_t words[6]) {
-#if !GTAV_MOBILE
+#if !GTAV_MOBILE || defined(__APPLE__)
+#if GTAV_MOBILE
+    // iPhone: where its GPU samples BC1 (the player's headshot in the pause menu, else noise).
+    static const bool bc1 = metalfx::SupportsBC();
+    if (!bc1) return 0;
+#endif
     if (!r.texture || r.descriptor < kFirstTextureDescriptor || r.depth_copy ||
         r.format != RenderFormat::R16G16B16A16_SNORM ||
         (r.fetch_words[1] & 0x3F) != 26 || r.width != 16 || r.height != 16 ||
@@ -5973,6 +6108,7 @@ struct Backend::Impl {
     }
     const bool scene_draw = !taa.camera || taa.active ? SceneDraw(r, dc, depth) : false;
     if (scene_draw && !taa.camera) CaptureCamera(f, d);  // (also without anti-aliasing: captures, track log)
+    if (scene_draw && taa.active && !taa.spatial && (dc & 1)) CaptureObject(f, d, regs::Read(r, regs::RB_STENCILREFMASK));
     if (count == 0 && !depth) {
       stat_skipped++;
       return false;
@@ -8594,6 +8730,8 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
     s.stream = nullptr;
   }
   const double loop_ms = ms_since(loop_start);
+  s.taa.previous_objects.swap(s.taa.objects);
+  s.taa.objects.clear();
   if (s.taa.camera) {
     std::memcpy(s.taa.previous_vp, s.taa.vp, sizeof(s.taa.vp));
     s.taa.previous = true;

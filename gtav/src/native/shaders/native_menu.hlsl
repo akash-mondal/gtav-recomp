@@ -25,6 +25,9 @@ void VSMenu([[vk::location(0)]] float2 pos : POSITION, [[vk::location(1)]] float
 
 float4 PSMenu(float4 position : SV_Position, float2 uv : TEXCOORD0, float4 color : COLOR0) : SV_Target {
     float4 c = color * g_Textures[g_Push.TextureIndex].SampleLevel(g_Samplers[g_Push.SamplerIndex], uv, 0);
-    if (g_Push.LinearOutput) c.rgb = pow(saturate(c.rgb), 2.2);
+    if (g_Push.LinearOutput) {  // the sRGB curve, as the screen decodes SDR
+        float3 v = saturate(c.rgb);
+        c.rgb = lerp(pow((v + 0.055) / 1.055, 2.4), v / 12.92, step(v, 0.04045));
+    }
     return c;
 }

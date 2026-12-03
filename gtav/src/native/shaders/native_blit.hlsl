@@ -30,6 +30,13 @@ void VSMain(uint id : SV_VertexID, out float4 position : SV_Position, out float2
 //    reflections) are expanded towards it, mid-tones, shadows and lit surfaces stay as in SDR. SourceMinusDest.x:
 //    the frame without its HUD (0: none), whose difference from the frame marks the HUD, which is
 //    kept at SDR white.
+// The sRGB curve, as the screen decodes an SDR picture: Auto HDR must give dark pixels the same
+// light (a plain 2.2 power made near-black up to ~9x darker than in SDR: crushed shadows).
+float3 SrgbToLinear(float3 c) {
+    c = saturate(c);
+    return lerp(pow((c + 0.055) / 1.055, 2.4), c / 12.92, step(c, 0.04045));
+}
+
 float3 TvLook(float3 c) {
     c = pow(saturate((c - 0.054) / (1.0 - 0.054)), 1.16);
     return saturate(c * float3(1.033, 0.991, 0.976));
@@ -39,7 +46,7 @@ float4 PSMain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
     float3 c = g_Textures[g_Push.TextureIndex].SampleLevel(g_Samplers[g_Push.SamplerIndex], uv, 0).rgb;
     if (g_Push.Mode & 1) c = TvLook(c);
     if (g_Push.Mode & 2) {
-        float3 sdr = pow(saturate(c), 2.2);
+        float3 sdr = SrgbToLinear(c);
         float hud = 0.0;
         if (g_Push.SourceMinusDest.x != 0) {
             float3 scene = g_Textures[g_Push.SourceMinusDest.x].SampleLevel(g_Samplers[g_Push.SamplerIndex], uv, 0).rgb;
@@ -157,7 +164,7 @@ float4 PSDigits(float4 position : SV_Position) : SV_Target {
               ((s & 0x10) && Segment(c, float4(0, 12, 3, 22))) || ((s & 0x20) && Segment(c, float4(0, 2, 3, 12))) ||
               ((s & 0x40) && Segment(c, float4(2, 10.5, 12, 13.5)));
     float4 color = on ? float4(0.2, 1.0, 0.3, 1.0) : float4(0.0, 0.0, 0.0, 0.6);
-    if (g_Push.Mode & 4) color.rgb = pow(color.rgb, 2.2);  // linear output (Auto HDR)
+    if (g_Push.Mode & 4) color.rgb = SrgbToLinear(color.rgb);  // linear output (Auto HDR)
     return color;
 }
 
@@ -211,6 +218,6 @@ float4 PSAmbientFill(float4 position : SV_Position) : SV_Target {
         }
     float3 c = sum / weight;
     if (g_Push.Mode & 1) c = TvLook(c);
-    if (g_Push.Mode & 4) c = pow(saturate(c), 2.2);  // linear output (Auto HDR)
+    if (g_Push.Mode & 4) c = SrgbToLinear(c);  // linear output (Auto HDR)
     return float4(c * g_Push.Scale, 1.0);
 }

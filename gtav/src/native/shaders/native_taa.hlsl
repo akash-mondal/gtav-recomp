@@ -8,7 +8,8 @@ struct TaaPush {
     float4 Reproject[4];  // this frame's clip space to the previous frame's (rows, row vectors as GTA's shaders)
     uint StillBits;     // G-buffer stencil bits of what moves with the camera (the player): no motion on screen
     uint Debug;         // 1: the motion target's x is the stencil value / 255 (frame dumps)
-    uint2 Pad;
+    uint ObjectTable;   // moved vehicles and peds (Backend UploadObjects), 0: none
+    uint ObjectCount;
 };
 
 [[vk::push_constant]] ConstantBuffer<TaaPush> g_Taa;
@@ -21,7 +22,10 @@ struct MotionOut {
 
 // Camera motion of every pixel: its depth reprojected with the previous frame's camera. The player
 // (and the car they drive) stays where it is on screen as the camera follows it: no motion there.
-// Other moving objects get the camera's motion; MetalFX's history rejection handles the rest.
+// Vehicle and ped pixels (G-buffer stencil class 2, 1 or 5) take the motion of the nearest moved
+// object of their class instead: through its own transform from the previous frame (the object
+// table: per object 4 rows of this clip space to the previous one, then its world position and
+// class; the last column the inverse view-projection).
 MotionOut PSMotion(float4 position : SV_Position) {
     int2 p = int2(position.xy);
     float d = g_Taa.DepthIndex ? g_Textures[g_Taa.DepthIndex].Load(int3(p, 0)).r : 1.0;
@@ -29,10 +33,31 @@ MotionOut PSMotion(float4 position : SV_Position) {
     float4 clip = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, d, 1.0);  // D3D clip space (y up)
     float4 prev = clip.x * g_Taa.Reproject[0] + clip.y * g_Taa.Reproject[1] + clip.z * g_Taa.Reproject[2] +
                   clip.w * g_Taa.Reproject[3];
+    uint stencil = g_Taa.StencilIndex ? uint(g_Textures[g_Taa.StencilIndex].Load(int3(p, 0)).b * 255.0 + 0.5) : 0;
+    uint cls = stencil & 0x7F;
+    if (g_Taa.ObjectCount && !(stencil & g_Taa.StillBits) && (cls == 1 || cls == 2 || cls == 5)) {
+        Texture2D<float4> table = g_Textures[g_Taa.ObjectTable];
+        int last = int(g_Taa.ObjectCount);
+        int ivp = 64;  // TemporalAA::kMaxObjects
+        float4 world = clip.x * table.Load(int3(ivp, 0, 0)) + clip.y * table.Load(int3(ivp, 1, 0)) +
+                       clip.z * table.Load(int3(ivp, 2, 0)) + clip.w * table.Load(int3(ivp, 3, 0));
+        world.xyz /= world.w;
+        int best = -1;
+        float best_d2 = cls == 2 ? 36.0 : 4.0;  // within 6 m of a vehicle's origin, 2 m of a ped's
+        for (int i = 0; i < last; i++) {
+            float4 c = table.Load(int3(i, 4, 0));
+            if (uint(c.w + 0.5) != cls) continue;
+            float3 v = world.xyz - c.xyz;
+            float d2 = dot(v, v);
+            if (d2 < best_d2) best_d2 = d2, best = i;
+        }
+        if (best >= 0)
+            prev = clip.x * table.Load(int3(best, 0, 0)) + clip.y * table.Load(int3(best, 1, 0)) +
+                   clip.z * table.Load(int3(best, 2, 0)) + clip.w * table.Load(int3(best, 3, 0));
+    }
     float2 prev_uv = prev.w > 1e-6 ? float2(prev.x / prev.w * 0.5 + 0.5, 0.5 - prev.y / prev.w * 0.5) : uv;
     MotionOut o;
     o.Motion = (prev_uv - uv) * g_Taa.Size;
-    uint stencil = g_Taa.StencilIndex ? uint(g_Textures[g_Taa.StencilIndex].Load(int3(p, 0)).b * 255.0 + 0.5) : 0;
     if (stencil & g_Taa.StillBits) o.Motion = float2(0.0, 0.0);
     if (g_Taa.Debug) o.Motion = float2(float(stencil) / 255.0, 0.0);
     o.Depth = d;

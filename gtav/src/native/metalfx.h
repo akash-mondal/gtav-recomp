@@ -11,6 +11,9 @@
 namespace gtav::native::metalfx {
 
 #ifdef __APPLE__
+// The GPU samples BC (DXT) compressed textures (Macs; iPhones whose GPU reports it).
+bool SupportsBC();
+
 // src's top-left src_width x src_height upscaled into the whole of dst (a render target with
 // UNORDERED_ACCESS) by MetalFX's spatial scaler. False: MetalFX cannot (the caller stretches).
 // hdr_scene: the 3D scene before post-processing (linear HDR; a scaler of its own).
