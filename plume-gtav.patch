@@ -89,7 +89,7 @@ index 1384fe9..3ff79fe 100644
 +
 +#endif  // TARGET_OS_IPHONE
 diff --git a/plume_metal.cpp b/plume_metal.cpp
-index 5eca601..1303247 100644
+index 5eca601..be60185 100644
 --- a/plume_metal.cpp
 +++ b/plume_metal.cpp
 @@ -15,6 +15,7 @@
@@ -100,18 +100,19 @@ index 5eca601..1303247 100644
  #include <mutex>
  
  #include "plume_metal.h"
-@@ -25,6 +26,10 @@ extern "C" {
+@@ -25,6 +26,11 @@ extern "C" {
  }
  
  namespace plume {
 +    // gtav: texture views Metal could not make as asked (see MetalTextureView), for the backend's log.
 +    std::atomic<uint32_t> g_refusedTextureViews{0};
-+    // gtav: render pipelines Metal refused (the draws using them are skipped), for the backend's log.
-+    std::atomic<uint32_t> g_failedRenderPipelines{0};
++    // gtav: render pipelines Metal refused on this thread (the draws using them are skipped), for the
++    // backend's log (per thread: pipelines are made on several threads at once).
++    thread_local uint32_t g_failedRenderPipelines = 0;
      // MARK: - Constants
  
      static constexpr size_t MAX_DRAWABLES = 3;
-@@ -143,15 +148,6 @@ namespace plume {
+@@ -143,15 +149,6 @@ namespace plume {
          return clampedRect;
      }
  
@@ -127,7 +128,7 @@ index 5eca601..1303247 100644
      // MARK: - Mapping RHI <> Metal
  
      MTL::DataType mapDataType(RenderDescriptorRangeType type) {
-@@ -265,10 +261,6 @@ namespace plume {
+@@ -265,10 +262,6 @@ namespace plume {
                      return RenderFormat::R8_SNORM;
                  case MTL::PixelFormatR8Sint:
                      return RenderFormat::R8_SINT;
@@ -138,7 +139,7 @@ index 5eca601..1303247 100644
                  // Block compressed formats
                  case MTL::PixelFormatBC1_RGBA:
                      return RenderFormat::BC1_UNORM;
-@@ -414,10 +406,6 @@ namespace plume {
+@@ -414,10 +407,6 @@ namespace plume {
                  return MTL::PixelFormatR8Snorm;
              case RenderFormat::R8_SINT:
                  return MTL::PixelFormatR8Sint;
@@ -149,7 +150,7 @@ index 5eca601..1303247 100644
              // Block compressed formats
             case RenderFormat::BC1_TYPELESS:
                 return MTL::PixelFormatBC1_RGBA;
-@@ -1110,7 +1098,9 @@ namespace plume {
+@@ -1110,7 +1099,9 @@ namespace plume {
              MTL::ArgumentDescriptor *argumentDesc = MTL::ArgumentDescriptor::alloc()->init();
              argumentDesc->setDataType(mapDataType(lastRange.type));
              argumentDesc->setIndex(lastRange.binding);
@@ -160,7 +161,7 @@ index 5eca601..1303247 100644
  
              if (lastRange.type == RenderDescriptorRangeType::TEXTURE) {
                  argumentDesc->setTextureType(MTL::TextureType2D);
-@@ -1288,6 +1278,23 @@ namespace plume {
+@@ -1288,6 +1279,23 @@ namespace plume {
          return lhs == static_cast<RenderTextureDimension>(rhs);
      }
  
@@ -184,7 +185,7 @@ index 5eca601..1303247 100644
      MetalTextureView::MetalTextureView(const MetalTexture *texture, const RenderTextureViewDesc &desc) {
          assert(texture != nullptr);
  
-@@ -1295,14 +1302,47 @@ namespace plume {
+@@ -1295,14 +1303,47 @@ namespace plume {
          this->parentTexture = texture;
          this->desc = desc;
  
@@ -238,7 +239,7 @@ index 5eca601..1303247 100644
              mapTextureSwizzleChannels(desc.componentMapping)
          );
      }
-@@ -1359,13 +1399,64 @@ namespace plume {
+@@ -1359,13 +1400,64 @@ namespace plume {
          functionName->retain();
  
          NS::Error *error = nullptr;
@@ -304,7 +305,7 @@ index 5eca601..1303247 100644
      }
  
      MetalShader::~MetalShader() {
-@@ -1395,7 +1486,8 @@ namespace plume {
+@@ -1395,7 +1487,8 @@ namespace plume {
          if (specConstants != nullptr) {
              for (uint32_t i = 0; i < specConstantsCount; i++) {
                  const RenderSpecConstant &specConstant = specConstants[i];
@@ -314,7 +315,7 @@ index 5eca601..1303247 100644
              }
          }
          NS::Error *error = nullptr;
-@@ -1428,8 +1520,8 @@ namespace plume {
+@@ -1428,8 +1521,8 @@ namespace plume {
          descriptor->setSAddressMode(mapSamplerAddressMode(desc.addressU));
          descriptor->setTAddressMode(mapSamplerAddressMode(desc.addressV));
          descriptor->setRAddressMode(mapSamplerAddressMode(desc.addressW));
@@ -325,7 +326,7 @@ index 5eca601..1303247 100644
          descriptor->setLodMinClamp(desc.minLOD);
          descriptor->setLodMaxClamp(desc.maxLOD);
          descriptor->setBorderColor(mapSamplerBorderColor(desc.borderColor));
-@@ -1550,6 +1642,9 @@ namespace plume {
+@@ -1550,6 +1643,9 @@ namespace plume {
          for (uint32_t i = 0; i < desc.inputElementsCount; i++) {
              const RenderInputElement &inputElement = desc.inputElements[i];
              assert(inputElement.slotIndex < MAX_VERTEX_BUFFER_BINDINGS && "Vertex attribute slot index out of range.");
@@ -335,7 +336,7 @@ index 5eca601..1303247 100644
  
              MTL::VertexAttributeDescriptor *attributeDescriptor = vertexDescriptor->attributes()->object(inputElement.location);
              attributeDescriptor->setOffset(inputElement.alignedByteOffset);
-@@ -1591,7 +1686,8 @@ namespace plume {
+@@ -1591,7 +1687,8 @@ namespace plume {
          MTL::StencilDescriptor *backFaceStencilDescriptor = nullptr;
  
          if (desc.depthTargetFormat != RenderFormat::UNKNOWN) {
@@ -345,7 +346,7 @@ index 5eca601..1303247 100644
              depthStencilDescriptor->setDepthCompareFunction(desc.depthEnabled ? mapCompareFunction(desc.depthFunction) : MTL::CompareFunctionAlways);
  
              if (desc.stencilEnabled) {
-@@ -1636,6 +1732,7 @@ namespace plume {
+@@ -1636,6 +1733,7 @@ namespace plume {
  
          if (error != nullptr) {
              fprintf(stderr, "MTLDevice newRenderPipelineState: failed with error %s.\n", error->localizedDescription()->utf8String());
@@ -353,7 +354,7 @@ index 5eca601..1303247 100644
              return;
          }
  
-@@ -1976,8 +2073,13 @@ namespace plume {
+@@ -1976,8 +2074,13 @@ namespace plume {
          // According to Apple, presenting via scheduled handler is more performant than using the presentDrawable method.
          // We grab the underlying drawable because we might've acquired a new one by now and the old one would have been released.
          CA::MetalDrawable *drawableMtl = drawable.mtl->retain();
@@ -369,7 +370,7 @@ index 5eca601..1303247 100644
          });
  
          presentBuffer->addCompletedHandler([drawableMtl, presentId, this](MTL::CommandBuffer* cmdBuffer) {
-@@ -2235,10 +2337,7 @@ namespace plume {
+@@ -2235,10 +2338,7 @@ namespace plume {
      void MetalQueryPool::queryResults() {
          MetalAutoreleasePool releasePool;
          const NS::Data* data = sampleBuffer->resolveCounterRange(NS::Range(0, results.size()));
@@ -381,7 +382,7 @@ index 5eca601..1303247 100644
      }
  
      const uint64_t *MetalQueryPool::getResults() const {
-@@ -2249,6 +2348,46 @@ namespace plume {
+@@ -2249,6 +2349,46 @@ namespace plume {
          return uint32_t(results.size());
      }
  
@@ -428,7 +429,7 @@ index 5eca601..1303247 100644
      // MetalCommandList
  
      MetalCommandList::MetalCommandList(const MetalCommandQueue *queue) {
-@@ -2512,6 +2651,10 @@ namespace plume {
+@@ -2512,6 +2652,10 @@ namespace plume {
          assert(activeGraphicsPipelineLayout != nullptr);
  
          MetalAutoreleasePool releasePool;
@@ -439,7 +440,7 @@ index 5eca601..1303247 100644
          checkActiveRenderEncoder();
          checkForUpdatesInGraphicsState();
  
-@@ -2522,6 +2665,9 @@ namespace plume {
+@@ -2522,6 +2666,9 @@ namespace plume {
          assert(activeGraphicsPipelineLayout != nullptr);
  
          MetalAutoreleasePool releasePool;
@@ -449,7 +450,7 @@ index 5eca601..1303247 100644
          checkActiveRenderEncoder();
          checkForUpdatesInGraphicsState();
  
-@@ -2720,32 +2866,27 @@ namespace plume {
+@@ -2720,32 +2867,27 @@ namespace plume {
      void MetalCommandList::setViewports(const RenderViewport *viewports, const uint32_t count) {
          viewportVector.resize(count);
  
@@ -491,7 +492,7 @@ index 5eca601..1303247 100644
          }
      }
  
-@@ -2790,6 +2931,21 @@ namespace plume {
+@@ -2790,6 +2932,21 @@ namespace plume {
          activeRenderEncoder->setDepthBias(0.0f, 0.0f, 0.0f);
      }
  
@@ -513,7 +514,7 @@ index 5eca601..1303247 100644
      void MetalCommandList::handlePendingClears() {
          if (!pendingClears.active) {
              return;
-@@ -2884,8 +3040,7 @@ namespace plume {
+@@ -2884,8 +3041,7 @@ namespace plume {
          activeRenderEncoder->popDebugGroup();
  
          // Restore previous state if we had one
@@ -523,7 +524,7 @@ index 5eca601..1303247 100644
      }
  
      void MetalCommandList::clearDepthStencil(const bool clearDepth, const bool clearStencil, const float depthValue, const uint32_t stencilValue, const RenderRect *clearRects, const uint32_t clearRectsCount) {
-@@ -2977,14 +3132,16 @@ namespace plume {
+@@ -2977,14 +3133,16 @@ namespace plume {
                  clearDepths[j] = depthValue;
              }
              activeRenderEncoder->setFragmentBytes(clearDepths, alignUp(sizeof(float) * rectCount), 0);
@@ -542,7 +543,7 @@ index 5eca601..1303247 100644
          }
      }
  
-@@ -3255,7 +3412,47 @@ namespace plume {
+@@ -3255,7 +3413,47 @@ namespace plume {
  
      void MetalCommandList::resetQueryPool(const RenderQueryPool *queryPool, uint32_t queryFirstIndex, uint32_t queryCount) {
          assert(queryPool != nullptr);
@@ -591,7 +592,7 @@ index 5eca601..1303247 100644
      }
  
      void MetalCommandList::writeTimestamp(const RenderQueryPool *queryPool, uint32_t queryIndex) {
-@@ -3433,7 +3630,13 @@ namespace plume {
+@@ -3433,7 +3631,13 @@ namespace plume {
                  renderDescriptor->setSamplePositions(targetFramebuffer->samplePositions, targetFramebuffer->sampleCount);
              }
  
@@ -605,7 +606,7 @@ index 5eca601..1303247 100644
              activeRenderEncoder->setLabel(MTLSTR("Graphics Render Encoder"));
  
              barrierWait(MetalBarrierStage::GRAPHICS, activeRenderEncoder);
-@@ -3522,7 +3725,7 @@ namespace plume {
+@@ -3522,7 +3726,7 @@ namespace plume {
  
          // Viewports
          if (dirtyGraphicsState.viewports) {
@@ -614,7 +615,7 @@ index 5eca601..1303247 100644
                  activeRenderEncoder->setViewports(viewportVector.data(), viewportVector.size());
                  stateCache.lastViewports = viewportVector;
              }
-@@ -3531,7 +3734,7 @@ namespace plume {
+@@ -3531,7 +3735,7 @@ namespace plume {
  
          // Scissors
          if (dirtyGraphicsState.scissors) {
@@ -623,7 +624,7 @@ index 5eca601..1303247 100644
                  activeRenderEncoder->setScissorRects(scissorVector.data(), scissorVector.size());
                  stateCache.lastScissors = scissorVector;
              }
-@@ -3654,7 +3857,7 @@ namespace plume {
+@@ -3654,7 +3858,7 @@ namespace plume {
          }
  
          if (isCompute) {
@@ -632,7 +633,7 @@ index 5eca601..1303247 100644
              {
                  std::lock_guard lock(device->resourcesMutex);
                  for (const auto* resource : device->gpuAddressableResources) {
-@@ -3669,18 +3872,17 @@ namespace plume {
+@@ -3669,18 +3873,17 @@ namespace plume {
                  }
              }
          } else {
@@ -654,7 +655,7 @@ index 5eca601..1303247 100644
                      }
                  }
              }
-@@ -3895,7 +4097,7 @@ namespace plume {
+@@ -3895,7 +4098,7 @@ namespace plume {
          // TODO: Support Raytracing.
          // capabilities.raytracing = mtl->supportsRaytracing();
          capabilities.maxTextureSize = mtl->supportsFamily(MTL::GPUFamilyApple3) ? 16384 : 8192;
@@ -663,7 +664,7 @@ index 5eca601..1303247 100644
          capabilities.resolveRegion = true;
          capabilities.resolveModes = false;
          capabilities.scalarBlockLayout = true;
-@@ -3905,7 +4107,6 @@ namespace plume {
+@@ -3905,7 +4108,6 @@ namespace plume {
          capabilities.uma = mtl->hasUnifiedMemory();
          capabilities.gpuUploadHeap = capabilities.uma;
          capabilities.queryPools = timestampCounterSet != nullptr;
@@ -671,7 +672,7 @@ index 5eca601..1303247 100644
          capabilities.samplerMirrorClampToEdge = true;
  
  #if PLUME_IOS
-@@ -4019,6 +4220,10 @@ namespace plume {
+@@ -4019,6 +4221,10 @@ namespace plume {
          return std::make_unique<MetalFramebuffer>(this, desc);
      }
  

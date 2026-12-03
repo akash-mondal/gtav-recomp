@@ -415,7 +415,7 @@ extern bool g_colorInputAttachments;  // plume-gtav.patch
 extern std::atomic<uint32_t> g_statRenderPasses;   // plume-gtav.patch
 #ifdef __APPLE__
 extern std::atomic<uint32_t> g_refusedTextureViews;  // plume-gtav.patch (Metal)
-extern std::atomic<uint32_t> g_failedRenderPipelines;  // plume-gtav.patch (Metal)
+extern thread_local uint32_t g_failedRenderPipelines;  // plume-gtav.patch (Metal, this thread's)
 #endif
 }
 
@@ -789,6 +789,25 @@ extern "C" __declspec(dllimport) void* __stdcall GetCurrentThread();
 extern "C" __declspec(dllimport) int __stdcall SetThreadPriority(void* thread, int priority);
 #endif
 
+// A pixel shader that writes SV_Depth (an output decorated BuiltIn FragDepth; decorations come
+// before the first function).
+bool SpirvWritesDepth(const uint8_t* data, size_t size) {
+  const size_t n = size / 4;
+  auto w = [&](size_t i) {
+    uint32_t v;
+    std::memcpy(&v, data + 4 * i, 4);
+    return v;
+  };
+  for (size_t i = 5; i < n;) {
+    const uint32_t count = w(i) >> 16, op = w(i) & 0xFFFF;
+    if (count == 0 || i + count > n || op == 54) break;                               // OpFunction
+    if (op == 71 && count >= 4 && w(i + 2) == 11 && w(i + 3) == 22) return true;      // OpDecorate BuiltIn FragDepth
+    if (op == 72 && count >= 5 && w(i + 3) == 11 && w(i + 4) == 22) return true;      // OpMemberDecorate
+    i += count;
+  }
+  return false;
+}
+
 class SpirvPreload {
  public:
   void Start(const std::string& dir, RenderDevice* device) {
@@ -850,10 +869,12 @@ class SpirvPreload {
                 }
               }
               if (name.empty()) break;
+              const bool writes_depth = SpirvWritesDepth(data.data(), data.size());
               auto shader = CreateShader(device, data.data(), data.size(), "main");
               {
                 std::lock_guard lock(mutex_);
                 creating_.erase(name);
+                if (writes_depth) depth_writers_.insert(name);
                 modules_[name] = std::move(shader);
               }
               cv_.notify_all();
@@ -869,12 +890,15 @@ class SpirvPreload {
   }
 
   // A module created ahead of use (1), or the file's bytes to create it now (2), else 0.
-  int TakeShader(const std::string& name, std::unique_ptr<RenderShader>* shader, std::vector<uint8_t>* data) {
+  // 1: *shader is the module made ahead (*writes_depth from its SPIR-V), 2: *data is the file.
+  int TakeShader(const std::string& name, std::unique_ptr<RenderShader>* shader, std::vector<uint8_t>* data,
+                 bool* writes_depth) {
     std::unique_lock lock(mutex_);
     cv_.wait(lock, [&] { return creating_.count(name) == 0; });
     if (auto it = modules_.find(name); it != modules_.end()) {
       *shader = std::move(it->second);
       modules_.erase(it);
+      *writes_depth = depth_writers_.count(name) != 0;
       return 1;
     }
     auto it = files_.find(name);
@@ -922,6 +946,7 @@ class SpirvPreload {
   std::vector<std::string> pending_;         // .spv files the workers have not created yet
   std::unordered_set<std::string> creating_;
   std::unordered_map<std::string, std::unique_ptr<RenderShader>> modules_;
+  std::unordered_set<std::string> depth_writers_;  // modules_ whose shader writes depth
   std::condition_variable cv_;
   std::atomic<bool> done_{false};
 };
@@ -1529,8 +1554,13 @@ class PipelineWarmer {
       std::fseek(f, 0, SEEK_END);
       std::vector<uint8_t> data(size_t(std::max(0L, std::ftell(f))));
       std::fseek(f, 0, SEEK_SET);
-      if (!data.empty() && std::fread(data.data(), 1, data.size(), f) == data.size())
+      if (!data.empty() && std::fread(data.data(), 1, data.size(), f) == data.size()) {
         shader = CreateShader(device_, data.data(), data.size(), "main");
+        if (pixel && SpirvWritesDepth(data.data(), data.size())) {
+          std::lock_guard lock(shader_mutex_);
+          depth_writers_.insert(hash);
+        }
+      }
       std::fclose(f);
     }
     std::lock_guard lock(shader_mutex_);
@@ -1594,7 +1624,13 @@ class PipelineWarmer {
       std::unique_ptr<RenderPipeline> pipeline;
       const RenderShader* vs = LoadShader(rec->vs, false);
       const RenderShader* ps = LoadShader(rec->ps, true);
-      if (io.ok && vs && (ps || !rec->ps) && (!has_gs || gs_)) {
+      // Saved before DepthScratch: Metal refuses it, and its draws now bind a scratch depth.
+      bool stale = false;
+      if (g_metal && desc.depthTargetFormat == RenderFormat::UNKNOWN && rec->ps) {
+        std::lock_guard lock(shader_mutex_);
+        stale = depth_writers_.count(rec->ps) != 0;
+      }
+      if (io.ok && vs && (ps || !rec->ps) && (!has_gs || gs_) && !stale) {
         desc.pipelineLayout = layout_;
         desc.vertexShader = vs;
         desc.pixelShader = ps;
@@ -1652,6 +1688,7 @@ class PipelineWarmer {
   std::unordered_map<uint64_t, std::shared_ptr<Record>> records_;  // warmed, not yet taken
   std::deque<std::shared_ptr<Record>> queue_;
   std::mutex shader_mutex_, names_mutex_;
+  std::unordered_set<uint64_t> depth_writers_;  // pixel shaders that write depth (shader_mutex_)
   std::unordered_map<std::string, std::unique_ptr<RenderShader>> shaders_;
   std::set<std::string> names_;
   std::atomic<int> workers_{0};
@@ -3758,6 +3795,27 @@ struct Backend::Impl {
   }
 
   std::unordered_set<uint64_t> indirect_fetch_shaders;
+  std::unordered_set<uint64_t> depth_writers;  // pixel shaders that write SV_Depth
+
+  // Metal refuses a pipeline whose pixel shader writes depth without a depth attachment (Vulkan
+  // drops the write): such a draw into colour targets alone gets a scratch depth target the size
+  // of its first colour target, with depth and stencil off (ps 6A5D4899's mask went missing).
+  std::unordered_map<uint64_t, RenderTarget> depth_scratch;
+  RenderTarget* DepthScratch(const RenderTarget* c) {
+    const uint32_t tw = Sz(c->width, c->scale), th = Sz(c->height, c->scale);
+    auto& t = depth_scratch[uint64_t(tw) | uint64_t(th) << 24 | uint64_t(c->msaa) << 48];
+    if (!t.texture) {
+      t.format = kDepthFormat;
+      t.width = c->width;
+      t.height = c->height;
+      t.scale = c->scale;
+      t.msaa = c->msaa;
+      t.depth = true;
+      t.texture = device->createTexture(RenderTextureDesc::DepthTarget(tw, th, t.format, RenderMultisampling(SampleCount(c->msaa))));
+      REXLOG_INFO("[metal] scratch depth {}x{} for pixel shaders that write depth into colour targets alone", tw, th);
+    }
+    return &t;
+  }
 
   // ps_D258EBE32001470C_tiles2.spv replaces the game's tile classification while
   // --gtav_native_tile_penumbra_all is on (switchable live from the menu: shader and pipeline keys
@@ -3805,7 +3863,8 @@ struct Backend::Impl {
     std::unique_ptr<RenderShader> shader;
     std::vector<uint8_t> data;
     std::unique_ptr<RenderShader> ready;
-    if (int got = g_spirv_preload.TakeShader(name, &ready, &data); got == 1) {
+    bool writes_depth = false;
+    if (int got = g_spirv_preload.TakeShader(name, &ready, &data, &writes_depth); got == 1) {
       shader = std::move(ready);
     } else if (got == 2) {
       shader = CreateShader(device, data.data(), data.size(), "main");
@@ -3830,6 +3889,7 @@ struct Backend::Impl {
         std::fclose(f);
       }
     }
+    if (pixel && shader && (writes_depth || SpirvWritesDepth(data.data(), data.size()))) depth_writers.insert(hash);
     // vs_<hash>.indirect (written by the shader census): the shader fetches vertices by a computed
     // index and needs the raw streams (Draw fills its vfetchIndirect records).
     if (!pixel && shader) {
@@ -5652,6 +5712,7 @@ struct Backend::Impl {
     RenderTarget* color[4] = {};
     RenderTarget* depth = nullptr;
     uint32_t count = ActiveTargets(r, std::min(height, kMaxTargetRows), color, &depth, (dc & 3) != 0);
+    if (g_metal && !depth && count && depth_writers.count(d.ps_hash)) depth = DepthScratch(color[0]);
     // Frame dumps: the depth and stencil the sun's tiled lighting tests against, before its first draw.
     if (dumping && d.vs_hash == 0xE43FC991314379AEull && !stencil_snapped && depth) {
       stencil_snapped = true;
