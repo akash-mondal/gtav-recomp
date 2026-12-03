@@ -5570,12 +5570,15 @@ struct Backend::Impl {
     uint32_t bytes;
     bool inline_indices;  // CPU-written per draw (in the packet)
   };
+  // A draw's index in its frame (draws are recorded from f.draws in place): the draw guard's key.
+  static uint32_t DrawIndex(const FramePacket& f, const DrawCommand& d) { return uint32_t(&d - f.draws.data()); }
+
   static IndexSource IndexData(const FramePacket& f, const DrawCommand& d, bool* guarded = nullptr) {
     thread_local std::vector<uint8_t> scratch;  // (the draw guard's copy, per recording thread)
     if (guarded) *guarded = false;
     return {d.inline_index_size ? f.At(d.inline_indices)
             : d.snap_index_size ? f.At(d.snap_index)
-            : d.index_address   ? draw_guard::View(d.index_address, d.index_size, f.index, scratch, guarded)
+            : d.index_address   ? draw_guard::View(d.index_address, d.index_size, f.index, DrawIndex(f, d), scratch, guarded)
                                 : nullptr,
             d.inline_index_size ? d.inline_index_size : d.snap_index_size ? d.snap_index_size : d.index_size,
             d.inline_index_size != 0 || d.snap_index_size != 0};
@@ -6805,7 +6808,7 @@ struct Backend::Impl {
       const uint8_t* guest = (inline_data ? f.At(d.inline_vertices)
                               : snapped   ? f.At(d.snap_stream[s])
                                           : draw_guard::View(sb.address + sb.offset, sb.size - sb.offset, f.index,
-                                                             rc.guard_scratch[s], &guarded)) +
+                                                             DrawIndex(f, d), rc.guard_scratch[s], &guarded)) +
                              size_t(rect_skip) * stride;
       StreamJob job;
       job.guest = guest, job.stride = stride, job.host_stride = host_stride, job.vertices = vertices;
@@ -6902,7 +6905,8 @@ struct Backend::Impl {
           // where the game streamed in place under unrecorded frames (12-03, first drive through).
           std::memcpy(a.cpu,
                       inline_data ? f.At(d.inline_vertices)
-                                  : draw_guard::View(sb.address + sb.offset, bytes, f.index, rc.guard_scratch[e.stream]),
+                                  : draw_guard::View(sb.address + sb.offset, bytes, f.index, DrawIndex(f, d),
+                                                     rc.guard_scratch[e.stream]),
                       bytes);
           // A fence copy (the game passed the fence after this draw before it was recorded and may
           // be writing the memory again): its bytes, from vertex snap_first, are what the draw read.

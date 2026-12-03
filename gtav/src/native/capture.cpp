@@ -134,8 +134,11 @@ REXCVAR_DEFINE_BOOL(gtav_native_fence_wait_draw, false, "GTAV",
                     "recorded, not its whole frame (the command processor then reaches the fences of the frame "
                     "still being built and copies ~3x more draw data: no gain measured, Mac swapping)");
 REXCVAR_DEFINE_BOOL(gtav_native_fence_copy, true, "GTAV",
-                    "Copy a draw's vertex and index data when the GPU fence after it is reached before the "
-                    "frame was recorded (the game may reuse that memory from then on)");
+                    "Keep a draw's vertex and index data when the GPU fence after it is reached before the "
+                    "frame was recorded (the game may reuse that memory from then on): through the draw guard "
+                    "when it is on, else copied");
+REXCVAR_DEFINE_BOOL(gtav_native_fence_copy_with_guard, false, "GTAV",
+                    "Copy fenced draws' data even with the draw guard on (as before 12-03; A/B comparisons)");
 REXCVAR_DEFINE_BOOL(gtav_native_check_draw_data, false, "GTAV",
                     "Hash every draw's vertex and index data at capture and again at record time, and log how "
                     "many draws the game rewrote in between (diagnostic; costs ~40% of both threads)");
@@ -652,6 +655,16 @@ static void FenceReached(uint32_t value) {
   copy:
     // Inline draws own their geometry. Their fences still protect textures.
     if (p.is_inline) {
+      g_pending_copies.pop_front();
+      continue;
+    }
+    // The draw guard keeps the bytes instead, by the page and only when the game does write them
+    // again: no copy of every fenced draw (3-5 MB a frame in the open world, 96-256 MB held on the
+    // iPhone at worst), and no copy cut short (the one-frame sun loss of 12-03).
+    if (draw_guard::Enabled() && !REXCVAR_GET(gtav_native_fence_copy_with_guard)) {
+      for (const auto& sb : p.streams)
+        if (sb.address && sb.size) draw_guard::Fenced(sb.address, sb.size, p.frame, p.draw);
+      if (p.indexed && p.index_address) draw_guard::Fenced(p.index_address, p.index_size, p.frame, p.draw);
       g_pending_copies.pop_front();
       continue;
     }

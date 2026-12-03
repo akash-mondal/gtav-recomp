@@ -46,15 +46,23 @@ bool g_ready = false;
 // Per page: the last two frames that read it (frame + 1; 0: none), written by the game's render
 // thread only. Read by OnWrite on whichever game thread faults.
 std::unique_ptr<std::atomic<uint64_t>[]> g_last, g_prev;
-std::unique_ptr<std::atomic<uint64_t>[]> g_armed;  // bit per page: write-protected by Use
+std::unique_ptr<std::atomic<uint64_t>[]> g_armed;  // bit per page: write-protected by Use or Fenced
+// Per page: the latest draw of the frame being built whose GPU fence was reached and that reads
+// it, as (frame + 1) << 24 | (draw + 1), written by the command processor (Fenced).
+std::unique_ptr<std::atomic<uint64_t>[]> g_fenced;
 std::unique_ptr<std::atomic<uint8_t>[]> g_saved;   // per page: slots holding it
 std::unique_ptr<uint32_t[]> g_head;                 // per page: newest slot, kNone (under g_lock)
 std::atomic<uint64_t> g_building{0};                // frame the game is building
 std::atomic<uint64_t> g_floor{0};                   // frames below are recorded
+// Of the frame being built: how many of its draws had their fence reached, (frame + 1) << 24 | count.
+std::atomic<uint64_t> g_fence_count{0};
+constexpr uint32_t kDrawBits = 24;
+constexpr uint64_t kDrawMask = (uint64_t(1) << kDrawBits) - 1;
 
 struct Slot {
   uint32_t page = 0, next = kNone;
-  uint64_t frame = 0;  // saved while this frame was being built
+  uint64_t frame = 0;   // saved while this frame was being built
+  uint32_t fenced = 0;  // ...after the fences of its first `fenced` draws: those read these bytes too
   bool used = false;
 };
 std::unique_ptr<Slot[]> g_slots;
@@ -88,17 +96,27 @@ std::pair<uint32_t, uint32_t> OnWrite(void*, uint32_t physical, uint32_t length,
     // The latest frame before the one being built that read the page.
     const uint64_t l = g_last[p].load(std::memory_order_acquire), v = g_prev[p].load(std::memory_order_acquire);
     const uint64_t older = l && l - 1 < building ? l : v;
-    if (!older || older - 1 < floor || floor >= building) continue;  // recorded already
+    const bool for_older = older && older - 1 >= floor && floor < building;
+    // A draw of the frame being built that the GPU is done with (its fence was reached): the game
+    // may reuse its memory from then on, and the draws after it read the new bytes.
+    const uint64_t fenced = g_fenced[p].load(std::memory_order_acquire);
+    const uint32_t fenced_draws = uint32_t(fenced & kDrawMask);
+    const bool for_fenced = fenced_draws && (fenced >> kDrawBits) == building + 1;
+    if (!for_older && !for_fenced) continue;  // recorded already, or a fill before the GPU got there
     SpinLock lock;
-    bool have = false;
-    for (uint32_t s = g_head[p]; s != kNone; s = g_slots[s].next) have = have || g_slots[s].frame == building;
-    if (have) continue;  // saved earlier while this frame was built: those are the older bytes
+    bool have_older = false, have_fenced = false;  // saved earlier while this frame was built
+    for (uint32_t s = g_head[p]; s != kNone; s = g_slots[s].next)
+      if (g_slots[s].frame == building) have_older = true, have_fenced = have_fenced || g_slots[s].fenced >= fenced_draws;
+    if (!(for_older && !have_older) && !(for_fenced && !have_fenced)) continue;  // those are the older bytes
     if (!g_free_count) {
       g_drops.fetch_add(1, std::memory_order_relaxed);
       continue;
     }
+    const uint64_t count = g_fence_count.load(std::memory_order_acquire);
+    uint32_t covered = (count >> kDrawBits) == building + 1 ? uint32_t(count & kDrawMask) : 0;
+    if (for_fenced) covered = std::max(covered, fenced_draws);
     const uint32_t s = g_free[--g_free_count];
-    g_slots[s] = {p, g_head[p], building, true};
+    g_slots[s] = {p, g_head[p], building, covered, true};
     std::memcpy(g_data.get() + size_t(s) * kPageSize, base + (size_t(p) << kPageShift), kPageSize);
     g_head[p] = s;
     g_saved[p].fetch_add(1, std::memory_order_release);
@@ -114,11 +132,13 @@ void Init() {
   g_last = std::make_unique<std::atomic<uint64_t>[]>(kPages);
   g_prev = std::make_unique<std::atomic<uint64_t>[]>(kPages);
   g_saved = std::make_unique<std::atomic<uint8_t>[]>(kPages);
+  g_fenced = std::make_unique<std::atomic<uint64_t>[]>(kPages);
   g_head = std::make_unique<uint32_t[]>(kPages);
   for (uint32_t p = 0; p < kPages; p++) {
     g_last[p].store(0, std::memory_order_relaxed);
     g_prev[p].store(0, std::memory_order_relaxed);
     g_saved[p].store(0, std::memory_order_relaxed);
+    g_fenced[p].store(0, std::memory_order_relaxed);
     g_head[p] = kNone;
   }
   g_armed = std::make_unique<std::atomic<uint64_t>[]>(kPages / 64);
@@ -145,11 +165,9 @@ void BeginFrame(uint64_t frame) {
   if (g_ready) g_building.store(frame, std::memory_order_release);
 }
 
-void Use(uint32_t physical, uint32_t size, uint64_t frame) {
-  if (!g_ready || !size || physical >= kPhysicalSize) return;
-  const uint32_t first = std::max(physical >> kPageShift, kFirstPage);
-  const uint32_t last = uint32_t(std::min<uint64_t>((uint64_t(physical) + size - 1) >> kPageShift, kPages - 1));
-  const uint64_t tag = frame + 1;
+// Write-protects the pages [first, last] not armed yet; `mark` runs for each page first.
+template <typename Mark>
+void Arm(uint32_t first, uint32_t last, Mark mark) {
   uint32_t run = kNone;
   auto arm = [&](uint32_t end) {  // pages [run, end)
     REX_KERNEL_MEMORY()->EnablePhysicalMemoryAccessCallbacks(run << kPageShift, (end - run) << kPageShift, true, false);
@@ -157,11 +175,7 @@ void Use(uint32_t physical, uint32_t size, uint64_t frame) {
     run = kNone;
   };
   for (uint32_t p = first; p <= last; p++) {
-    const uint64_t l = g_last[p].load(std::memory_order_relaxed);
-    if (l != tag) {
-      if (l < tag) g_prev[p].store(l, std::memory_order_release);
-      g_last[p].store(tag, std::memory_order_release);
-    }
+    mark(p);
     const uint64_t bit = uint64_t(1) << (p & 63);
     if (g_armed[p >> 6].load(std::memory_order_acquire) & bit) {
       if (run != kNone) arm(p);
@@ -174,16 +188,47 @@ void Use(uint32_t physical, uint32_t size, uint64_t frame) {
   if (run != kNone) arm(last + 1);
 }
 
+void Use(uint32_t physical, uint32_t size, uint64_t frame) {
+  if (!g_ready || !size || physical >= kPhysicalSize) return;
+  const uint32_t first = std::max(physical >> kPageShift, kFirstPage);
+  const uint32_t last = uint32_t(std::min<uint64_t>((uint64_t(physical) + size - 1) >> kPageShift, kPages - 1));
+  const uint64_t tag = frame + 1;
+  Arm(first, last, [&](uint32_t p) {
+    const uint64_t l = g_last[p].load(std::memory_order_relaxed);
+    if (l != tag) {
+      if (l < tag) g_prev[p].store(l, std::memory_order_release);
+      g_last[p].store(tag, std::memory_order_release);
+    }
+  });
+}
+
+void Fenced(uint32_t physical, uint32_t size, uint64_t frame, uint32_t draw) {
+  if (!g_ready || !size || physical >= kPhysicalSize || draw >= kDrawMask) return;
+  if (frame != g_building.load(std::memory_order_acquire)) return;  // finished frames: Use covers them
+  const uint32_t first = std::max(physical >> kPageShift, kFirstPage);
+  const uint32_t last = uint32_t(std::min<uint64_t>((uint64_t(physical) + size - 1) >> kPageShift, kPages - 1));
+  const uint64_t tag = (frame + 1) << kDrawBits | (draw + 1);
+  Arm(first, last, [&](uint32_t p) {
+    uint64_t seen = g_fenced[p].load(std::memory_order_relaxed);
+    while (seen < tag && !g_fenced[p].compare_exchange_weak(seen, tag, std::memory_order_acq_rel)) {
+    }
+  });
+  uint64_t seen = g_fence_count.load(std::memory_order_relaxed);
+  while (seen < tag && !g_fence_count.compare_exchange_weak(seen, tag, std::memory_order_acq_rel)) {
+  }
+}
+
 void Recorded(uint64_t frame) {
   if (!g_ready) return;
   const uint64_t floor = frame + 1;
   g_floor.store(floor, std::memory_order_release);
   if (!g_held.load(std::memory_order_acquire)) return;
   SpinLock lock;
-  // A page saved while frame W was built serves frames below W: once those are recorded it goes.
+  // A page saved while frame W was built serves frames below W, and W's fenced draws: once those
+  // are recorded it goes.
   for (uint32_t s = 0; s < kSlots; s++) {
     Slot& slot = g_slots[s];
-    if (!slot.used || slot.frame > floor) continue;
+    if (!slot.used || slot.frame > floor || (slot.frame == floor && slot.fenced)) continue;
     uint32_t* link = &g_head[slot.page];
     while (*link != s) link = &g_slots[*link].next;
     *link = slot.next;
@@ -194,7 +239,8 @@ void Recorded(uint64_t frame) {
   }
 }
 
-const uint8_t* View(uint32_t physical, uint32_t size, uint64_t frame, std::vector<uint8_t>& scratch, bool* copied) {
+const uint8_t* View(uint32_t physical, uint32_t size, uint64_t frame, uint32_t draw, std::vector<uint8_t>& scratch,
+                    bool* copied) {
   const uint8_t* live = REX_KERNEL_MEMORY()->TranslatePhysical(physical);
   if (copied) *copied = false;
   if (!live || !g_ready || !size || !g_held.load(std::memory_order_acquire) || physical >= kPhysicalSize) return live;
@@ -209,10 +255,15 @@ const uint8_t* View(uint32_t physical, uint32_t size, uint64_t frame, std::vecto
   {
     SpinLock lock;
     for (uint32_t p = first; p <= last; p++) {
-      // The oldest page saved after this frame was built: the bytes as this frame left them.
+      // The oldest page saved after this draw was done with (a later frame was being built, or
+      // this one past the draw's fence): the bytes as the draw left them.
       uint32_t best = kNone;
-      for (uint32_t s = g_head[p]; s != kNone; s = g_slots[s].next)
-        if (g_slots[s].frame > frame && (best == kNone || g_slots[s].frame < g_slots[best].frame)) best = s;
+      auto later = [](const Slot& a, const Slot& b) { return a.frame != b.frame ? a.frame > b.frame : a.fenced > b.fenced; };
+      for (uint32_t s = g_head[p]; s != kNone; s = g_slots[s].next) {
+        const Slot& slot = g_slots[s];
+        if ((slot.frame > frame || (slot.frame == frame && draw < slot.fenced)) && (best == kNone || later(g_slots[best], slot)))
+          best = s;
+      }
       if (best == kNone) continue;
       const uint64_t page_start = uint64_t(p) << kPageShift;
       const uint64_t lo = std::max<uint64_t>(page_start, physical);

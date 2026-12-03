@@ -28,15 +28,23 @@ bool Enabled();
 // being built).
 void Use(uint32_t physical, uint32_t size, uint64_t frame);
 
+// Command processor, when it reaches the GPU fence after draw `draw` (its index in the frame) of
+// `frame`: the game may reuse [physical, physical + size) from now on. For the frame still being
+// built only (the later frames' writes are covered by Use): its pages are saved at the next write,
+// for this draw and the earlier ones, while its later draws read the new bytes. Before the fence
+// a write is the game filling the buffer, which the draw must read (the real GPU runs behind).
+void Fenced(uint32_t physical, uint32_t size, uint64_t frame, uint32_t draw);
+
 // Game thread, at each swap: `frame` is the frame now being built.
 void BeginFrame(uint64_t frame);
 
 // Render thread: frames up to `frame` are recorded (their saved pages can go).
 void Recorded(uint64_t frame);
 
-// [physical, physical + size) as a draw of `frame` must read it: the live bytes, or a copy in
-// `scratch` with the pages saved for it laid over (*copied set). Null for an unmapped address.
-const uint8_t* View(uint32_t physical, uint32_t size, uint64_t frame, std::vector<uint8_t>& scratch,
+// [physical, physical + size) as draw `draw` (its index) of `frame` must read it: the live bytes,
+// or a copy in `scratch` with the pages saved for it laid over (*copied set). Null for an
+// unmapped address.
+const uint8_t* View(uint32_t physical, uint32_t size, uint64_t frame, uint32_t draw, std::vector<uint8_t>& scratch,
                     bool* copied = nullptr);
 
 // Counters since the last call (the renderer's 10 s log line).
