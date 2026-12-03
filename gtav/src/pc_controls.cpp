@@ -24,6 +24,7 @@
 #include <rex/system/xmemory.h>
 
 #include "native/safe_read.h"
+#include "native/touch_controls.h"
 #ifdef _WIN32
 #include <windows.h>
 #endif
@@ -530,6 +531,11 @@ REX_HOOK_RAW(sub_82CE9CA8) {
             Call(ctx, base, At(base, kSetClockTime), {hour, minute, 0});
             Call(ctx, base, At(base, kPauseClock), {1});
             REXLOG_INFO("[controls] debug clock: {:02}:{:02}", hour, minute);
+          }
+          if (cmd == "pad") {  // "pad <hex XInput buttons> [ms]": held through the touch device (0x10 Start)
+            gtav::native::touch::DebugPress(uint16_t(std::strtoul(arg.c_str(), nullptr, 16)),
+                                            rest.empty() ? 200 : std::atoi(rest.c_str()));
+            REXLOG_INFO("[controls] debug pad {}", arg);
           }
           if (cmd == "look") {
             g_look[0] = std::strtof(arg.c_str(), nullptr) / 30.0f;

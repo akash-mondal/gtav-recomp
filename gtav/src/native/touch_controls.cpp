@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <mutex>
@@ -183,6 +184,13 @@ int16_t Axis(float v) {
   return int16_t(std::lround(v * 32767.0f));
 }
 
+// Debug command "pad <hex buttons> <ms>" (pc_controls.cpp): buttons held through this device.
+std::atomic<uint32_t> g_debug_buttons{0};
+std::atomic<int64_t> g_debug_until{0};
+int64_t NowMs() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 void Fill(X_INPUT_GAMEPAD* pad) {
   float h = g_h.load();
   if (menu::IsOpen()) {
@@ -208,6 +216,7 @@ void Fill(X_INPUT_GAMEPAD* pad) {
       else rx = dx, ry = dy;
     }
   }
+  if (NowMs() < g_debug_until.load()) buttons |= uint16_t(g_debug_buttons.load());
   pad->buttons = buttons;
   pad->left_trigger = lt;
   pad->right_trigger = rt;
@@ -273,6 +282,12 @@ class TouchDriver final : public InputDriver {
 };
 
 }  // namespace
+
+void DebugPress(uint16_t buttons, int ms) {
+  g_debug_buttons = buttons;
+  g_debug_until = NowMs() + ms;
+  g_packet.fetch_add(1);
+}
 
 std::unique_ptr<rex::input::InputDriver> CreateDriver() { return std::make_unique<TouchDriver>(); }
 

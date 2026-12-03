@@ -22,6 +22,9 @@ bool Visible();
 // while the settings menu is open); 0 while the overlay is hidden.
 float MenuButtonBottom(float h);
 
+// Debug command "pad <hex buttons> <ms>": hold these XInput buttons for ms (needs the overlay on).
+void DebugPress(uint16_t buttons, int ms);
+
 // Draws the controls into the overlay (swap chain size w x h pixels).
 void Draw(ImDrawList* list, float w, float h);
 

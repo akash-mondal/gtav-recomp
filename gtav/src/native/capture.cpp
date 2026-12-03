@@ -95,7 +95,12 @@ REXCVAR_DEFINE_INT32(gtav_native_fence_lag, 0, "GTAV",
 // one-frame exploded geometry, black ground and sky (ow2: ~5 per 1000 frames, 2 in 21000 with the
 // wait, same fps). Android's renderer runs behind the same way (record ~25 ms a frame). Linux
 // keeps the copies.
-#if defined(__APPLE__) || defined(__ANDROID__)
+// Not on the iPhone (12-03): its slower recording kept the command processor at the fences ~30 ms a
+// frame, and opening the pause menu then crashed in the game's Scaleform code (a half-built menu
+// object, 12-02 and 12-03) or spun forever. The draw guard keeps the fenced draws' data there.
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+#define GTAV_FENCE_WAIT_DEFAULT false
+#elif defined(__APPLE__) || defined(__ANDROID__)
 #define GTAV_FENCE_WAIT_DEFAULT true
 #else
 #define GTAV_FENCE_WAIT_DEFAULT false
