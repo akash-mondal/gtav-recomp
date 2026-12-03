@@ -1404,6 +1404,11 @@ void PublishQueryResult(uint32_t query, uint32_t serial, uint64_t samples) {
   auto it = g_queries.find(query);
   if (it == g_queries.end() || serial < it->second.done) return;
   it->second.done = serial;
+  // GTAV_QUERY_TRANSITIONS=1 (diagnostic): results that turn zero or non-zero, with the frame.
+  static const bool log_t = std::getenv("GTAV_QUERY_TRANSITIONS") != nullptr;
+  if (log_t && (it->second.samples == 0) != (samples == 0))
+    REXLOG_INFO("[native] query {:08X} #{} -> {} samples (was {}), guest frame {}", query, serial, samples,
+                it->second.samples, g_frame.load(std::memory_order_relaxed));
   it->second.samples = uint32_t(std::min<uint64_t>(samples, UINT32_MAX));
   // GTAV_QUERY_LOG=1 (diagnostic): every 30th result; GTAV_QUERY_FORCE=N: report N samples.
   static const bool log_q = std::getenv("GTAV_QUERY_LOG") != nullptr;

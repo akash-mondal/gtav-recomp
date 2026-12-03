@@ -5866,6 +5866,14 @@ struct Backend::Impl {
       stencil_snapped = true;
       StencilSnapshot(list, depth, 0x5050);
     }
+    // GTAV_SNAP_VS=<vs hash> (diagnostic): depth/stencil and colour before the first draw with it.
+    static const uint64_t snap_vs = [] { const char* e = std::getenv("GTAV_SNAP_VS"); return e ? std::strtoull(e, nullptr, 16) : 0ull; }();
+    static const uint32_t snap_pitch = [] { const char* e = std::getenv("GTAV_SNAP_PITCH"); return e ? uint32_t(std::atoi(e)) : 0u; }();
+    if (dumping && snap_vs && d.vs_hash == snap_vs && !vs_snapped && (!snap_pitch || regs::Surface(r).pitch == snap_pitch)) {
+      vs_snapped = true;
+      if (depth) StencilSnapshot(list, depth, 0x5252);
+      if (count) DumpTarget(list, color[0], 0x53);
+    }
     // (and at the first of GTA's depth-restore strips, vs 5A4385B7, after the shadow maps)
     if (dumping && d.vs_hash == 0x5A4385B7FE6CD154ull && !strip_snapped && depth && depth->width == 1280) {
       strip_snapped = true;
@@ -7195,7 +7203,7 @@ struct Backend::Impl {
 
   // Frame dumps: the depth target's depth and stencil packed as WriteDepthPack does (stencil in
   // blue), dumped as 0xCCCC0000 | index (the stencil a stencil-tested pass is about to read).
-  bool stencil_snapped = false, strip_snapped = false;  // this frame's (StencilSnapshot in DrawFront)
+  bool stencil_snapped = false, strip_snapped = false, vs_snapped = false;  // this frame's (StencilSnapshot in DrawFront)
   std::unique_ptr<RenderTexture> stencil_snap;
   std::unique_ptr<RenderFramebuffer> stencil_snap_fb;
   uint32_t stencil_snap_descriptor = 0, stencil_snap_w = 0, stencil_snap_h = 0;
@@ -7243,7 +7251,11 @@ struct Backend::Impl {
     uint64_t gpu = 0, size = 0, serial = 0;
     uint32_t endian = ~0u;  // the swap it was written with
   };
-  std::unordered_map<uint32_t, MemoryImage> memory_images;
+  // One per frame in flight: frame N+1's compute rewrote the buffer while frame N's sun pass was
+  // still reading its tile records on the GPU (nothing orders the two command buffers on it), and
+  // that frame's near cascade came out fully shadowed with a 16-px tile staircase (the sun
+  // "flickering off" for a frame, mostly on the iPhone).
+  std::unordered_map<uint32_t, std::array<MemoryImage, Backend::kFramesInFlight>> memory_images;
 
   // Resolves written tiled and fetched through a linear fetch constant (GTA V's ocean simulation
   // resolves its height field tiled, then reads that memory linearly and computes the tiled
@@ -7379,7 +7391,7 @@ struct Backend::Impl {
     GuestLayout g;
     if (!GuestLayoutOf(r, &g)) return 0;
     if (endian >= 0) g.endian = uint32_t(endian) & 3;
-    auto& m = memory_images[address];
+    auto& m = memory_images[address][slot];
     if (m.buffer && m.serial == r.serial && m.size >= g.size && m.endian == g.endian) return m.gpu;
     m.endian = g.endian;
     if (!m.buffer || m.size < g.size) {
@@ -8297,7 +8309,7 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
     consts(n.ps_consts, n.ps_use);
   };
   size_t next_draw = 0;  // index in f.commands of the first kDraw after the current command
-  s.stencil_snapped = s.strip_snapped = false;
+  s.stencil_snapped = s.strip_snapped = s.vs_snapped = false;
   s.MarkCubeSkips(f);
   // MetalFX anti-aliasing: this frame's jitter (Halton 2,3 over 8 frames) and the resolve it runs at,
   // the frame's last colour resolve of a 1280x720 16_16_16_16 copy (the HDR scene the
