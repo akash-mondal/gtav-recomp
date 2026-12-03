@@ -26,6 +26,7 @@
 #ifdef __APPLE__
 #include <TargetConditionals.h>
 
+#include <cstdlib>
 #include <regex>
 #include <sstream>
 
@@ -77,12 +78,42 @@ std::string PadDescriptorSets(const std::string& source) {
   return result.str();
 }
 
+// The Xenos clamps of rsq/rcp results to +-FLT_MAX (XenosRecomp: clamp(rsqrt(abs(x)), FLT_MIN,
+// FLT_MAX)) rely on infinities: rsq(0) clamps to FLT_MAX, which times 0 is 0. Under Metal's fast
+// math (no infinities assumed) the clamp is dropped and the products reordered: NaN. The minimap's
+// edge filter (ps BDD15BDA) then sampled at NaN wherever the map was flat: only road outlines were
+// drawn, the map see-through (12-03). Shaders with such a clamp are compiled with IEEE math (the
+// math_mode pragma, file scope) and precise::clamp; the others keep fast math.
+std::string PreciseInfClamps(const std::string& source) {
+  static const char* kMax = "3.4028234663852885981170418348452e+38";
+  std::string out;
+  out.reserve(source.size());
+  size_t start = 0;
+  while (start < source.size()) {
+    size_t end = source.find('\n', start);
+    if (end == std::string::npos) end = source.size();
+    std::string line = source.substr(start, end - start);
+    if (line.find(kMax) != std::string::npos)
+      for (size_t at; (at = line.find("fast::clamp(")) != std::string::npos;) line.replace(at, 4, "precise");
+    out += line;
+    if (end < source.size()) out += '\n';
+    start = end + 1;
+  }
+  static const bool fast = std::getenv("GTAV_MSL_FAST") != nullptr;  // (A/B: fast math everywhere)
+  if (!fast && source.find(kMax) != std::string::npos) out.insert(0, "#pragma METAL fp math_mode(safe)\n");
+  return out;
+}
+
 }  // namespace
+
+// Bumped when the translation changes, so that metallibs built by an older one are not used.
+constexpr uint8_t kMslVersion = 2;
 
 uint64_t MetallibKey(const void* spirv, size_t size, const char* entry) {
   uint64_t h = 14695981039346656037ull;  // FNV-1a over the module and its entry point
   for (const uint8_t *p = static_cast<const uint8_t*>(spirv), *e = p + size; p != e; ++p) h = (h ^ *p) * 1099511628211ull;
   for (const char* c = entry; *c; ++c) h = (h ^ uint8_t(*c)) * 1099511628211ull;
+  if (kMslVersion > 1) h = (h ^ kMslVersion) * 1099511628211ull;
   return h;
 }
 
@@ -127,7 +158,7 @@ bool SpirvToMsl(const void* spirv, size_t size, const char* entry, std::string* 
       return false;
     }
     compiler.set_entry_point(entry, model);
-    *msl = PadDescriptorSets(compiler.compile());
+    *msl = PreciseInfClamps(PadDescriptorSets(compiler.compile()));
     *msl_entry = compiler.get_cleansed_entry_point_name(entry, model);
     return true;
   } catch (const std::exception& e) {

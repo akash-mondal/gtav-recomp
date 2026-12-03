@@ -26,8 +26,8 @@ void VSMain(uint id : SV_VertexID, out float4 position : SV_Position, out float2
 //    blacks and shadows, pale colours, a little cool. Measured against an Xbox 360 capture (day and
 //    night, 12-03): black at 14/255, then gamma 1.16, warmer white balance.
 // 2: Auto HDR into an extended linear sRGB swap chain (1.0 = the screen's SDR white). Scale: the
-//    brightest value to use (the screen's EDR headroom, capped). Highlights (the sun, sky, lights,
-//    reflections) are expanded towards it, mid-tones and shadows stay as in SDR. SourceMinusDest.x:
+//    brightest value to use (the screen's EDR headroom, capped). Highlights (the sun, lights, neon,
+//    reflections) are expanded towards it, mid-tones, shadows and lit surfaces stay as in SDR. SourceMinusDest.x:
 //    the frame without its HUD (0: none), whose difference from the frame marks the HUD, which is
 //    kept at SDR white.
 float3 TvLook(float3 c) {
@@ -47,14 +47,17 @@ float4 PSMain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
             float3 d = abs(saturate(c) - saturate(scene));
             hud = saturate(max(d.r, max(d.g, d.b)) * 12.0 - 0.25);
         }
-        float luma = dot(sdr, float3(0.2126, 0.7152, 0.0722));
-        // Gain 1 below the knee, up to the peak at SDR white; smooth (C1) in between.
-        const float kKnee = 0.4;
-        float t = saturate((luma - kKnee) / (1.0 - kKnee));
-        float gain = 1.0 + (max(g_Push.Scale, 1.0) - 1.0) * t * t * t;
+        // By the brightest channel, not luminance: a yellow sun, red tail lights and neon are as
+        // bright as white for this (by luminance, pale pavement went brighter than the sun). Gain 1
+        // up to the knee (55% of SDR white, linear: lit walls, pavement and sky stay as in SDR),
+        // then steeply up to the peak at full brightness. The colour is scaled as a whole: hue and
+        // saturation are kept.
+        float m = max(sdr.r, max(sdr.g, sdr.b));
+        const float kKnee = 0.55;
+        float t = saturate((m - kKnee) / (1.0 - kKnee));
+        t *= t;
+        float gain = 1.0 + (max(g_Push.Scale, 1.0) - 1.0) * t * t;
         float3 hdr = sdr * gain;
-        // The brightest highlights towards white, as a camera or an eye sees them (no neon hues).
-        hdr = lerp(hdr, dot(hdr, float3(0.2126, 0.7152, 0.0722)), 0.25 * t * t);
         return float4(lerp(hdr, sdr, hud), 1.0);
     }
     return float4(c, 1.0);
