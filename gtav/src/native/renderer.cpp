@@ -123,7 +123,7 @@ REXCVAR_DEFINE_INT32(gtav_native_ambient_brightness, 45, "GTAV",
 REXCVAR_DEFINE_BOOL(gtav_native_metalfx, true, "GTAV",
                     "Metal (--gtav_native_api=metal): upscale the picture to the screen with MetalFX's spatial "
                     "scaler instead of a bilinear stretch (up to 2x the rendered size)");
-#if defined(__APPLE__) && TARGET_OS_IPHONE
+#if defined(__APPLE__)
 #define GTAV_WIDESCREEN_DEFAULT true
 #else
 #define GTAV_WIDESCREEN_DEFAULT false
@@ -137,7 +137,12 @@ REXCVAR_DEFINE_BOOL(gtav_native_frame_log, false, "GTAV",
                     "Native renderer: one line per presented frame in logs/frames.csv (frame pacing analysis)");
 REXCVAR_DEFINE_BOOL(gtav_native_hidden, false, "GTAV",
                     "Native renderer: keep every game window hidden (unattended test runs)");
-REXCVAR_DEFINE_STRING(gtav_native_api, "vulkan", "GTAV",
+#ifdef __APPLE__
+#define GTAV_NATIVE_API_DEFAULT "metal"
+#else
+#define GTAV_NATIVE_API_DEFAULT "vulkan"
+#endif
+REXCVAR_DEFINE_STRING(gtav_native_api, GTAV_NATIVE_API_DEFAULT, "GTAV",
                       "Native renderer's graphics API: vulkan, or metal (Apple: Plume's Metal backend in place "
                       "of MoltenVK)");
 REXCVAR_DEFINE_STRING(gtav_native_device, "NVIDIA", "GTAV",
@@ -929,7 +934,10 @@ class Renderer {
                     else menu::ToggleFullscreen();
                   }
                   if ((e->key.scancode == SDL_SCANCODE_RETURN || e->key.scancode == SDL_SCANCODE_KP_ENTER) &&
-                      (e->key.mod & SDL_KMOD_ALT))
+                      (e->key.mod & (SDL_KMOD_ALT | SDL_KMOD_GUI)))
+                    menu::ToggleFullscreen();
+                  // Mac: Ctrl+Cmd+F, the system's own fullscreen shortcut (F11 is Show Desktop there).
+                  if (e->key.scancode == SDL_SCANCODE_F && (e->key.mod & SDL_KMOD_GUI) && (e->key.mod & SDL_KMOD_CTRL))
                     menu::ToggleFullscreen();
                   // Android's Back button arrives as AC_BACK: it opens the settings menu too.
                   // With keyboard+mouse (mnk_mode) Esc belongs to the game as on PC (pause, back) and F1
@@ -1484,7 +1492,7 @@ class Renderer {
       uint32_t present_descriptor = front_descriptor;
       if (g_metal && backend_ok_ && REXCVAR_GET(gtav_native_metalfx) && upscale) {
         float sw = float(w), sh = float(h);
-#if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IPHONE)
+#if defined(__ANDROID__) || defined(__APPLE__)
         const float aspect = ShownAspect();  // the shape it is shown in
         if (sw > sh * aspect) sw = sh * aspect; else sh = sw / aspect;
 #endif
@@ -1495,8 +1503,8 @@ class Renderer {
           list->setScissors(plume::RenderRect(0, 0, int32_t(w), int32_t(h)));
         }
       }
-#if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IPHONE)
-      // Phone screens are not 16:9: keep the game's aspect ratio, with bars on the longer side
+#if defined(__ANDROID__) || defined(__APPLE__)
+      // Screens are not 16:9: keep the game's aspect ratio, with bars on the longer side
       // filled by a blurred copy of the frame (--gtav_native_ambient_bars) or black.
       {
         // (Widescreen: the game's aspect ratio is the screen's, and the picture fills it.)
@@ -1521,7 +1529,7 @@ class Renderer {
 #endif
       const uint32_t mode = sdr ? PresentMode() & ~Backend::kPresentHdr : PresentMode();
       backend_.Blit(list, present_descriptor, target_format, mode, PresentPeak(), hdr_ && !sdr);
-#if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IPHONE)
+#if defined(__ANDROID__) || defined(__APPLE__)
       list->setViewports(plume::RenderViewport(0, 0, float(w), float(h)));
 #endif
     } else {

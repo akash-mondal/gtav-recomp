@@ -17,6 +17,7 @@
 #include <rex/runtime.h>
 #include <rex/cvar.h>
 #include "native/renderer.h"
+#include "native/display_hdr.h"
 #include <rex/system/xmemory.h>
 REXCVAR_DECLARE(bool, gtav_widescreen);
 REXCVAR_DECLARE(double, gtav_widescreen_aspect);
@@ -96,6 +97,8 @@ class GtavApp : public rex::ReXApp {
       gtav_ios_screen(&w, &h);
       if (h > 0) aspect = w / h;
     }
+#elif defined(__APPLE__)
+    if (aspect <= 0) aspect = gtav::native::display_hdr::MainScreenAspect();  // the Mac's screen (16:10 on a MacBook)
 #endif
     if (!(aspect > 0)) return;
     // 4:3 (an iPad; GTA V has a 4:3 mode of its own) to 2.4 (the widest phones).

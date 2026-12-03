@@ -318,9 +318,9 @@ void Build(uint32_t fps, double frame_ms) {
     if (rex::cvar::GetFlagByName("gtav_native_api") != "metal") return;
     static const char* kNames[] = {"Off", "Native AA (100%)", "Quality (81%)", "Balanced (63%)", "Performance (50%)",
                                    "Spatial Quality (81%)", "Spatial Balanced (63%)", "Spatial Performance (50%)",
-                                   "Spatial Native (100%)"};
-    int choice = std::clamp(std::atoi(rex::cvar::GetFlagByName("gtav_native_metalfx_aa").c_str()), 0, 8);
-    if (ImGui::Combo(wide("MetalFX", 260.0f), &choice, kNames, 9)) {
+                                   "Spatial Native (100%)", "Xbox 720p upscaled to the resolution"};
+    int choice = std::clamp(std::atoi(rex::cvar::GetFlagByName("gtav_native_metalfx_aa").c_str()), 0, 9);
+    if (ImGui::Combo(wide("MetalFX", 260.0f), &choice, kNames, 10)) {
       rex::cvar::SetFlagByName("gtav_native_metalfx_aa", std::to_string(choice));
       changed = true;
     }
@@ -329,9 +329,11 @@ void Build(uint32_t fps, double frame_ms) {
                         "Quality, Balanced and Performance render the scene at 81%, 63% or 50% of the Xbox's\n"
                         "1280x720 and upscale it: faster and cooler, a little softer. The HUD is not affected.\n"
                         "Spatial: the same sizes upscaled from each frame alone (cheapest, no ghosting, no frame\n"
-                        "generation); its edges are smoothed by CMAA2 first (below).");
+                        "generation); its edges are smoothed by CMAA2 first (below).\n"
+                        "Xbox 720p upscaled: the 3D drawn at the Xbox's 1280x720, MetalFX's temporal scaler up to the\n"
+                        "resolution below (1920x1080: 1.5x).");
     bool cmaa2 = rex::cvar::GetFlagByName("gtav_native_cmaa2") == "true";
-    ImGui::BeginDisabled(choice < 5);
+    ImGui::BeginDisabled(choice < 5 || choice > 8);
     if (ImGui::Checkbox("CMAA2 anti-aliasing", &cmaa2)) {
       rex::cvar::SetFlagByName("gtav_native_cmaa2", cmaa2 ? "true" : "false");
       changed = true;
@@ -341,7 +343,7 @@ void Build(uint32_t fps, double frame_ms) {
       ImGui::SetTooltip("Intel's CMAA2 on the scene before the spatial upscaler: smooths jagged edges from each\n"
                         "frame alone, keeping textures and text sharp (no ghosting). For the Spatial presets.");
     bool framegen = rex::cvar::GetFlagByName("gtav_native_metalfx_framegen") == "true";
-    ImGui::BeginDisabled(choice == 0 || choice >= 5);
+    ImGui::BeginDisabled(choice == 0 || (choice >= 5 && choice <= 8));
     if (ImGui::Checkbox("Frame generation", &framegen)) {
       rex::cvar::SetFlagByName("gtav_native_metalfx_framegen", framegen ? "true" : "false");
       changed = true;
@@ -392,7 +394,8 @@ void Build(uint32_t fps, double frame_ms) {
 #endif
 #if !GTAV_MENU_PHONE
   auto display_settings = [&] {
-    check("Fullscreen", "gtav_fullscreen", "Borderless fullscreen at the desktop resolution. F11 or Alt+Enter also toggle it.");
+    check("Fullscreen", "gtav_fullscreen", "Fullscreen at the desktop resolution. Ctrl+Cmd+F, Cmd+Enter, Fn+F11 or Alt+Enter also\n"
+          "toggle it. The picture fills a screen of any shape (widescreen, Picture menu).");
     static const double kScales[] = {0.75, 1.0, 1.25, 1.5, 2.0};
     static const char* kNames[] = {"960x540 (faster)", "1280x720 (Xbox)", "1600x900", "1920x1080", "2560x1440"};
     render_scale("Resolution / anti-aliasing", kScales, kNames, 5, 260.0f);

@@ -45,6 +45,20 @@ bool ConfigureLayer(void* layer_ptr, bool hdr) {
   return false;
 }
 
+float MainScreenAspect() {
+#if TARGET_OS_IPHONE
+  const CGRect b = UIScreen.mainScreen.nativeBounds;
+  return float(std::max(b.size.width, b.size.height) / std::max(1.0, std::min(b.size.width, b.size.height)));
+#else
+  NSScreen* screen = NSScreen.mainScreen;
+  if (!screen || screen.frame.size.height <= 0) return 16.0f / 9.0f;
+  // Below the notch of a MacBook's screen (fullscreen apps are: 3024x1964 shows 3024x1890, 16:10).
+  double h = screen.frame.size.height;
+  if (@available(macOS 12.0, *)) h -= screen.safeAreaInsets.top;
+  return float(screen.frame.size.width / std::max(1.0, h));
+#endif
+}
+
 float Headroom() {
   const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
                           std::chrono::steady_clock::now().time_since_epoch()).count();

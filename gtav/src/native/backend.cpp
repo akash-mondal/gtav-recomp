@@ -8640,14 +8640,18 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
   // the frame's last colour resolve of a 1280x720 16_16_16_16 copy (the HDR scene the
   // post-processing reads).
   // 5-7: the spatial scaler instead (no jitter, no history), for comparison on phones.
-  static constexpr float kTaaScale[9] = {1.0f, 1.0f, 0.8f, 0.6f, 0.5f, 0.8f, 0.6f, 0.5f, 1.0f};
-  const int32_t taa_preset = std::clamp(REXCVAR_GET(gtav_native_metalfx_aa), 0, 8);
+  // 9: Xbox base, the scene at the Xbox's 1280x720 and MetalFX's temporal scaler up to the render
+  // scale (1.5: 1920x1080), whatever it is.
+  static constexpr float kTaaScale[10] = {1.0f, 1.0f, 0.8f, 0.6f, 0.5f, 0.8f, 0.6f, 0.5f, 1.0f, 0.0f};
+  const int32_t taa_preset = std::clamp(REXCVAR_GET(gtav_native_metalfx_aa), 0, 9);
   s.taa.active = g_metal && taa_preset > 0 && !s.taa.failed;
-  s.taa.spatial = taa_preset >= 5;
+  s.taa.spatial = taa_preset >= 5 && taa_preset <= 8;
   // In sixteenths: every 16-pixel boundary of the Xbox's 1280x720 stays on a whole pixel (the
   // predicated-tiling split at row 384, the sun lighting's 16x16 tiles). At 0.6 the split fell at
   // 230.4 and a dark line ran across the screen there when looking down in the sun.
-  s.taa.scene_scale = s.taa.active ? std::max(1.0f, std::round(kTaaScale[taa_preset] * s.rs * 16.0f)) / 16.0f : s.rs;
+  s.taa.scene_scale = !s.taa.active   ? s.rs
+                      : taa_preset == 9 ? std::min(1.0f, s.rs)
+                                        : std::max(1.0f, std::round(kTaaScale[taa_preset] * s.rs * 16.0f)) / 16.0f;
   s.taa.camera = false;
   s.taa.has_view_inverse = false;
   s.taa.resolve_command = ~size_t(0);

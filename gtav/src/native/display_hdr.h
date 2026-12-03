@@ -12,9 +12,13 @@ bool ConfigureLayer(void* layer, bool hdr);
 // The screen's EDR headroom (its brightest value with SDR white at 1.0; 1.0 on an SDR screen or at
 // full brightness on some). Cheap: a value the main thread refreshes twice a second.
 float Headroom();
+
+// The main screen's width over its height (macOS; widescreen's aspect ratio).
+float MainScreenAspect();
 #else
 inline bool ConfigureLayer(void*, bool) { return false; }
 inline float Headroom() { return 1.0f; }
+inline float MainScreenAspect() { return 16.0f / 9.0f; }
 #endif
 
 }  // namespace gtav::native::display_hdr
