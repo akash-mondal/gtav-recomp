@@ -13,6 +13,10 @@
 // (old-gen); handlers from the registration calls to sub_835253D0.
 
 #include "pc_controls.h"
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
+#include <cmath>
 #include "bug_report.h"
 
 #include <rex/cvar.h>
@@ -306,6 +310,11 @@ void Select(PPCContext& ctx, uint8_t* base, uint32_t ped, int request) {
 
 }  // namespace
 
+REXCVAR_DECLARE(bool, gtav_widescreen);
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+extern "C" float gtav_ios_hud_safe_zone();
+#endif
+
 REX_HOOK_RAW(sub_82CE9CA8) {
   const uint32_t call = ctx.r3.u32;
   __imp__sub_82CE9CA8(ctx, base);
@@ -344,6 +353,19 @@ REX_HOOK_RAW(sub_82CE9CA8) {
       gtav::native::SetPlayerPose(std::bit_cast<float>(xyz[0]), std::bit_cast<float>(xyz[1]),
                                   std::bit_cast<float>(xyz[2]), heading, int(context));
     }
+    // Widescreen on the iPhone: the HUD inside the screen's safe area. GTA V's safe zone is
+    // 0.95 - (10 - setting) * 0.01 (sub_8223C4E8, the setting at 0x839F61A4); values past its
+    // own 0..10 range give zones under 0.85, which a phone's Dynamic Island needs.
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    if (REXCVAR_GET(gtav_widescreen)) {
+      static auto next_zone = now;
+      if (now >= next_zone) {
+        next_zone = now + std::chrono::milliseconds(500);
+        if (const float zone = gtav_ios_hud_safe_zone(); zone > 0)
+          Store32(base, 0x839F61A4, uint32_t(int(std::lround(10.0 - (0.95 - zone) / 0.01))));
+      }
+    }
+#endif
     if (REXCVAR_GET(gtav_debug_commands)) {
       static auto next = now;
       if (now >= next) {
@@ -531,6 +553,10 @@ REX_HOOK_RAW(sub_82CE9CA8) {
             Call(ctx, base, At(base, kSetClockTime), {hour, minute, 0});
             Call(ctx, base, At(base, kPauseClock), {1});
             REXLOG_INFO("[controls] debug clock: {:02}:{:02}", hour, minute);
+          }
+          if (cmd == "poke") {  // "poke <hex address> <hex word>": a guest word (tests)
+            Store32(base, uint32_t(std::strtoul(arg.c_str(), nullptr, 16)), uint32_t(std::strtoul(rest.c_str(), nullptr, 16)));
+            REXLOG_INFO("[controls] debug poke {} = {}", arg, rest);
           }
           if (cmd == "pad") {  // "pad <hex XInput buttons> [ms]": held through the touch device (0x10 Start)
             gtav::native::touch::DebugPress(uint16_t(std::strtoul(arg.c_str(), nullptr, 16)),

@@ -123,6 +123,16 @@ REXCVAR_DEFINE_INT32(gtav_native_ambient_brightness, 45, "GTAV",
 REXCVAR_DEFINE_BOOL(gtav_native_metalfx, true, "GTAV",
                     "Metal (--gtav_native_api=metal): upscale the picture to the screen with MetalFX's spatial "
                     "scaler instead of a bilinear stretch (up to 2x the rendered size)");
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+#define GTAV_WIDESCREEN_DEFAULT true
+#else
+#define GTAV_WIDESCREEN_DEFAULT false
+#endif
+REXCVAR_DEFINE_BOOL(gtav_widescreen, GTAV_WIDESCREEN_DEFAULT, "GTAV",
+                    "Widescreen: the game's 16:9 aspect ratio is replaced by the screen's (a wider view, no "
+                    "bars; the HUD laid out for the wider screen). Off: the Xbox's 16:9 picture. Read at start");
+REXCVAR_DEFINE_DOUBLE(gtav_widescreen_aspect, 0.0, "GTAV",
+                      "Widescreen: the aspect ratio to use (0: the screen's own; at most 2.4)");
 REXCVAR_DEFINE_BOOL(gtav_native_frame_log, false, "GTAV",
                     "Native renderer: one line per presented frame in logs/frames.csv (frame pacing analysis)");
 REXCVAR_DEFINE_BOOL(gtav_native_hidden, false, "GTAV",
@@ -1480,8 +1490,10 @@ class Renderer {
       // Phone screens are not 16:9: keep the game's aspect ratio, with bars on the longer side
       // filled by a blurred copy of the frame (--gtav_native_ambient_bars) or black.
       {
+        // (Widescreen: the game's aspect ratio is the screen's, and the picture fills it.)
+        const float aspect = WidescreenAspect();
         float fw = float(w), fh = float(h), vw = fw, vh = fh;
-        if (fw * 9.0f > fh * 16.0f) vw = fh * 16.0f / 9.0f; else vh = fw * 9.0f / 16.0f;
+        if (fw > fh * aspect) vw = fh * aspect; else vh = fw / aspect;
         const bool bars = vw < fw - 1.0f || vh < fh - 1.0f;
         const uint32_t ambient = bars && backend_ok_ && REXCVAR_GET(gtav_native_ambient_bars)
                                      ? backend_.AmbientShrink(list, present_descriptor)
@@ -2554,6 +2566,10 @@ Renderer g_renderer;
 }  // namespace
 
 bool Active() { return REXCVAR_GET(gtav_native) != "off"; }
+
+static std::atomic<float> g_widescreen_aspect{16.0f / 9.0f};
+float WidescreenAspect() { return g_widescreen_aspect.load(std::memory_order_relaxed); }
+void SetWidescreenAspect(float aspect) { g_widescreen_aspect.store(aspect, std::memory_order_relaxed); }
 
 void Submit(FramePacket&& frame) { g_renderer.Submit(std::move(frame)); }
 

@@ -14,6 +14,11 @@ namespace gtav::native {
 // True when the native renderer is enabled (any mode other than off).
 bool Active();
 
+// Widescreen (--gtav_widescreen): the aspect ratio the game was given at start (its 16:9 constant
+// patched to the screen's), which the picture then fills; 16/9 when off.
+float WidescreenAspect();
+void SetWidescreenAspect(float aspect);
+
 struct FramePacket;
 
 // Hands a finished guest frame to the render thread (never blocks; drops frames when behind).

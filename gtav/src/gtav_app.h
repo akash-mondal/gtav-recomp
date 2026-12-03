@@ -15,6 +15,14 @@
 #include <rex/system/kernel_state.h>
 #include <rex/ui/presenter.h>
 #include <rex/runtime.h>
+#include <rex/cvar.h>
+#include "native/renderer.h"
+#include <rex/system/xmemory.h>
+REXCVAR_DECLARE(bool, gtav_widescreen);
+REXCVAR_DECLARE(double, gtav_widescreen_aspect);
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+extern "C" void gtav_ios_screen(float* w, float* h);
+#endif
 #include <rex/ui/windowed_app_context.h>
 
 #if defined(__APPLE__)
@@ -25,6 +33,9 @@
 #endif
 
 #include <atomic>
+#include <bit>
+#include <algorithm>
+#include <cstring>
 #include <functional>
 #include <optional>
 #include <chrono>
@@ -62,6 +73,7 @@ class GtavApp : public rex::ReXApp {
   // GTAV_DUMP_IMAGE=<path>: write the loaded (title-update patched) guest image and exit.
   // Used to rescan the patched code for entry points the analyzer misses.
   void OnPostLoadXexImage() override {
+    ApplyWidescreen();
     const char* path = std::getenv("GTAV_DUMP_IMAGE");
     if (!path) return;
     auto* image = REX_KERNEL_MEMORY()->TranslateVirtual(0x82000000);
@@ -70,6 +82,44 @@ class GtavApp : public rex::ReXApp {
       std::fclose(f);
     }
     std::_Exit(0);
+  }
+  // Widescreen (--gtav_widescreen): GTA V's 16:9 aspect ratio is one constant in its image
+  // (0x82003A4C; GetAspectRatio sub_8223CA40 and 12 other readers load it, 4:3 next to it): set
+  // to the screen's before the game runs, the camera's view, its culling and the HUD layout all
+  // follow, still drawn into 1280x720, which the renderer then stretches over the screen.
+  void ApplyWidescreen() {
+    if (!REXCVAR_GET(gtav_widescreen)) return;
+    float aspect = float(REXCVAR_GET(gtav_widescreen_aspect));
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    if (aspect <= 0) {
+      float w = 0, h = 0;
+      gtav_ios_screen(&w, &h);
+      if (h > 0) aspect = w / h;
+    }
+#endif
+    if (!(aspect > 0)) return;
+    aspect = std::clamp(aspect, 16.0f / 9.0f, 2.4f);
+    auto* constant = REX_KERNEL_MEMORY()->TranslateVirtual(0x82003A4C);
+    uint32_t bits = 0;
+    std::memcpy(&bits, constant, 4);
+    if (__builtin_bswap32(bits) != 0x3FE38E39u) {  // not 16/9: another image
+      REXLOG_WARN("[widescreen] the 16:9 constant is not at 0x82003A4C (found {:08X}); off",
+                  __builtin_bswap32(bits));
+      return;
+    }
+    // The image is read-only once loaded: its page is opened for the write and closed again.
+    auto* heap = REX_KERNEL_MEMORY()->LookupHeap(0x82003A4C);
+    uint32_t old_protect = 0;
+    if (!heap || !heap->Protect(0x82003000, 0x1000, rex::memory::kMemoryProtectRead | rex::memory::kMemoryProtectWrite,
+                                &old_protect)) {
+      REXLOG_WARN("[widescreen] the image page could not be made writable; off");
+      return;
+    }
+    bits = __builtin_bswap32(std::bit_cast<uint32_t>(aspect));
+    std::memcpy(constant, &bits, 4);
+    heap->Protect(0x82003000, 0x1000, old_protect);
+    gtav::native::SetWidescreenAspect(aspect);
+    REXLOG_INFO("[widescreen] aspect ratio {:.4f} (16:9 = 1.7778)", aspect);
   }
   // GTAV_SHOT_DIR=<dir> [GTAV_SHOT_SECS=<n>, default 30]: every n seconds save the guest
   // output as <dir>/shot_<seconds>.ppm. For checking unattended boots (no screen capture needed).
