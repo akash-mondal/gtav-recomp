@@ -190,6 +190,8 @@ constexpr uint32_t kSetEntityVelocity = 0x82C9C2A0;    // SET_ENTITY_VELOCITY(en
 constexpr uint32_t kSetEntityHasGravity = 0x82C9C2B0;  // SET_ENTITY_HAS_GRAVITY(entity, on)
 constexpr uint32_t kSetEntityInvincible = 0x82C9C088;  // SET_ENTITY_INVINCIBLE(entity, on)
 constexpr uint32_t kSetPedCanRagdoll = 0x82D0F398;     // SET_PED_CAN_RAGDOLL(ped, on)
+constexpr uint32_t kSetClockTime = 0x82C77D10;         // SET_CLOCK_TIME(hour, minute, second)
+constexpr uint32_t kPauseClock = 0x82C77D60;           // PAUSE_CLOCK(on)
 
 // A script name for the next Call: written into the same scratch area, past Call's own use.
 uint32_t ScratchString(PPCContext& ctx, uint8_t* base, const std::string& text) {
@@ -521,6 +523,13 @@ REX_HOOK_RAW(sub_82CE9CA8) {
             g_key_steps = rest.empty() ? 4 : std::max(1, std::atoi(rest.c_str()));
             rex::input::mnk::InjectFocus(true);
             rex::input::mnk::InjectKey(g_key, true);
+          }
+          // "clock <hour> [minute]": time of day, then held there (sun and lighting tests).
+          if (cmd == "clock") {
+            const uint32_t hour = uint32_t(std::atoi(arg.c_str())), minute = uint32_t(std::atoi(rest.c_str()));
+            Call(ctx, base, At(base, kSetClockTime), {hour, minute, 0});
+            Call(ctx, base, At(base, kPauseClock), {1});
+            REXLOG_INFO("[controls] debug clock: {:02}:{:02}", hour, minute);
           }
           if (cmd == "look") {
             g_look[0] = std::strtof(arg.c_str(), nullptr) / 30.0f;

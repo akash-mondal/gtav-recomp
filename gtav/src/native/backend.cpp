@@ -1041,6 +1041,20 @@ bool IsFixed16(RenderFormat f) {
   return f == RenderFormat::R16G16_SNORM || f == RenderFormat::R16G16B16A16_SNORM;
 }
 
+// What a resolve multiplies each value by on its way from the source target to the destination.
+// The hardware writes value * 2^exp_bias (D3DRESOLVE_EXPONENTBIAS, flags bits 26-31) into a 16-bit
+// destination. GTA V resolves most of its 16_16 targets with -5, which keeps the fixed formats'
+// value/32 (and SSAO), but some with 0, and those textures are read as the value itself: the
+// water's 128x1 fresnel and fog table (Mirror Park lake without reflection, only refraction).
+float ResolveScale(RenderFormat src, RenderFormat dst, uint32_t flags) {
+  const float from = IsFixed16(src) ? 32.0f : 1.0f;
+  static const bool off = std::getenv("GTAV_NO_RESOLVE_BIAS") != nullptr;  // (A/B comparisons)
+  if (!IsFixed16(dst)) return from;
+  if (off) return from / 32.0f;
+  const int32_t bias = int32_t(flags) >> 26;
+  return from * std::bit_cast<float>(uint32_t(bias + 127) << 23);
+}
+
 RenderSampleCounts SampleCount(uint32_t msaa) {
   return msaa == 2 ? RenderSampleCount::COUNT_4 : msaa == 1 ? RenderSampleCount::COUNT_2 : RenderSampleCount::COUNT_1;
 }
@@ -5888,10 +5902,32 @@ struct Backend::Impl {
     RenderTarget* depth = nullptr;
     uint32_t count = ActiveTargets(r, std::min(height, kMaxTargetRows), color, &depth, (dc & 3) != 0);
     if (g_metal && !depth && count && depth_writers.count(d.ps_hash)) depth = DepthScratch(color[0]);
+    // GTAV_FORCE_COLOR_VS=<vs hash> (diagnostic, with the flat diag): a colourless draw (an occlusion
+    // query's) also into the bound colour target, to see where it lands.
+    static const uint64_t force_color_vs = [] { const char* e = std::getenv("GTAV_FORCE_COLOR_VS"); return e ? std::strtoull(e, nullptr, 16) : 0ull; }();
+    if (force_color_vs && d.vs_hash == force_color_vs && count == 0 && bound_color[0] && !bound_color[0]->msaa) {
+      color[0] = bound_color[0];
+      count = 1;
+    }
     // Frame dumps: the depth and stencil the sun's tiled lighting tests against, before its first draw.
     if (dumping && d.vs_hash == 0xE43FC991314379AEull && !stencil_snapped && depth) {
       stencil_snapped = true;
       StencilSnapshot(list, depth, 0x5050);
+    }
+    // GTAV_SUN_DISC_LOG=1 (diagnostic): the sun query disc's constants (c0-c15, c145) every 300 frames.
+    static const bool sun_disc_log = std::getenv("GTAV_SUN_DISC_LOG") != nullptr;
+    if (sun_disc_log && d.vs_hash == 0x1454EF27092E5C24ull && d.vs_consts && frame % 300 == 0) {
+      const uint8_t* c = f.At(d.vs_consts);
+      std::string line;
+      for (uint32_t reg : {0u, 1u, 2u, 3u, 8u, 9u, 10u, 11u, 12u, 13u, 14u, 15u, 145u}) {
+        float v[4];
+        for (int k = 0; k < 4; k++) {
+          uint32_t w = be32(c + reg * 16 + k * 4);
+          std::memcpy(&v[k], &w, 4);
+        }
+        line += fmt::format(" c{}=({:.5g},{:.5g},{:.5g},{:.5g})", reg, v[0], v[1], v[2], v[3]);
+      }
+      REXLOG_INFO("[sundisc] count {} vp z {:.6g}-{:.6g}{}", d.count, vp.minDepth, vp.maxDepth, line);
     }
     // GTAV_SNAP_VS=<vs hash> (diagnostic): depth/stencil and colour before the first draw with it.
     static const uint64_t snap_vs = [] { const char* e = std::getenv("GTAV_SNAP_VS"); return e ? std::strtoull(e, nullptr, 16) : 0ull; }();
@@ -6007,6 +6043,13 @@ struct Backend::Impl {
       float exp_scale = 1.0f;  // s<slot>_ExpScale at 640: the fetch constant's 2^exp_adjust
       // 2^exp_adjust (-32..31) built from its bits: std::ldexp is a libm call per slot.
       if ((words[0] & 3) == 2) exp_scale = std::bit_cast<float>(uint32_t((int32_t(words[3] << 13) >> 26) + 127) << 23);
+      // GTAV_EXPSCALE_PS=<ps hash>:<slot>:<scale> (diagnostic, with --gtav_native_slot_memo=false).
+      static const auto exp_override = [] {
+        struct { uint64_t ps = 0; uint32_t slot = 0; float scale = 1; } o;
+        if (const char* e = std::getenv("GTAV_EXPSCALE_PS")) std::sscanf(e, "%llx:%u:%f", (unsigned long long*)&o.ps, &o.slot, &o.scale);
+        return o;
+      }();
+      if (exp_override.ps && d.ps_hash == exp_override.ps && slot == exp_override.slot) exp_scale *= exp_override.scale;
       std::memcpy(&sc[160 + slot], &exp_scale, 4);
       if ((words[0] & 3) != 2) continue;
       uint32_t dim;
@@ -6209,7 +6252,9 @@ struct Backend::Impl {
     }
     prof.Mark(prof.streams);
 
-    uint32_t diag = count ? DiagFor(d.vs_hash, d.ps_hash) : kDiagOff;
+    // (GTAV_DIAG_COLORLESS=1: also draws without colour targets, e.g. occlusion query draws)
+    static const bool diag_colorless = std::getenv("GTAV_DIAG_COLORLESS") != nullptr;
+    uint32_t diag = count || diag_colorless ? DiagFor(d.vs_hash, d.ps_hash) : kDiagOff;
     if (diag == kDiagFlat || diag == kDiagFlatDepthAlways) ps = diag_flat_ps.get();
     // --gtav_native_keep_targets: the same for draws into a subset of the bound attachments. GTA's
     // G-buffer fill alternates between its four colour targets and the first one alone (colour mask
@@ -7489,6 +7534,7 @@ struct Backend::Impl {
   std::vector<QueryRecord> query_records[Backend::kFramesInFlight];
   uint32_t slot = 0;
   int32_t active_query = -1;
+  uint32_t query_draws_at_begin = 0;
 
   void Query(RenderCommandList* list, const QueryCommand& q) {
     RenderQueryPool* pool = query_pools[slot].get();
@@ -7503,8 +7549,14 @@ struct Backend::Impl {
       active_query = int32_t(records.size());
       records.push_back({q.query, 0});
       list->beginOcclusionQuery(pool, uint32_t(active_query));
+      query_draws_at_begin = main_ctx.draws;
     } else if (active_query >= 0 && records[active_query].query == q.query) {
       records[active_query].serial = q.serial;
+      // GTAV_QUERY_DEBUG=1 (diagnostic): draws recorded inside each query.
+      static const bool qdebug = std::getenv("GTAV_QUERY_DEBUG") != nullptr;
+      if (qdebug && q.serial % 60 == 0)
+        REXLOG_INFO("[native] query {:08X} #{}: {} draws inside, stream {}", q.query, q.serial,
+                    main_ctx.draws - query_draws_at_begin, stream != nullptr);
       EndActiveQuery(list);
     }
   }
@@ -7672,7 +7724,7 @@ struct Backend::Impl {
 
   bool FetchResolve(RenderCommandList* list, const uint8_t* r, RenderTarget* src, int source, ResolvedTexture& dst,
                     RenderFormat dst_format, uint32_t x1, uint32_t y1, uint32_t x2, uint32_t y2, uint32_t px,
-                    uint32_t py) {
+                    uint32_t py, float scale) {
     if (!fetch_resolves || !use_fetch_resolves || dumping || src->msaa || dst.storage_index == ~0u || !bound_fb ||
         dst.mips != 1 || dst.layers != 1)
       return false;
@@ -7697,7 +7749,6 @@ struct Backend::Impl {
         if (std::sscanf(range.c_str(), "%u:%u", &lo, &hi) < 1 || ordinal < lo || ordinal >= hi) return false;
       }
     }
-    float scale = (IsFixed16(src->format) ? 32.0f : 1.0f) / (IsFixed16(dst_format) ? 32.0f : 1.0f);
     uint32_t mode = IsFixed10(uint32_t(regs::Color(r, source).format)) && src->float_data ? 1 : 0;
     const int32_t fetch_debug = REXCVAR_GET(gtav_native_fetch_debug);
     if (fetch_debug >= 1 && fetch_debug <= 3) mode = 1 + uint32_t(fetch_debug);
@@ -8060,9 +8111,10 @@ struct Backend::Impl {
       Transition(list, scratch.texture.get(), RenderTextureLayout::SHADER_READ);
       src_descriptor = scratch.descriptor;
     }
+    const float copy_scale = depth_resolve ? 1.0f : ResolveScale(src->format, dst_format, rc.flags);
     bool in_pass = false;
     if (allow_fetch && shader_copy && !depth_resolve && s == 1.0f &&
-        FetchResolve(list, r, src, int(source), dst, dst_format, x1, y1, x2, y2, px, py)) {
+        FetchResolve(list, r, src, int(source), dst, dst_format, x1, y1, x2, y2, px, py, copy_scale)) {
       in_pass = true;  // copied inside the source's render pass, which goes on
       if (seqdiag) {
         seq_note += fmt::format(" [in-pass #{}{} after {} draws, pass:", fetch_candidates - 1,
@@ -8075,13 +8127,12 @@ struct Backend::Impl {
       }
     } else if (shader_copy && !depth_resolve && compute_resolves && !dumping && dst.storage_index != ~0u && s == 1.0f &&
                dst.mips == 1 && dst.layers == 1 && rc.dest_level == 0 && rc.dest_face == 0) {
-      float scale = (IsFixed16(src->format) ? 32.0f : 1.0f) / (IsFixed16(dst_format) ? 32.0f : 1.0f);
       bool encode_7e3 = IsFixed10(uint32_t(regs::Color(r, int(source)).format)) && src->float_data;
-      ComputeResolve(list, src, src_descriptor, dst, x1, y1, x2, y2, px, py, scale, encode_7e3 ? 1 : 0);
+      ComputeResolve(list, src, src_descriptor, dst, x1, y1, x2, y2, px, py, copy_scale, encode_7e3 ? 1 : 0);
     } else if (shader_copy && !depth_resolve && REXCVAR_GET(gtav_native_skip_resolves) > 0 &&
                (x2 - x1) * (y2 - y1) >= uint32_t(REXCVAR_GET(gtav_native_skip_resolves))) {
       // timing experiment only: the destination keeps stale contents
-    } else if (shader_copy && !depth_resolve && !src->msaa && src->format == dst_format && !dumping &&
+    } else if (shader_copy && !depth_resolve && !src->msaa && src->format == dst_format && copy_scale == 1.0f && !dumping &&
                REXCVAR_GET(gtav_native_copy_resolves) &&
                !(IsFixed10(uint32_t(regs::Color(r, int(source)).format)) && src->float_data)) {
       // Same host format and nothing to convert (the copy shader would load each texel and store
@@ -8130,10 +8181,7 @@ struct Backend::Impl {
       list->setGraphicsDescriptorSet(texture_set.get(), 1);
       list->setGraphicsDescriptorSet(texture_set.get(), 2);
       list->setGraphicsDescriptorSet(sampler_set.get(), 3);
-      float scale = (IsFixed16(src->format) ? 32.0f : 1.0f) / (IsFixed16(dst_format) ? 32.0f : 1.0f);
-      // Not applied: D3DRESOLVE_EXPONENTBIAS (flags bits 26-31, e.g. 0xEC000000 = -5). GTA V sets -5
-      // exactly on its 16_16 resolves, the same /32 the fixed-16 rule above already applies;
-      // applying both zeroed SSAO in the emulator comparison.
+      float scale = copy_scale;
       bool encode_7e3 = !depth_resolve && IsFixed10(uint32_t(regs::Color(r, int(source)).format)) && src->float_data;
       // GTAV_NATIVE_DEPTH_FLOAT24=0 turns off the 20e4 rounding of float24 depth copies (PSDepth).
       static const bool float24_round = !std::getenv("GTAV_NATIVE_DEPTH_FLOAT24") ||
@@ -8780,6 +8828,14 @@ void Backend::FrameComplete(uint32_t slot) {
     RenderQueryPool* pool = impl_->query_pools[slot].get();
     pool->queryResults();
     const uint64_t* samples = pool->getResults();
+    static const bool qdebug = std::getenv("GTAV_QUERY_DEBUG") != nullptr;
+    static int qlogged = 0;
+    for (size_t i = 0; i < records.size(); i++)
+      if (qdebug && records[i].query == 0x402822A0u && qlogged < 100000) {
+        qlogged++;
+        REXLOG_INFO("[native] query result {} ({:08X} serial {}): {} samples, slot {}", i, records[i].query,
+                    records[i].serial, samples[i], slot);
+      }
     for (size_t i = 0; i < records.size(); i++)
       if (records[i].serial)  // in guest pixels (most queries draw into scaled targets)
         PublishQueryResult(records[i].query, records[i].serial,
