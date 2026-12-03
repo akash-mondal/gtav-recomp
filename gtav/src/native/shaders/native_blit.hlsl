@@ -45,7 +45,7 @@ float3 TvLook(float3 c) {
 // 8: HUD size. SourceMinusDest.x: the frame without its HUD (the scene); SourceMinusDest.y: the
 //    HUD region table (Backend::PrepareHudScale, from GTA V's own HUD layout): per region (row 0)
 //    the box it is drawn in and (row 1) the larger box it is shown in, about its own corner of the
-//    screen; [0, 2].x the region count, [i, 2].y 1 for an exclusive region (later regions over its
+//    screen; [0, 2].x the region count, .z the descriptor of the frame before MetalFX's upscale, [i, 2].y 1 for an exclusive region (later regions over its
 //    box leave its pixels); (row 3) a box in it that is HUD throughout (the minimap). A pixel in a shown box takes the frame from the region's box
 //    there (where it differs from the scene: the HUD); one where a region was drawn but is not shown
 //    any more, the scene; any other, the frame as it is (the wheels, the reticle, menus).
@@ -65,6 +65,7 @@ float4 PSMain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
         if ((g_Push.Mode & 8) && g_Push.SourceMinusDest.y != 0) {
             Texture2D<float4> table = g_Textures[g_Push.SourceMinusDest.y];
             int count = int(table.Load(int3(0, 2, 0)).x + 0.5);
+            Texture2D<float4> game = g_Textures[asuint(table.Load(int3(0, 2, 0)).z)];  // not upscaled
             bool shown_here = false, drawn_here = false;
             for (int i = 0; i < count; i++) {
                 float4 drawn = table.Load(int3(i, 0, 0));
@@ -73,15 +74,19 @@ float4 PSMain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
                 if (shown_here || any(uv < shown.xy) || any(uv > shown.zw)) continue;
                 float2 from = drawn.xy + (uv - shown.xy) * (drawn.zw - drawn.xy) / max(shown.zw - shown.xy, 1e-5);
                 float3 frame = g_Textures[g_Push.TextureIndex].SampleLevel(smp, from, 0).rgb;
-                hud = HudMask(frame, scene_tex.SampleLevel(smp, from, 0).rgb);
+                float3 raw = game.SampleLevel(smp, from, 0).rgb;
+                hud = HudMask(raw, scene_tex.SampleLevel(smp, from, 0).rgb);
                 float4 opaque = table.Load(int3(i, 3, 0));  // a box that is HUD throughout (the minimap)
                 if (all(from >= opaque.xy) && all(from <= opaque.zw) && opaque.z > opaque.x) {
                     // HUD wherever the frame is not the scene: a translucent panel darkens what is
                     // behind it even where that is nearly the scene's colour (the help box's fill);
                     // the box may reach past the panel, where the frame is the scene.
+                    // (Darker by a panel's share, not any small difference: the frame and its
+                    // HUD-less copy differ slightly everywhere on the iPhone, a square patch.)
                     float3 sc = scene_tex.SampleLevel(smp, from, 0).rgb;
-                    float3 dd = abs(frame - sc);
-                    if (max(dd.r, max(dd.g, dd.b)) > 0.004) hud = 1.0;
+                    const float3 kLuma = float3(0.2126, 0.7152, 0.0722);
+                    float fl = dot(saturate(raw), kLuma), sl = dot(saturate(sc), kLuma);
+                    if (sl > 0.02 && fl < sl * 0.8) hud = max(hud, 1.0);
                 }
                 for (int k = 0; k < i; k++) {  // an earlier exclusive region's pixels are its own
                     float4 other = table.Load(int3(k, 0, 0));
@@ -94,7 +99,7 @@ float4 PSMain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
                 c = scene;
                 hud = 0.0;
             } else if (!shown_here) {
-                hud = HudMask(c, scene);
+                hud = HudMask(game.SampleLevel(smp, uv, 0).rgb, scene);
             }
         } else {
             hud = HudMask(c, scene);

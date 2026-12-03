@@ -3472,7 +3472,6 @@ struct Backend::Impl {
     uint64_t radar_frame = 0;
   } hud;
   uint32_t PrepareHudScale(RenderCommandList* list, uint32_t frame_descriptor, float scale) {
-    (void)frame_descriptor;
     if (!fg.captured || !fg.hudless[fg.last]) return 0;
     if (!hud.table) {
       hud.table = device->createTexture(RenderTextureDesc::Texture2D(kHudMax, 4, 1, RenderFormat::R32G32B32A32_FLOAT));
@@ -3532,6 +3531,10 @@ struct Backend::Impl {
       n++;
     }
     t[(2 * kHudMax + 0) * 4] = float(n);
+    // The frame as the game drew it (not MetalFX's upscale of it): the HUD is told apart against
+    // the HUD-less copy at its size (the upscale's sharpening differed from it everywhere: square
+    // patches of the scene, scaled, over the picture on the iPhone).
+    t[(2 * kHudMax + 0) * 4 + 2] = std::bit_cast<float>(frame_descriptor);
     up->unmap();
     Transition(list, hud.table.get(), RenderTextureLayout::COPY_DEST);
     list->copyTextureRegion(RenderTextureCopyLocation::Subresource(hud.table.get()),
@@ -6600,8 +6603,8 @@ struct Backend::Impl {
     // The radar map composite (ps BDD15BDA) fills the minimap's scissor, its frame's border sits 6 px
     // inside it: the map's own edge kept it in at 16:9, in widescreen the map spilled past the frame.
     if (d.ps_hash == 0xBDD15BDA8062F1BCull && scissor.right - scissor.left > 64) {
-      const int32_t k = redirect2x ? 2 : 1;  // (the frame's border is 2 px in on the left)
-      scissor.left += 2 * k, scissor.right -= 6 * k;
+      const int32_t k = redirect2x ? 2 : 1;
+      scissor.right -= 6 * k;  // (the map's left edge is the frame's)
     }
     if (const float ts = count ? color[0]->scale : depth->scale; ts != 1.0f) {
       vp = ScaleViewport(vp, ts);

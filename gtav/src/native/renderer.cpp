@@ -1499,7 +1499,7 @@ class Renderer {
       // The HUD-less copy is taken for Auto HDR and for the HUD size (captures show it too).
       backend_.SetHudlessForHdr(hdr_ || HudScaleSetting() > 1.001f);
       const float hud_scale = HudScale();
-      const uint32_t hud_table = hud_scale > 1.0f ? backend_.PrepareHudScale(list, present_descriptor, hud_scale) : 0;
+      const uint32_t hud_table = hud_scale > 1.0f ? backend_.PrepareHudScale(list, front_descriptor, hud_scale) : 0;
       if (hud_scale > 1.0f) {
         list->setFramebuffer(fb);
         list->setViewports(plume::RenderViewport(0, 0, float(w), float(h)));
