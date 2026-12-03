@@ -3355,6 +3355,53 @@ struct Backend::Impl {
   bool rt_sun_valid = false;
   uint64_t rt_shadow_frame = ~0ull;  // the frame the shadow pass was ray traced (once a frame)
   bool rt_finish = false;            // the hybrid: FinishSunShadows after this draw
+  // A ray-traced local light (raytrace::ShadowLight wrote its visibility into the light target's
+  // alpha): the draw's colour blends src * dst alpha + dst in place of its own src + dst.
+  uint32_t blend0_override = 0;
+  uint64_t rt_light_draws = 0;  // (diagnostic)
+  bool rt_lights_active = false;  // the light target's alpha holds visibility: EndLights restores it
+  uint32_t Blend0(const uint8_t* r) const {
+    return blend0_override ? blend0_override : regs::Read(r, regs::RB_BLENDCONTROL0);
+  }
+  static bool LightVolume(uint64_t ps) {  // GTA's deferred point and spot light volumes
+    return ps == 0x373E2B4959D61B9Aull || ps == 0xE5F5A7D9E2202C4Aull || ps == 0x09DEF2EE1D09470Full ||
+           ps == 0xD56351443CF8C532ull || ps == 0xE83FC2B48DB82B6Full;
+  }
+  bool RtLight(RenderCommandList* list, const FramePacket& f, const DrawCommand& d, const uint8_t* r,
+               RenderTarget* target) {
+    RenderTarget* depth = Target(0, regs::Depth(r).float24, true, 1280, 0, 720);
+    if (!depth || !depth->texture || depth->msaa) return false;
+    raytrace::LightInputs in;
+    in.target = target->texture.get();
+    in.depth = depth->texture.get();
+    in.width = std::min(Sz(1280, target->scale), Sz(1280, depth->scale));
+    in.height = std::min(Sz(720, target->scale), Sz(720, depth->scale));
+    std::memcpy(in.view_proj, taa.vp, sizeof(in.view_proj));
+    // Its position (c137) and range (c141.y), as the light shaders read them.
+    const uint8_t* pc = f.At(d.ps_consts);
+    for (int k = 0; k < 3; k++) in.light[k] = std::bit_cast<float>(be32(pc + 137 * 16 + 4 * k));
+    in.light[3] = std::bit_cast<float>(be32(pc + 141 * 16 + 4));
+    if (!std::isfinite(in.light[0]) || !std::isfinite(in.light[1]) || !std::isfinite(in.light[2])) return false;
+    in.frame = frame;
+    FlushClears(list, target);
+    Transition(list, target->texture.get(), RenderTextureLayout::COLOR_WRITE);
+    Transition(list, depth->texture.get(), RenderTextureLayout::DEPTH_READ);
+    InvalidateDrawState();
+    bound_fb = nullptr;
+    const bool ok = raytrace::ShadowLight(list, in);
+    InvalidateDrawState();
+    bound_fb = nullptr;
+    return ok;
+  }
+  void RtEndLights(RenderCommandList* list) {
+    if (!rt_lights_active) return;
+    rt_lights_active = false;
+    InvalidateDrawState();
+    bound_fb = nullptr;
+    raytrace::EndLights(list);
+    InvalidateDrawState();
+    bound_fb = nullptr;
+  }
   uint64_t rt_draws = 0, rt_skipped = 0;
   static uint32_t SwapWord(uint32_t v, uint32_t endian) {
     switch (endian) {
@@ -5105,7 +5152,7 @@ struct Backend::Impl {
     for (uint32_t i = 0; i < count; i++) k.formats[i] = uint32_t(color[i]->format);
     k.formats[4] = depth ? uint32_t(depth->format) : 0;
     k.depthcontrol = regs::Read(r, regs::RB_DEPTHCONTROL);
-    k.blend[0] = regs::Read(r, regs::RB_BLENDCONTROL0);
+    k.blend[0] = Blend0(r);
     for (int i = 1; i < 4; i++) k.blend[i] = regs::Read(r, regs::RB_BLENDCONTROL1 + uint32_t(i) - 1);
     k.mask = colorless ? 0 : regs::Read(r, regs::RB_COLOR_MASK);
     k.stencil[0] = regs::Read(r, regs::RB_STENCILREFMASK);
@@ -5223,7 +5270,7 @@ struct Backend::Impl {
     desc.renderTargetCount = count;
     for (uint32_t i = 0; i < count; i++) {
       desc.renderTargetFormat[i] = color[i]->format;
-      uint32_t b = i == 0 ? regs::Read(r, regs::RB_BLENDCONTROL0) : regs::Read(r, regs::RB_BLENDCONTROL1 + i - 1);
+      uint32_t b = i == 0 ? Blend0(r) : regs::Read(r, regs::RB_BLENDCONTROL1 + i - 1);
       auto& bd = desc.renderTargetBlend[i];
       bd.srcBlend = Blend(b & 0x1F);
       bd.blendOp = BlendOp((b >> 5) & 7);
@@ -6294,6 +6341,26 @@ struct Backend::Impl {
     if (rt_on && (dc & 4) &&
         (scene_draw || (count == 0 && depth && depth->width == 640 && depth->height >= 2560)))
       RtCapture(f, d, r);
+    // GTAV_LIGHT_LOG=1 (diagnostic): the constants the deferred light volumes read, every 300 frames.
+    static const bool light_log = std::getenv("GTAV_LIGHT_LOG") != nullptr;
+    if (light_log && frame % 300 == 0 &&
+        (d.ps_hash == 0x373E2B4959D61B9Aull || d.ps_hash == 0xE5F5A7D9E2202C4Aull || d.ps_hash == 0x09DEF2EE1D09470Full ||
+         d.ps_hash == 0xD56351443CF8C532ull)) {
+      auto dump = [&](const char* tag, uint32_t at, const ConstantUse* use) {
+        if (!at) return;
+        std::string line;
+        const uint8_t* c = f.At(at);
+        for (const auto& run : use ? use->runs : std::vector<ConstantUse::Run>{{0, 32}})
+          for (uint32_t reg = run.first; reg < uint32_t(run.first + run.count) && reg < 256; reg++) {
+            float v[4];
+            for (int k = 0; k < 4; k++) v[k] = std::bit_cast<float>(be32(c + reg * 16 + 4 * k));
+            line += fmt::format(" c{}=({:.4g},{:.4g},{:.4g},{:.4g})", reg, v[0], v[1], v[2], v[3]);
+          }
+        REXLOG_INFO("[lightlog] {} {:016X}{}", tag, d.ps_hash, line);
+      };
+      dump("vs", d.vs_consts, d.vs_use);
+      dump("ps", d.ps_consts, d.ps_use);
+    }
     // The sun's direction (towards it) from the deferred sun lighting (ps 2BEC04EC: -c224).
     if (rt_on && d.ps_hash == 0x2BEC04ECC14C6938ull && d.ps_consts) {
       const uint8_t* pc = f.At(d.ps_consts);
@@ -6305,6 +6372,21 @@ struct Backend::Impl {
     }
     // GTA V's deferred sun shadow pass (ps 5416149F, the cascades' factor multiplied into the
     // G-buffer target the sun lighting reads): ray-traced visibility in its place.
+    // Local lights: their own ray-traced visibility (in the light target's alpha, which their colour
+    // blend then uses); the alpha is put back at the first other draw that writes colour.
+    blend0_override = 0;
+    if (rt_on && !stream) {
+      const bool light = LightVolume(d.ps_hash);
+      if (light) rt_light_draws++;
+      if (light && count && color[0] && color[0]->texture && taa.camera && d.ps_consts &&
+          (regs::Read(r, regs::RB_COLOR_MASK) & 0xF) == 0x7 && regs::Read(r, regs::RB_BLENDCONTROL0) == 0x00010101u &&
+          RtLight(list, f, d, r, color[0])) {
+        rt_lights_active = true;
+        blend0_override = 0x0001010Au;  // colour: src * dst alpha + dst
+      } else if (!light && count && rt_lights_active) {
+        RtEndLights(list);
+      }
+    }
     // Hybrid (with the cascades): the game's pass draws between BeginSunShadows and
     // FinishSunShadows (after DrawBack); not with record workers, which draw it later elsewhere.
     if (rt_on && d.ps_hash == 0x5416149FB75EBA3Bull && count && color[0] && color[0]->texture && taa.camera &&
@@ -8959,6 +9041,7 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
     s.stream = nullptr;
   }
   const double loop_ms = ms_since(loop_start);
+  s.RtEndLights(list);  // (lights were the last colour draws)
   raytrace::EndFrame();
   s.taa.previous_objects.swap(s.taa.objects);
   s.taa.objects.clear();

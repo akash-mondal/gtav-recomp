@@ -54,6 +54,21 @@ bool ApplySunShadows(plume::RenderCommandList* list, const ShadowInputs& in);
 bool BeginSunShadows(plume::RenderCommandList* list, const ShadowInputs& in);
 void FinishSunShadows(plume::RenderCommandList* list);
 
+// A local light (point or spot) about to draw additively into `target`: its soft visibility over
+// its screen rectangle into the target's alpha (the light draws must then blend src * dst alpha).
+// The first light saves the target's alpha, EndLights puts it back. False: not shadowed (draw
+// it as is).
+struct LightInputs {
+  plume::RenderTexture* target = nullptr;
+  plume::RenderTexture* depth = nullptr;
+  uint32_t width = 0, height = 0;
+  float view_proj[16] = {};
+  float light[4] = {};  // xyz the light, w its range
+  uint64_t frame = 0;
+};
+bool ShadowLight(plume::RenderCommandList* list, const LightInputs& in);
+void EndLights(plume::RenderCommandList* list);
+
 // Ends the frame's instance list (after ApplySunShadows or when it did not run).
 void EndFrame();
 #else

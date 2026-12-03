@@ -29,9 +29,19 @@ REXCVAR_DEFINE_DOUBLE(gtav_rt_sun_radius, 0.9, "GTAV",
 REXCVAR_DEFINE_BOOL(gtav_rt_hybrid, true, "GTAV",
                     "Ray-traced sun shadows: keep the game's shadow cascades for what the ray tracing does not hold "
                     "(peds, vehicles, foliage). Live");
+REXCVAR_DEFINE_BOOL(gtav_rt_light_shadows, true, "GTAV",
+                    "Ray-traced shadows from local lights (street lights, lamps, neon, headlights): soft, from the "
+                    "size of the lamp. Live");
+REXCVAR_DEFINE_INT32(gtav_rt_light_rays, 8, "GTAV", "Ray-traced local light shadows: rays per pixel (1-32)");
+REXCVAR_DEFINE_INT32(gtav_rt_max_lights, 32, "GTAV",
+                     "Ray-traced local light shadows: at most this many lights a frame get them (first come)");
+REXCVAR_DEFINE_DOUBLE(gtav_rt_lamp_size, 0.2, "GTAV",
+                      "Ray-traced local light shadows: the lamp's radius in metres (at least; larger lights larger), "
+                      "bigger is softer");
 REXCVAR_DEFINE_INT32(gtav_rt_debug, 0, "GTAV",
                      "Ray-traced sun shadows (diagnostic): 2 all shadowed, 3 a world-space checker, 4 the cascades "
-                     "alone, 5 the ray-traced visibility alone (hybrid)");
+                     "alone, 5 the ray-traced visibility alone (hybrid), 6 the distance to the sun's occluder, "
+                     "8 the ray-traced local lights off");
 
 namespace gtav::native::raytrace {
 namespace {
@@ -189,6 +199,70 @@ kernel void SunFilter(texture2d<float, access::read> in [[texture(0)]],
   out.write(float4(sum / max(wsum, 1e-5), around, 0.0, 1.0), gid);
 }
 
+// Local lights (point and spot): soft visibility towards a sphere around the light, the size of
+// the lamp, over the light's screen rectangle.
+struct LightParams {
+  float4x4 inv_vp;
+  float4 light;   // xyz the light, w its range
+  float4 eye;     // xyz the camera, w the lamp's radius
+  uint2 size, origin, extent;
+  uint rays, pad;
+};
+
+float3 LightWorldAt(depth2d<float> depth, constant LightParams& p, int2 q) {
+  q = clamp(q, int2(0), int2(p.size) - 1);
+  float2 uv = (float2(q) + 0.5) / float2(p.size);
+  float4 w = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth.read(uint2(q)), 1.0) * p.inv_vp;
+  return w.xyz / w.w;
+}
+
+kernel void LightVisibility(depth2d<float> depth [[texture(0)]],
+                            texture2d<float, access::write> out [[texture(1)]],
+                            instance_acceleration_structure scene [[buffer(0)]],
+                            constant LightParams& p [[buffer(1)]],
+                            uint2 tid [[thread_position_in_grid]]) {
+  if (any(tid >= p.extent)) return;
+  uint2 gid = tid + p.origin;
+  float d = depth.read(gid);
+  if (d <= 0.0) { out.write(float4(1.0, 1e6, 0.0, 0.0), gid); return; }
+  int2 q = int2(gid);
+  float3 P = LightWorldAt(depth, p, q);
+  float dist = length(P - p.eye.xyz);
+  float3 to = p.light.xyz - P;
+  float len = length(to);
+  if (len > p.light.w || len < 1e-3) { out.write(float4(1.0, dist, 0.0, 0.0), gid); return; }
+  float3 px1 = LightWorldAt(depth, p, q + int2(1, 0)), px0 = LightWorldAt(depth, p, q - int2(1, 0));
+  float3 py1 = LightWorldAt(depth, p, q + int2(0, 1)), py0 = LightWorldAt(depth, p, q - int2(0, 1));
+  float3 dx = length(px1 - P) < length(P - px0) ? px1 - P : P - px0;
+  float3 dy = length(py1 - P) < length(P - py0) ? py1 - P : P - py0;
+  float3 N = normalize(cross(dy, dx));
+  if (dot(N, p.eye.xyz - P) < 0.0) N = -N;
+  float3 L = to / len;
+  if (dot(N, L) <= 0.0) { out.write(float4(1.0, dist, 0.0, 0.0), gid); return; }  // (unlit by it anyway)
+  float3 origin = P + N * (0.01 + 0.0015 * dist) + L * 0.01;
+  intersector<triangle_data, instancing> isect;
+  isect.accept_any_intersection(true);
+  isect.assume_geometry_type(geometry_type::triangle);
+  isect.force_opacity(forced_opacity::opaque);
+  // (stable per pixel: no frame-to-frame shimmer)
+  float noise = fract(52.9829189 * fract(dot(float2(gid), float2(0.06711056, 0.00583715))));
+  float lamp = p.eye.w;
+  uint hit = 0;
+  for (uint i = 0; i < p.rays; i++) {
+    float3 u = fract(float3(0.8191725, 0.6710436, 0.5497005) * float(i + 1) + noise);
+    float z = u.x * 2.0 - 1.0, a = 6.2831853 * u.y, r = sqrt(max(1.0 - z * z, 0.0));
+    float3 target = p.light.xyz + float3(r * cos(a), r * sin(a), z) * lamp * sqrt(u.z);
+    float3 v = target - origin;
+    float l = length(v);
+    // (stops short of the lamp: its own fitting, or the ground an uplight is set in, holds it)
+    float tmax = l - max(max(lamp * 1.5, 0.3), 0.08 * p.light.w);
+    if (tmax <= 0.0) continue;
+    intersection_result<triangle_data, instancing> res = isect.intersect(ray(origin, v / l, 0.0, tmax), scene, 0xFF);
+    hit += res.type != intersection_type::none ? 1u : 0u;
+  }
+  out.write(float4(1.0 - float(hit) / float(p.rays), dist, 0.0, 0.0), gid);
+}
+
 struct VOut { float4 pos [[position]]; float2 uv; };
 vertex VOut FullscreenVS(uint id [[vertex_id]]) {
   VOut o;
@@ -202,6 +276,29 @@ fragment float4 MultiplyPS(VOut i [[stage_in]], texture2d<float> vis [[texture(0
   float v = vis.sample(s, i.uv).x;
   return float4(v, v, v, v);
 }
+// A light's visibility (bilateral 5x5 on the view distance) into the target's alpha, which the
+// light's own draw then multiplies its contribution by (blend: src * dst alpha + dst).
+fragment float4 LightAlphaPS(VOut i [[stage_in]], texture2d<float> vis [[texture(0)]],
+                             constant uint& debug [[buffer(1)]]) {
+  if (debug == 8 || debug == 9) return float4(0.0);  // (diagnostic: the shadowed lights off)
+  int2 q = int2(i.pos.xy);
+  int2 size = int2(vis.get_width(), vis.get_height());
+  float2 c = vis.read(uint2(clamp(q, int2(0), size - 1))).xy;
+  float sum = 0.0, wsum = 0.0;
+  for (int y = -2; y <= 2; y++)
+    for (int x = -2; x <= 2; x++) {
+      float2 s = vis.read(uint2(clamp(q + int2(x, y), int2(0), size - 1))).xy;
+      float w = exp(-abs(s.y - c.y) / (0.02 * c.y + 0.05)) * exp(-float(x * x + y * y) / 4.5);
+      sum += s.x * w;
+      wsum += w;
+    }
+  return float4(0.0, 0.0, 0.0, sum / max(wsum, 1e-5));
+}
+// The target's alpha as it was before the lights (restored after them).
+fragment float4 RestoreAlphaPS(VOut i [[stage_in]], texture2d<float> saved [[texture(0)]]) {
+  return saved.read(uint2(i.pos.xy));
+}
+
 // The target's channels before (x) and after (y) the game's cascade pass multiplied its factor in.
 fragment float4 CombinePS(VOut i [[stage_in]], texture2d<float> vis [[texture(0)]],
                           texture2d<float> before [[texture(1)]], texture2d<float> after [[texture(2)]],
@@ -258,11 +355,26 @@ struct State {
   uint64_t frame = 0, built = 0, built_tris = 0, stat_frames = 0;
   std::vector<std::pair<uint64_t, id<MTLAccelerationStructure>>> graveyard;  // (frame, structure): GPU may still read
   std::mutex mutex;
+  // Local lights: their visibility, the target's alpha before them, lights shadowed this frame.
+  id<MTLComputePipelineState> light_visibility = nil;
+  id<MTLTexture> light_vis = nil, light_saved = nil;
+  id<MTLTexture> light_saved_from = nil;  // ShadowLight saved this target's alpha: EndLights restores it
+  uint32_t lights_frame = 0, lights_total = 0, lights_shadowed = 0;
+  std::vector<float> light_coverage;  // this frame's lights' screen areas (the next frame's threshold)
+  float light_threshold = 0;
+  uint64_t light_skips[6] = {};  // (diagnostic) cap, range, off screen, small, under the threshold; whole screen
+  // This frame's scene (BuildScene).
+  uint64_t scene_frame = ~0ull;
+  bool scene_ok = false;
+  uint32_t scene_slot = 0, scene_count = 0;
+  NSArray<id<MTLAccelerationStructure>>* scene_structures = nil;
   // GPU timestamps per slot (start/end: mesh builds, scene build, rays + filter), summed per log.
   id<MTLCounterSampleBuffer> timers[kSlots] = {};
   std::mutex timing_mutex;
-  double gpu_ns[3] = {}, tick_ns = 1.0;
-  uint32_t gpu_frames = 0;
+  double gpu_ns[4] = {}, tick_ns = 1.0;  // + the lights' rays
+  uint32_t gpu_frames = 0, light_gpu_frames = 0;
+  id<MTLCounterSampleBuffer> light_timers[kSlots] = {};  // start/end of each light's rays (64 a frame)
+  uint32_t light_timed[kSlots] = {};
 } g;
 
 void Init() {
@@ -281,7 +393,9 @@ void Init() {
   }
   g.visibility = [g.device newComputePipelineStateWithFunction:[g.library newFunctionWithName:@"SunVisibility"] error:&error];
   g.filter = [g.device newComputePipelineStateWithFunction:[g.library newFunctionWithName:@"SunFilter"] error:&error];
-  if (!g.visibility || !g.filter) {
+  g.light_visibility = [g.device newComputePipelineStateWithFunction:[g.library newFunctionWithName:@"LightVisibility"]
+                                                               error:&error];
+  if (!g.visibility || !g.filter || !g.light_visibility) {
     REXLOG_ERROR("[rt] compute pipelines failed: {}", error ? error.localizedDescription.UTF8String : "?");
     return;
   }
@@ -296,6 +410,9 @@ void Init() {
       d.sampleCount = 6;
       d.storageMode = MTLStorageModeShared;
       for (uint32_t i = 0; i < kSlots; i++) g.timers[i] = [g.device newCounterSampleBufferWithDescriptor:d error:nil];
+      d.sampleCount = 128;
+      for (uint32_t i = 0; i < kSlots; i++)
+        g.light_timers[i] = [g.device newCounterSampleBufferWithDescriptor:d error:nil];
     }
     MTLTimestamp c0, g0, c1, g1;
     [g.device sampleTimestamps:&c0 gpuTimestamp:&g0];
@@ -307,12 +424,16 @@ void Init() {
 
 // Full-screen pass into the target: MultiplyPS blended dst * src (as the game's shadow pass,
 // 06000400), or CombinePS written as is; only the game pass's channels (plume mask bits).
-id<MTLRenderPipelineState> TargetPipeline(bool combine, MTLPixelFormat format, uint32_t mask) {
-  auto& p = g.pipelines[uint64_t(combine) << 40 | uint64_t(mask) << 32 | uint32_t(format)];
+enum class Pass : uint32_t { kMultiply, kCombine, kLightAlpha, kRestoreAlpha };
+id<MTLRenderPipelineState> TargetPipeline(Pass pass, MTLPixelFormat format, uint32_t mask) {
+  const bool combine = pass != Pass::kMultiply;  // (written as is, no blending)
+  auto& p = g.pipelines[uint64_t(pass) << 40 | uint64_t(mask) << 32 | uint32_t(format)];
   if (p) return p;
   MTLRenderPipelineDescriptor* d = [MTLRenderPipelineDescriptor new];
   d.vertexFunction = [g.library newFunctionWithName:@"FullscreenVS"];
-  d.fragmentFunction = [g.library newFunctionWithName:combine ? @"CombinePS" : @"MultiplyPS"];
+  NSString* fragment = pass == Pass::kMultiply ? @"MultiplyPS" : pass == Pass::kCombine ? @"CombinePS"
+                       : pass == Pass::kLightAlpha ? @"LightAlphaPS" : @"RestoreAlphaPS";
+  d.fragmentFunction = [g.library newFunctionWithName:fragment];
   d.colorAttachments[0].pixelFormat = format;
   d.colorAttachments[0].writeMask = (mask & 1 ? MTLColorWriteMaskRed : 0) | (mask & 2 ? MTLColorWriteMaskGreen : 0) |
                                     (mask & 4 ? MTLColorWriteMaskBlue : 0) | (mask & 8 ? MTLColorWriteMaskAlpha : 0);
@@ -431,13 +552,14 @@ struct Params {  // as the shaders'
 
 // The frame's structures, then the visibility (accumulated, filtered) into g.filtered. Nil: nothing
 // done.
-id<MTLCommandBuffer> Trace(plume::RenderCommandList* list, const ShadowInputs& in, Params& p) {
-  if (!in.target || !in.depth || !in.width || !in.height) return nil;
-  id<MTLTexture> depth = (__bridge id<MTLTexture>)in.depth->getNativeHandle();
-  if (!depth) return nil;
-  id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)list->beginExternalEncoding();
-  if (!cb) return nil;
-  const uint32_t slot = uint32_t(in.frame % kSlots);
+// New meshes' structures (within the frame's budget), then the scene of this frame's instances,
+// once a frame (the sun's and the lights' shadows share it). False: nothing to trace against.
+bool BuildScene(id<MTLCommandBuffer> cb, uint64_t frame) {
+  if (g.scene_frame == frame) return g.scene_ok;
+  g.scene_frame = frame;
+  g.scene_ok = false;
+  const uint32_t slot = uint32_t(frame % kSlots);
+  g.scene_slot = slot;
 
   // New meshes' structures, within the frame's budget.
   if (!g.pending.empty()) {
@@ -500,7 +622,7 @@ id<MTLCommandBuffer> Trace(plume::RenderCommandList* list, const ShadowInputs& i
     d.mask = 0xFF;
     d.accelerationStructureIndex = it->second;
   }
-  if (!count) return nil;
+  if (!count) return false;
   MTLInstanceAccelerationStructureDescriptor* sd = [MTLInstanceAccelerationStructureDescriptor descriptor];
   sd.instancedAccelerationStructures = structures;
   sd.instanceCount = count;
@@ -518,6 +640,23 @@ id<MTLCommandBuffer> Trace(plume::RenderCommandList* list, const ShadowInputs& i
     [enc buildAccelerationStructure:g.scenes[slot] descriptor:sd scratchBuffer:g.scratch scratchBufferOffset:0];
     [enc endEncoding];
   }
+
+  g.scene_structures = structures;
+  g.scene_count = count;
+  g.scene_ok = true;
+  return true;
+}
+
+id<MTLCommandBuffer> Trace(plume::RenderCommandList* list, const ShadowInputs& in, Params& p) {
+  if (!in.target || !in.depth || !in.width || !in.height) return nil;
+  id<MTLTexture> depth = (__bridge id<MTLTexture>)in.depth->getNativeHandle();
+  if (!depth) return nil;
+  id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)list->beginExternalEncoding();
+  if (!cb) return nil;
+  const uint32_t slot = uint32_t(in.frame % kSlots);
+  if (!BuildScene(cb, in.frame)) return nil;
+  NSArray<id<MTLAccelerationStructure>>* structures = g.scene_structures;
+  const uint32_t count = g.scene_count;
 
   // Visibility, accumulated and filtered, at the target's size.
   if (g.tex_w != in.width || g.tex_h != in.height) {
@@ -612,23 +751,59 @@ id<MTLCommandBuffer> Trace(plume::RenderCommandList* list, const ShadowInputs& i
       g.gpu_frames++;
     }];
   }
-  if (++g.stat_frames % 300 == 0) {
-    double ms[3] = {}, n = 0;
-    {
-      std::lock_guard tl(g.timing_mutex);
-      n = std::max<double>(g.gpu_frames, 1);
-      for (int i = 0; i < 3; i++) ms[i] = g.gpu_ns[i] * g.tick_ns / n / 1e6, g.gpu_ns[i] = 0;
-      g.gpu_frames = 0;
-    }
-    REXLOG_INFO("[rt] {} instances of {} structures this frame, {} meshes cached, {} built ({}k triangles) in 300 "
-                "frames, {} waiting; GPU ms a frame: mesh builds {:.2f}, scene {:.2f}, rays + filter {:.2f}",
-                count, structures.count, g.meshes.size(), g.built, g.built_tris / 1000, g.pending.size(), ms[0], ms[1],
-                ms[2]);
-    g.built = g.built_tris = 0;
-  }
   return cb;
 }
 
+}  // namespace
+
+namespace {
+// The target's alpha back as it was before the lights (they wrote their visibility into it).
+void EndLightsLocked(id<MTLCommandBuffer> cb) {
+  id<MTLTexture> target = g.light_saved_from;
+  g.light_saved_from = nil;
+  if (!target) return;
+  id<MTLRenderPipelineState> restore = TargetPipeline(Pass::kRestoreAlpha, target.pixelFormat, 8);
+  if (!restore) return;
+  MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+  rp.colorAttachments[0].texture = target;
+  rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
+  rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+  id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
+  [re setRenderPipelineState:restore];
+  MTLViewport vp = {0, 0, double(target.width), double(target.height), 0, 1};
+  [re setViewport:vp];
+  [re setFragmentTexture:g.light_saved atIndex:0];
+  [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+  [re endEncoding];
+}
+
+// Inverse of a row-vector view-projection, transposed into Metal's column-major float4x4, and the
+// camera (what clip space's (0, 0, 1, 0) comes from). False: singular.
+bool InverseViewProj(const float* m, float out[16], float eye[3]) {
+  float inv[16];
+  inv[0] = m[5] * m[10] * m[15] - m[5] * m[11] * m[14] - m[9] * m[6] * m[15] + m[9] * m[7] * m[14] + m[13] * m[6] * m[11] - m[13] * m[7] * m[10];
+  inv[4] = -m[4] * m[10] * m[15] + m[4] * m[11] * m[14] + m[8] * m[6] * m[15] - m[8] * m[7] * m[14] - m[12] * m[6] * m[11] + m[12] * m[7] * m[10];
+  inv[8] = m[4] * m[9] * m[15] - m[4] * m[11] * m[13] - m[8] * m[5] * m[15] + m[8] * m[7] * m[13] + m[12] * m[5] * m[11] - m[12] * m[7] * m[9];
+  inv[12] = -m[4] * m[9] * m[14] + m[4] * m[10] * m[13] + m[8] * m[5] * m[14] - m[8] * m[6] * m[13] - m[12] * m[5] * m[10] + m[12] * m[6] * m[9];
+  inv[1] = -m[1] * m[10] * m[15] + m[1] * m[11] * m[14] + m[9] * m[2] * m[15] - m[9] * m[3] * m[14] - m[13] * m[2] * m[11] + m[13] * m[3] * m[10];
+  inv[5] = m[0] * m[10] * m[15] - m[0] * m[11] * m[14] - m[8] * m[2] * m[15] + m[8] * m[3] * m[14] + m[12] * m[2] * m[11] - m[12] * m[3] * m[10];
+  inv[9] = -m[0] * m[9] * m[15] + m[0] * m[11] * m[13] + m[8] * m[1] * m[15] - m[8] * m[3] * m[13] - m[12] * m[1] * m[11] + m[12] * m[3] * m[9];
+  inv[13] = m[0] * m[9] * m[14] - m[0] * m[10] * m[13] - m[8] * m[1] * m[14] + m[8] * m[2] * m[13] + m[12] * m[1] * m[10] - m[12] * m[2] * m[9];
+  inv[2] = m[1] * m[6] * m[15] - m[1] * m[7] * m[14] - m[5] * m[2] * m[15] + m[5] * m[3] * m[14] + m[13] * m[2] * m[7] - m[13] * m[3] * m[6];
+  inv[6] = -m[0] * m[6] * m[15] + m[0] * m[7] * m[14] + m[4] * m[2] * m[15] - m[4] * m[3] * m[14] - m[12] * m[2] * m[7] + m[12] * m[3] * m[6];
+  inv[10] = m[0] * m[5] * m[15] - m[0] * m[7] * m[13] - m[4] * m[1] * m[15] + m[4] * m[3] * m[13] + m[12] * m[1] * m[7] - m[12] * m[3] * m[5];
+  inv[14] = -m[0] * m[5] * m[14] + m[0] * m[6] * m[13] + m[4] * m[1] * m[14] - m[4] * m[2] * m[13] - m[12] * m[1] * m[6] + m[12] * m[2] * m[5];
+  inv[3] = -m[1] * m[6] * m[11] + m[1] * m[7] * m[10] + m[5] * m[2] * m[11] - m[5] * m[3] * m[10] - m[9] * m[2] * m[7] + m[9] * m[3] * m[6];
+  inv[7] = m[0] * m[6] * m[11] - m[0] * m[7] * m[10] - m[4] * m[2] * m[11] + m[4] * m[3] * m[10] + m[8] * m[2] * m[7] - m[8] * m[3] * m[6];
+  inv[11] = -m[0] * m[5] * m[11] + m[0] * m[7] * m[9] + m[4] * m[1] * m[11] - m[4] * m[3] * m[9] - m[8] * m[1] * m[7] + m[8] * m[3] * m[5];
+  inv[15] = m[0] * m[5] * m[10] - m[0] * m[6] * m[9] - m[4] * m[1] * m[10] + m[4] * m[2] * m[9] + m[8] * m[1] * m[6] - m[8] * m[2] * m[5];
+  const float det = m[0] * inv[0] + m[1] * inv[4] + m[2] * inv[8] + m[3] * inv[12];
+  if (!(std::fabs(det) > 1e-20f) || !(std::fabs(inv[11]) > 1e-12f)) return false;
+  for (int r = 0; r < 4; r++)
+    for (int c = 0; c < 4; c++) out[c * 4 + r] = inv[r * 4 + c] / det;
+  eye[0] = inv[8] / inv[11], eye[1] = inv[9] / inv[11], eye[2] = inv[10] / inv[11];
+  return true;
+}
 }  // namespace
 
 bool ApplySunShadows(plume::RenderCommandList* list, const ShadowInputs& in) {
@@ -638,7 +813,7 @@ bool ApplySunShadows(plume::RenderCommandList* list, const ShadowInputs& in) {
   Params p;
   id<MTLCommandBuffer> cb = target ? Trace(list, in, p) : nil;
   if (!cb) return false;
-  id<MTLRenderPipelineState> pipeline = TargetPipeline(false, target.pixelFormat, in.write_mask);
+  id<MTLRenderPipelineState> pipeline = TargetPipeline(Pass::kMultiply, target.pixelFormat, in.write_mask);
   if (!pipeline) return false;
   DrawToTarget(cb, target, pipeline, in.width, in.height, &p, sizeof(p), false);
   return true;
@@ -649,7 +824,7 @@ bool BeginSunShadows(plume::RenderCommandList* list, const ShadowInputs& in) {
   std::lock_guard lock(g.mutex);
   g.pending_target = nil;
   id<MTLTexture> target = in.target ? (__bridge id<MTLTexture>)in.target->getNativeHandle() : nil;
-  if (!target || target.sampleCount != 1 || !TargetPipeline(true, target.pixelFormat, in.write_mask)) return false;
+  if (!target || target.sampleCount != 1 || !TargetPipeline(Pass::kCombine, target.pixelFormat, in.write_mask)) return false;
   Params p;
   id<MTLCommandBuffer> cb = Trace(list, in, p);
   if (!cb) return false;
@@ -727,8 +902,166 @@ void FinishSunShadows(plume::RenderCommandList* list) {
       }
     }];
   }
-  DrawToTarget(cb, target, TargetPipeline(true, target.pixelFormat, g.pending_mask), p->size[0], p->size[1],
+  DrawToTarget(cb, target, TargetPipeline(Pass::kCombine, target.pixelFormat, g.pending_mask), p->size[0], p->size[1],
                p, sizeof(Params), true);
+}
+
+bool ShadowLight(plume::RenderCommandList* list, const LightInputs& in) {
+  if (!Available() || !REXCVAR_GET(gtav_rt_light_shadows) || !in.target || !in.depth || !in.width || !in.height)
+    return false;
+  std::lock_guard lock(g.mutex);
+  g.lights_total++;
+  const uint32_t max_lights = uint32_t(std::max(REXCVAR_GET(gtav_rt_max_lights), 0));
+  const float range = in.light[3];
+  if (!(range > 0.1f && range < 200.0f)) return g.light_skips[1]++, false;
+  // The light's sphere on screen (its box's corners; one behind the camera: the whole screen).
+  const float* m = in.view_proj;
+  float x0 = 1, y0 = 1, x1 = -1, y1 = -1;
+  bool whole = false;
+  for (int c = 0; c < 8; c++) {
+    const float v[3] = {in.light[0] + (c & 1 ? range : -range), in.light[1] + (c & 2 ? range : -range),
+                        in.light[2] + (c & 4 ? range : -range)};
+    float clip[4];
+    for (int k = 0; k < 4; k++) clip[k] = v[0] * m[k] + v[1] * m[4 + k] + v[2] * m[8 + k] + m[12 + k];
+    if (clip[3] < 0.05f) {
+      whole = true;
+      break;
+    }
+    const float nx = clip[0] / clip[3], ny = clip[1] / clip[3];
+    x0 = std::min(x0, nx), x1 = std::max(x1, nx), y0 = std::min(y0, ny), y1 = std::max(y1, ny);
+  }
+  uint32_t ox = 0, oy = 0, ex = in.width, ey = in.height;
+  if (!whole) {
+    x0 = std::max(x0, -1.0f), x1 = std::min(x1, 1.0f), y0 = std::max(y0, -1.0f), y1 = std::min(y1, 1.0f);
+    if (x0 >= x1 || y0 >= y1) return g.light_skips[2]++, false;  // off screen
+    const int px0 = std::max(0, int((x0 * 0.5f + 0.5f) * in.width) - 3);
+    const int px1 = std::min(int(in.width), int((x1 * 0.5f + 0.5f) * in.width) + 3);
+    const int py0 = std::max(0, int((0.5f - y1 * 0.5f) * in.height) - 3);
+    const int py1 = std::min(int(in.height), int((0.5f - y0 * 0.5f) * in.height) + 3);
+    if (px1 - px0 < 16 || py1 - py0 < 16) return g.light_skips[3]++, false;
+    ox = uint32_t(px0), oy = uint32_t(py0), ex = uint32_t(px1 - px0), ey = uint32_t(py1 - py0);
+  }
+  // The lights covering the most of the screen get them: this frame's at least as large as the
+  // previous frame's max_lights-th largest (the draws come in no useful order).
+  const float coverage = float(ex) * float(ey);
+  g.light_coverage.push_back(coverage);
+  if (coverage < g.light_threshold) return g.light_skips[4]++, false;
+  if (g.lights_frame >= max_lights) return g.light_skips[0]++, false;
+  if (whole) g.light_skips[5]++;
+  id<MTLTexture> target = (__bridge id<MTLTexture>)in.target->getNativeHandle();
+  id<MTLTexture> depth = (__bridge id<MTLTexture>)in.depth->getNativeHandle();
+  if (!target || !depth || target.sampleCount != 1) return false;
+  id<MTLRenderPipelineState> alpha =
+      TargetPipeline(Pass::kLightAlpha, target.pixelFormat, REXCVAR_GET(gtav_rt_debug) == 9 ? 0xF : 8);
+  if (!alpha || !TargetPipeline(Pass::kRestoreAlpha, target.pixelFormat, 8)) return false;
+  struct {
+    float inv_vp[16];
+    float light[4], eye[4];
+    uint32_t size[2], origin[2], extent[2];
+    uint32_t rays, pad;
+  } p{};
+  if (!InverseViewProj(in.view_proj, p.inv_vp, p.eye)) return false;
+  id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)list->beginExternalEncoding();
+  if (!cb || !BuildScene(cb, in.frame)) return false;
+  if (!g.light_vis || g.light_vis.width != in.width || g.light_vis.height != in.height)
+    g.light_vis = MakeTexture(MTLPixelFormatRG16Float, in.width, in.height);
+  // The target's alpha before the first light, for EndLights.
+  if (g.light_saved_from != target) {
+    if (g.light_saved_from) EndLightsLocked(cb);
+    if (!g.light_saved || g.light_saved.width != target.width || g.light_saved.height != target.height ||
+        g.light_saved.pixelFormat != target.pixelFormat) {
+      MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:target.pixelFormat
+                                                                                   width:target.width
+                                                                                  height:target.height
+                                                                               mipmapped:NO];
+      d.usage = MTLTextureUsageShaderRead;
+      d.storageMode = MTLStorageModePrivate;
+      g.light_saved = [g.device newTextureWithDescriptor:d];
+      if (!g.light_saved) return false;
+    }
+    CopyTexture(cb, target, g.light_saved);
+    g.light_saved_from = target;
+    static bool logged = false;
+    if (!logged) {
+      logged = true;
+      REXLOG_INFO("[rt] local light shadows: light target {}x{} format {}", target.width, target.height,
+                  uint32_t(target.pixelFormat));
+    }
+  }
+  std::memcpy(p.light, in.light, sizeof(p.light));
+  p.eye[3] = float(std::max(REXCVAR_GET(gtav_rt_lamp_size), 0.0) + 0.01 * range);
+  p.size[0] = in.width, p.size[1] = in.height;
+  p.origin[0] = ox, p.origin[1] = oy, p.extent[0] = ex, p.extent[1] = ey;
+  p.rays = uint32_t(std::clamp(REXCVAR_GET(gtav_rt_light_rays), 1, 32));
+  {
+    const uint32_t slot = uint32_t(in.frame % kSlots);
+    id<MTLCounterSampleBuffer> timer = g.light_timers[slot];
+    if (g.lights_frame == 0) {
+      g.light_timed[slot] = 0;
+      if (timer)
+        [cb addCompletedHandler:^(id<MTLCommandBuffer>) {
+          const uint32_t n = std::min<uint32_t>(g.light_timed[slot], 64);
+          if (!n) return;
+          NSData* data = [timer resolveCounterRange:NSMakeRange(0, 2 * n)];
+          if (!data || data.length < 2 * n * sizeof(MTLCounterResultTimestamp)) return;
+          const auto* t = static_cast<const MTLCounterResultTimestamp*>(data.bytes);
+          double ns = 0;
+          for (uint32_t i = 0; i < n; i++) {
+            const uint64_t a = t[2 * i].timestamp, b = t[2 * i + 1].timestamp;
+            if (a && b > a && b != MTLCounterErrorValue) ns += double(b - a);
+          }
+          std::lock_guard tl(g.timing_mutex);
+          g.gpu_ns[3] += ns;
+          g.light_gpu_frames++;
+        }];
+    }
+    MTLComputePassDescriptor* cd = [MTLComputePassDescriptor computePassDescriptor];
+    if (timer && g.light_timed[slot] < 64) {
+      cd.sampleBufferAttachments[0].sampleBuffer = timer;
+      cd.sampleBufferAttachments[0].startOfEncoderSampleIndex = 2 * g.light_timed[slot];
+      cd.sampleBufferAttachments[0].endOfEncoderSampleIndex = 2 * g.light_timed[slot] + 1;
+      g.light_timed[slot]++;
+    }
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDescriptor:cd];
+    [enc setComputePipelineState:g.light_visibility];
+    [enc setTexture:depth atIndex:0];
+    [enc setTexture:g.light_vis atIndex:1];
+    [enc setAccelerationStructure:g.scenes[g.scene_slot] atBufferIndex:0];
+    [enc setBytes:&p length:sizeof(p) atIndex:1];
+    for (id<MTLAccelerationStructure> s in g.scene_structures) [enc useResource:s usage:MTLResourceUsageRead];
+    [enc dispatchThreads:MTLSizeMake(ex, ey, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    [enc endEncoding];
+  }
+  // Its visibility into the target's alpha over the rectangle.
+  MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+  rp.colorAttachments[0].texture = target;
+  rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
+  rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+  id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
+  [re setRenderPipelineState:alpha];
+  MTLViewport vp = {0, 0, double(in.width), double(in.height), 0, 1};
+  [re setViewport:vp];
+  MTLScissorRect sc = {ox, oy, ex, ey};
+  [re setScissorRect:sc];
+  [re setFragmentTexture:g.light_vis atIndex:0];
+  const uint32_t debug = uint32_t(REXCVAR_GET(gtav_rt_debug));
+  [re setFragmentBytes:&debug length:sizeof(debug) atIndex:1];
+  [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+  [re endEncoding];
+  if (g.stat_frames % 300 == 299 && g.lights_frame < 6)
+    REXLOG_INFO("[rt] light ({:.1f},{:.1f},{:.1f}) range {:.1f} rect {},{} {}x{} of {}x{}, target {}x{}", in.light[0],
+                in.light[1], in.light[2], range, ox, oy, ex, ey, in.width, in.height, target.width, target.height);
+  g.lights_frame++;
+  g.lights_shadowed++;
+  return true;
+}
+
+void EndLights(plume::RenderCommandList* list) {
+  std::lock_guard lock(g.mutex);
+  if (!g.light_saved_from) return;
+  id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)list->beginExternalEncoding();
+  if (cb) EndLightsLocked(cb);
+  g.light_saved_from = nil;
 }
 
 void EndFrame() {
@@ -737,6 +1070,41 @@ void EndFrame() {
   g.instances.clear();
   g.instance_keys.clear();
   g.pending_target = nil;
+  g.light_saved_from = nil;
+  g.lights_frame = 0;
+  {
+    const size_t k = size_t(std::max(REXCVAR_GET(gtav_rt_max_lights), 1));
+    auto& c = g.light_coverage;
+    if (c.size() > k) {
+      std::nth_element(c.begin(), c.begin() + (k - 1), c.end(), std::greater<float>());
+      g.light_threshold = c[k - 1] * 0.95f;  // (a little under: the frame's own lights move)
+    } else {
+      g.light_threshold = 0;
+    }
+    c.clear();
+  }
+  if (++g.stat_frames % 300 == 0) {
+    double ms[4] = {};
+    {
+      std::lock_guard tl(g.timing_mutex);
+      const double n = std::max<double>(g.gpu_frames, 1), nl = std::max<double>(g.light_gpu_frames, 1);
+      for (int i = 0; i < 4; i++) ms[i] = g.gpu_ns[i] * g.tick_ns / (i == 3 ? nl : n) / 1e6, g.gpu_ns[i] = 0;
+      g.gpu_frames = g.light_gpu_frames = 0;
+    }
+    REXLOG_INFO("[rt] {} instances of {} structures, {} meshes cached, {} built ({}k triangles) in 300 frames, {} "
+                "waiting; lights {:.1f} a frame, {:.1f} shadowed; GPU ms a frame: mesh builds {:.2f}, scene {:.2f}, "
+                "sun rays + filter {:.2f}, light rays {:.2f}",
+                g.scene_count, g.scene_structures ? g.scene_structures.count : 0, g.meshes.size(), g.built,
+                g.built_tris / 1000, g.pending.size(), g.lights_total / 300.0, g.lights_shadowed / 300.0, ms[0], ms[1],
+                ms[2], ms[3]);
+    g.built = g.built_tris = 0;
+    g.lights_total = g.lights_shadowed = 0;
+    REXLOG_INFO("[rt] lights skipped in 300 frames: cap {}, range {}, off screen {}, small {}, threshold {} "
+                "(threshold {:.0f} px); whole-screen shadowed {}",
+                g.light_skips[0], g.light_skips[1], g.light_skips[2], g.light_skips[3], g.light_skips[4],
+                g.light_threshold, g.light_skips[5]);
+    std::memset(g.light_skips, 0, sizeof(g.light_skips));
+  }
   g.frame++;
   std::erase_if(g.graveyard, [](const auto& e) { return g.frame - e.first > kSlots + 2; });
   // Meshes unused for 20 seconds go (streamed out).
