@@ -1,0 +1,64 @@
+// gtav - hardware ray-traced sun shadows on Metal (raytrace.mm; macOS and iOS, Metal only).
+//
+// The world the frame draws (its G-buffer and shadow-cascade draws: float3 positions, not skinned)
+// goes into acceleration structures: one per mesh, cached by content, and one for the scene,
+// rebuilt every frame from the draws' world matrices (gWorld, VS c0-c3). GTA V's deferred sun
+// shadow pass (ps 5416149F, a full-screen draw multiplying the cascades' shadow factor into a
+// G-buffer target the sun lighting reads) is replaced by ray-traced visibility: several rays per
+// pixel towards the sun's disc (soft shadows that sharpen towards the contact), accumulated over
+// frames and filtered, multiplied into the same target.
+
+#pragma once
+
+#include <cstdint>
+#include <functional>
+#include <vector>
+
+#include <plume_render_interface.h>
+
+namespace gtav::native::raytrace {
+
+#ifdef __APPLE__
+// The device has hardware ray tracing (and --gtav_rt_shadows is on).
+bool Available();
+// --gtav_rt_hybrid: BeginSunShadows/FinishSunShadows in place of ApplySunShadows.
+bool Hybrid();
+
+// A mesh instance of this frame (world: the row-vector world matrix, gWorld). `fill` gives its
+// positions (xyz floats) and triangle list indices the first time the mesh is seen; false:
+// unusable.
+using FillFn = std::function<bool(std::vector<float>& positions, std::vector<uint32_t>& indices)>;
+void AddInstance(uint64_t key, const float world[16], const FillFn& fill);
+
+struct ShadowInputs {
+  plume::RenderTexture* target = nullptr;  // the shadow pass's render target (multiplied in)
+  plume::RenderTexture* depth = nullptr;   // the scene's depth (reversed: near 1)
+  uint32_t width = 0, height = 0;          // the target's pixels used (the scene's size)
+  float view_proj[16] = {};                // this frame's (row vectors, as GTA's shaders)
+  float prev_view_proj[16] = {};           // the previous frame's
+  bool history = false;                    // prev_view_proj is valid (no camera cut)
+  float sun_dir[3] = {0, 0, 1};            // towards the sun, world space
+  float eye[3] = {};                       // the camera, world space
+  uint64_t frame = 0;
+  uint32_t write_mask = 0xF;               // the pass's channels (plume bits: 1 R, 2 G, 4 B, 8 A)
+};
+// Builds the frame's acceleration structures and multiplies the sun's visibility into the target.
+// False: nothing done (the caller lets the game's own shadow pass draw).
+bool ApplySunShadows(plume::RenderCommandList* list, const ShadowInputs& in);
+
+// The same, combined with the game's cascades: BeginSunShadows before the game's pass draws (keeps
+// the target's channels), FinishSunShadows after it (the cascades' factor is what the pass
+// multiplied in). The cascades keep what the acceleration structures do not hold (skinned peds and
+// vehicles, alpha-tested foliage) and give way where the world's own ray-traced shadow is.
+// False: nothing done (no FinishSunShadows).
+bool BeginSunShadows(plume::RenderCommandList* list, const ShadowInputs& in);
+void FinishSunShadows(plume::RenderCommandList* list);
+
+// Ends the frame's instance list (after ApplySunShadows or when it did not run).
+void EndFrame();
+#else
+inline bool Available() { return false; }
+inline bool Hybrid() { return false; }
+#endif
+
+}  // namespace gtav::native::raytrace
