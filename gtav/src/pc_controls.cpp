@@ -356,6 +356,63 @@ REX_HOOK_RAW(sub_82CE9CA8) {
     // Widescreen on the iPhone: the HUD inside the screen's safe area. GTA V's safe zone is
     // 0.95 - (10 - setting) * 0.01 (sub_8223C4E8, the setting at 0x839F61A4); values past its
     // own 0..10 range give zones under 0.85, which a phone's Dynamic Island needs.
+    // HUD size: GTA V's HUD regions from its component table (0x839F9820, 151 x 0x78: alignment
+    // characters at +0x40/+0x42, the offset at +0x54/+0x58 and size at +0x5C/+0x60 in safe-zone
+    // stage units). One region per alignment group (top left, top right, bottom right, bottom
+    // centre); centred components (the wheels, the reticle) and screen-wide ones stay as they are.
+    {
+      static auto next_regions = now;
+      if (now >= next_regions) {
+        next_regions = now + std::chrono::milliseconds(200);
+        const int setting = int(Load32(base, 0x839F61A4));
+        const float zone = 0.95f - float(10 - setting) * 0.01f;
+        const float m = (1.0f - zone) * 0.5f;              // the safe margin, stage units
+        const float k = (16.0f / 9.0f) / gtav::native::WidescreenAspect();  // stage width / screen width
+        auto screen_x = [&](float x) { return 0.5f + (x - 0.5f) * k; };
+        struct Group { char h, v; float x0 = 1, y0 = 1, x1 = 0, y1 = 0; bool any = false; };
+        Group groups[] = {{'L', 'T'}, {'R', 'T'}, {'L', 'B'}, {'R', 'B'}, {'C', 'B'}, {'C', 'T'}};
+        for (uint32_t i = 0; i < 151; i++) {
+          const uint32_t e = 0x839F9820u + i * 0x78;
+          const char h = char(base[e + 0x40]), v = char(base[e + 0x42]);
+          auto f = [&](uint32_t o) { return std::bit_cast<float>(Load32(base, e + o)); };
+          const float ox = f(0x54), oy = f(0x58), w = f(0x5C), hgt = f(0x60);
+          if (!(w > 0.002f && hgt > 0.002f) || w >= 0.95f || hgt >= 0.6f) continue;
+          for (Group& g : groups) {
+            if (g.h != h || g.v != v) continue;
+            const float x0 = h == 'L' ? m + ox : h == 'R' ? 1 - m - w + ox : 0.5f - w * 0.5f + ox;
+            const float y0 = v == 'T' ? m + oy : v == 'B' ? 1 - m - hgt + oy : 0.5f - hgt * 0.5f + oy;
+            g.x0 = std::min(g.x0, x0), g.y0 = std::min(g.y0, y0);
+            g.x1 = std::max(g.x1, x0 + w), g.y1 = std::max(g.y1, y0 + hgt), g.any = true;
+          }
+        }
+        // Corner zones: from the screen's corner to the group's inner extent (whatever its movies draw
+        // in that corner is in it: they place themselves differently in widescreen), growing about the
+        // safe corner (the game's safe margin, which is the screen's: the radar's too).
+        gtav::native::HudRegion out[8];
+        int n = 0;
+        for (const Group& g : groups) {
+          if (!g.any) continue;
+          gtav::native::HudRegion r;
+          // Generous towards the centre (movies place themselves differently in widescreen; only what
+          // differs from the scene, the HUD, moves).
+          r.x0 = g.h == 'L' ? 0.0f : g.h == 'R' ? std::max(0.5f, g.x0 - 0.12f) : std::max(0.0f, g.x0 - 0.05f);
+          r.x1 = g.h == 'L' ? std::min(0.5f, g.x1 + 0.12f) : g.h == 'R' ? 1.0f : std::min(1.0f, g.x1 + 0.05f);
+          r.y0 = g.v == 'T' ? 0.0f : std::max(0.5f, g.y0 - 0.05f);
+          r.y1 = g.v == 'B' ? 1.0f : std::min(0.5f, g.y1 + 0.05f);
+          r.ax = g.h == 'L' ? m : g.h == 'R' ? 1 - m : (r.x0 + r.x1) * 0.5f;
+          r.ay = g.v == 'T' ? m : g.v == 'B' ? 1 - m : (r.y0 + r.y1) * 0.5f;
+          r.dx = 0;
+          out[n++] = r;
+        }
+        (void)screen_x;
+        gtav::native::SetHudRegions(out, n);
+        static int logged = 0;
+        if (std::getenv("GTAV_HUD_REGIONS_LOG") && logged++ % 25 == 0)
+          for (int i = 0; i < n; i++)
+            REXLOG_INFO("[hud] region {}: {:.3f},{:.3f}-{:.3f},{:.3f} anchor {:.3f},{:.3f} dx {:.3f} (zone {:.3f})", i,
+                        out[i].x0, out[i].y0, out[i].x1, out[i].y1, out[i].ax, out[i].ay, out[i].dx, zone);
+      }
+    }
 #if defined(__APPLE__) && TARGET_OS_IPHONE
     if (REXCVAR_GET(gtav_widescreen)) {
       static auto next_zone = now;
@@ -553,6 +610,40 @@ REX_HOOK_RAW(sub_82CE9CA8) {
             Call(ctx, base, At(base, kSetClockTime), {hour, minute, 0});
             Call(ctx, base, At(base, kPauseClock), {1});
             REXLOG_INFO("[controls] debug clock: {:02}:{:02}", hour, minute);
+          }
+          if (cmd == "hudtable") {  // GTA V's HUD components (0x839F9820, 151 x 0x78): fields
+            for (uint32_t i = 0; i < 151; i++) {
+              const uint32_t e = 0x839F9820u + i * 0x78;
+              auto f = [&](uint32_t o) { return std::bit_cast<float>(Load32(base, e + o)); };
+              std::string name;
+              for (uint32_t k = 0; k < 24; k++) {
+                const char ch = char(base[e + 0x10 + k]);
+                if (ch < 32 || ch > 126) break;
+                name += ch;
+              }
+              REXLOG_INFO("[controls] hud {:3} flags {:08X} {:08X} w8 {:08X} {} align {:04X} {:04X} size {:.3f} {:.3f} "
+                          "def {:.3f} {:.3f} cur {:.3f} {:.3f} w54 {:08X} {:08X} {:08X} {:08X} {:08X}",
+                          i, Load32(base, e), Load32(base, e + 4), Load32(base, e + 8), name,
+                          Load32(base, e + 0x40) >> 16, Load32(base, e + 0x40) & 0xFFFF, f(0x44), f(0x48), f(0x4C),
+                          f(0x50), f(0x64), f(0x68), Load32(base, e + 0x54), Load32(base, e + 0x58), Load32(base, e + 0x5C),
+                          Load32(base, e + 0x60), Load32(base, e + 0x6C));
+            }
+          }
+          if (cmd == "hudscale") {  // "hudscale <factor>": every HUD component's size times it (tests)
+            const float k = std::strtof(arg.c_str(), nullptr);
+            static float original[151][4];
+            static bool saved = false;
+            for (uint32_t i = 0; i < 151; i++) {
+              const uint32_t e = 0x839F9820u + i * 0x78;
+              if (!saved)
+                for (int c = 0; c < 4; c++) original[i][c] = std::bit_cast<float>(Load32(base, e + 0x4C + (c < 2 ? c : c + 2) * 4));
+              if (!(original[i][0] > 0 && original[i][1] > 0) || original[i][0] >= 0.999f) continue;
+              for (int c = 0; c < 4; c++)
+                Store32(base, e + 0x4C + (c < 2 ? c : c + 2) * 4, std::bit_cast<uint32_t>(original[i][c] * k));
+              Call(ctx, base, At(base, 0x822A57B8), {i});
+            }
+            saved = true;
+            REXLOG_INFO("[controls] debug hudscale {}", k);
           }
           if (cmd == "poke") {  // "poke <hex address> <hex word>": a guest word (tests)
             Store32(base, uint32_t(std::strtoul(arg.c_str(), nullptr, 16)), uint32_t(std::strtoul(rest.c_str(), nullptr, 16)));

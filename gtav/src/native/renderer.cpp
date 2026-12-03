@@ -2595,6 +2595,19 @@ bool Active() { return REXCVAR_GET(gtav_native) != "off"; }
 
 static std::atomic<float> g_widescreen_aspect{16.0f / 9.0f};
 float WidescreenAspect() { return g_widescreen_aspect.load(std::memory_order_relaxed); }
+
+static std::mutex g_hud_regions_mutex;
+static std::vector<HudRegion> g_hud_regions;
+void SetHudRegions(const HudRegion* regions, int count) {
+  std::lock_guard lock(g_hud_regions_mutex);
+  g_hud_regions.assign(regions, regions + count);
+}
+int HudRegions(HudRegion* out, int max) {
+  std::lock_guard lock(g_hud_regions_mutex);
+  const int n = std::min(max, int(g_hud_regions.size()));
+  std::copy_n(g_hud_regions.begin(), n, out);
+  return n;
+}
 void SetWidescreenAspect(float aspect) { g_widescreen_aspect.store(aspect, std::memory_order_relaxed); }
 
 void Submit(FramePacket&& frame) { g_renderer.Submit(std::move(frame)); }
