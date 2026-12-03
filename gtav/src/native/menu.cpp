@@ -61,6 +61,7 @@ constexpr const char* kSettings[] = {
     "gtav_fps_limit",
     "gtav_native_metalfx_aa",
     "gtav_native_metalfx_framegen",
+    "gtav_native_cmaa2",
     "gtav_vehicle_30fps",
     "gtav_native_vsync",
     "gtav_native_fps",
@@ -322,8 +323,18 @@ void Build(uint32_t fps, double frame_ms) {
       ImGui::SetTooltip("Apple's MetalFX on the 3D scene: temporal anti-aliasing (smooth, stable edges).\n"
                         "Quality, Balanced and Performance render the scene at 81%, 63% or 50% of the Xbox's\n"
                         "1280x720 and upscale it: faster and cooler, a little softer. The HUD is not affected.\n"
-                        "Spatial: the same sizes upscaled from each frame alone (cheapest, no ghosting, but no\n"
-                        "anti-aliasing and no frame generation).");
+                        "Spatial: the same sizes upscaled from each frame alone (cheapest, no ghosting, no frame\n"
+                        "generation); its edges are smoothed by CMAA2 first (below).");
+    bool cmaa2 = rex::cvar::GetFlagByName("gtav_native_cmaa2") == "true";
+    ImGui::BeginDisabled(choice < 5);
+    if (ImGui::Checkbox("CMAA2 anti-aliasing", &cmaa2)) {
+      rex::cvar::SetFlagByName("gtav_native_cmaa2", cmaa2 ? "true" : "false");
+      changed = true;
+    }
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+      ImGui::SetTooltip("Intel's CMAA2 on the scene before the spatial upscaler: smooths jagged edges from each\n"
+                        "frame alone, keeping textures and text sharp (no ghosting). For the Spatial presets.");
     bool framegen = rex::cvar::GetFlagByName("gtav_native_metalfx_framegen") == "true";
     ImGui::BeginDisabled(choice == 0 || choice >= 5);
     if (ImGui::Checkbox("Frame generation", &framegen)) {

@@ -223,7 +223,10 @@ REXCVAR_DEFINE_INT32(gtav_native_metalfx_aa, 0, "GTAV",
                      "Metal: MetalFX temporal anti-aliasing of the 3D scene, rendered at a share of the Xbox 360's "
                      "1280x720 and upscaled before the game's post-processing: 0 off, 1 native (100%), "
                      "2 quality (80%), 3 balanced (60%), 4 performance (50%); 5-7: those sizes with the spatial "
-                     "scaler instead (no anti-aliasing)");
+                     "scaler instead (anti-aliased by CMAA2 first, gtav_native_cmaa2)");
+REXCVAR_DEFINE_BOOL(gtav_native_cmaa2, true, "GTAV",
+                    "Metal: CMAA2 anti-aliasing of the scene before the MetalFX spatial upscaler "
+                    "(gtav_native_metalfx_aa 5-7), which keeps jagged edges as they are. Live");
 REXCVAR_DEFINE_BOOL(gtav_native_metalfx_framegen, false, "GTAV",
                     "Metal (macOS/iOS 26): MetalFX frame generation, a frame interpolated between each two of "
                     "the game's (30 fps shown as 60), the HUD and menus laid over it unmoved. Needs MetalFX "
@@ -2858,6 +2861,128 @@ struct Backend::Impl {
       for (int j = 0; j < 4; j++) out[i * 4 + j] = float(a[i][j + 4]);
     return true;
   }
+  // CMAA2 (Intel's Conservative Morphological Anti-Aliasing, native_cmaa2.hlsl) on the scene before
+  // the MetalFX spatial upscaler: edges, then shape candidates, then blends applied to a copy of the
+  // scene. Plume has no indirect dispatch: the candidate and apply passes are dispatched for the
+  // buffers' capacity and the threads past the count return at once.
+  struct Cmaa2 {
+    bool failed = false;
+    std::unique_ptr<RenderPipelineLayout> layout;
+    std::unique_ptr<RenderDescriptorSet> set;  // the copy (RW texture) and the working buffer
+    std::unique_ptr<RenderShader> cs[4];
+    std::unique_ptr<RenderPipeline> pipeline[4];  // edges, dispatch args, candidates, apply
+    std::unique_ptr<RenderTexture> color;
+    std::unique_ptr<RenderBuffer> work;
+    uint32_t width = 0, height = 0;
+    RenderFormat format = RenderFormat::UNKNOWN;
+    uint32_t push[13] = {};
+    bool cleared = false;
+  } cmaa2;
+  enum { kCmaa2Edges, kCmaa2Args, kCmaa2Process, kCmaa2Apply };
+
+  // The anti-aliased copy of the scene's first w x h texels, or null (the scene is used as it is).
+  RenderTexture* RunCmaa2(RenderCommandList* list, RenderTarget* scene, uint32_t w, uint32_t h) {
+    auto& c = cmaa2;
+    if (c.failed || !scene->descriptor) return nullptr;
+    if (!c.layout) {
+      RenderDescriptorSetBuilder textures, rw;
+      textures.begin();
+      textures.addTexture(0, kTextureDescriptors);
+      textures.end(true, kTextureDescriptors);
+      rw.begin();
+      rw.addReadWriteTexture(0);
+      rw.addReadWriteByteAddressBuffer(1);
+      rw.end();
+      c.set = rw.create(device);
+      RenderPipelineLayoutBuilder lb;
+      lb.begin(false, false);
+      lb.addDescriptorSet(textures);
+      lb.addDescriptorSet(rw);
+      lb.addPushConstant(0, 0, sizeof(c.push), RenderShaderStageFlag::COMPUTE);
+      lb.end();
+      c.layout = lb.create(device);
+      struct Stage { const void* code; size_t size; const char* entry; uint32_t x, y; };
+      const Stage stages[4] = {
+          {g_native_cmaa2_edges_cs, sizeof(g_native_cmaa2_edges_cs), "EdgesColor2x2CS", 16, 16},
+          {g_native_cmaa2_args_cs, sizeof(g_native_cmaa2_args_cs), "ComputeDispatchArgsCS", 1, 1},
+          {g_native_cmaa2_process_cs, sizeof(g_native_cmaa2_process_cs), "ProcessCandidatesCS", 128, 1},
+          {g_native_cmaa2_apply_cs, sizeof(g_native_cmaa2_apply_cs), "DeferredColorApply2x2CS", 4, 32}};
+      for (int i = 0; i < 4; i++) {
+        c.cs[i] = CreateShader(device, stages[i].code, stages[i].size, stages[i].entry);
+        RenderComputePipelineDesc cp;
+        cp.pipelineLayout = c.layout.get();
+        cp.computeShader = c.cs[i].get();
+        cp.threadGroupSizeX = stages[i].x;
+        cp.threadGroupSizeY = stages[i].y;
+        cp.threadGroupSizeZ = 1;
+        if (c.set && c.layout && c.cs[i]) c.pipeline[i] = device->createComputePipeline(cp);
+        if (!c.pipeline[i]) {
+          c.failed = true;
+          REXLOG_WARN("[metal] CMAA2: {} could not be created; the spatial upscaler runs without it", stages[i].entry);
+          return nullptr;
+        }
+      }
+    }
+    if (c.width != w || c.height != h || c.format != scene->format) {
+      RenderTextureDesc desc = RenderTextureDesc::ColorTarget(w, h, scene->format);
+      desc.flags |= RenderTextureFlag::UNORDERED_ACCESS;
+      c.color = device->createTexture(desc);
+      // Intel's sizes (vaCMAA2DX11.cpp): candidates w*h/4, blend items w*h/2, quads w*h/6.
+      const uint32_t hw = (w + 1) / 2, hh = (h + 1) / 2;
+      const uint32_t cand = w * h / 4, items = w * h / 2, locs = (w * h + 5) / 6;
+      uint32_t at = 64;  // 16 control words
+      auto take = [&](uint32_t bytes) { uint32_t o = at; at += (bytes + 15) & ~15u; return o; };
+      const uint32_t edges = take(4 * hw * h), heads = take(4 * hw * hh), cands = take(4 * cand), loc = take(4 * locs),
+                     item = take(8 * items);
+      c.work = device->createBuffer(
+          RenderBufferDesc::DefaultBuffer(at, RenderBufferFlag::STORAGE | RenderBufferFlag::UNORDERED_ACCESS));
+      if (!c.color || !c.work) {
+        c.failed = true;
+        REXLOG_WARN("[metal] CMAA2: {}x{} buffers could not be made; off", w, h);
+        return nullptr;
+      }
+      c.set->setTexture(0, c.color.get(), RenderTextureLayout::GENERAL);
+      c.set->setBuffer(1, c.work.get(), at);
+      static const float luma = [] { const char* e = std::getenv("GTAV_CMAA2_LUMA"); return e ? float(std::atof(e)) : 1.0f; }();
+      const uint32_t push[13] = {0, w, h, edges, heads, cands, loc, item, cand, locs, items, 0, std::bit_cast<uint32_t>(luma)};
+      std::memcpy(c.push, push, sizeof(push));
+      c.width = w, c.height = h, c.format = scene->format;
+      c.cleared = false;
+      REXLOG_INFO("[metal] CMAA2 before the spatial upscaler: {}x{}, {:.1f} MB of working buffers", w, h, at / 1048576.0);
+    }
+    Transition(list, scene->texture.get(), RenderTextureLayout::COPY_SOURCE);
+    Transition(list, c.color.get(), RenderTextureLayout::COPY_DEST);
+    RenderBox box(0, 0, int32_t(w), int32_t(h));
+    list->copyTextureRegion(RenderTextureCopyLocation::Subresource(c.color.get()),
+                            RenderTextureCopyLocation::Subresource(scene->texture.get()), 0, 0, 0, &box);
+    Transition(list, scene->texture.get(), RenderTextureLayout::SHADER_READ);
+    Transition(list, c.color.get(), RenderTextureLayout::GENERAL);
+    pass_end = "cmaa2";
+    list->setFramebuffer(nullptr);
+    PassStamp(list, "cmaa2");
+    bound_fb = nullptr;
+    list->setComputePipelineLayout(c.layout.get());
+    list->setComputeDescriptorSet(texture_set.get(), 0);
+    list->setComputeDescriptorSet(c.set.get(), 1);
+    c.push[0] = scene->descriptor;
+    auto pass = [&](int stage, uint32_t mode, uint32_t gx, uint32_t gy) {
+      c.push[11] = mode;
+      list->setPipeline(c.pipeline[stage].get());
+      list->setComputePushConstants(0, c.push, 0, sizeof(c.push));
+      list->dispatch(gx, gy, 1);
+      list->barriers(RenderBarrierStage::COMPUTE,
+                     RenderBufferBarrier(c.work.get(), RenderBufferAccess::READ | RenderBufferAccess::WRITE));
+    };
+    if (!c.cleared) pass(kCmaa2Args, 2, 1, 1);
+    c.cleared = true;
+    pass(kCmaa2Edges, 0, (w + 27) / 28, (h + 27) / 28);  // 14x14 quads (28x28 pixels) a group
+    pass(kCmaa2Args, 0, 1, 1);
+    pass(kCmaa2Process, 0, (c.push[8] + 127) / 128, 1);
+    pass(kCmaa2Args, 1, 1, 1);
+    pass(kCmaa2Apply, 0, 1, (c.push[9] + 31) / 32);
+    return c.color.get();
+  }
+
   // At the scene's last HDR resolve: camera motion and depth, MetalFX, the result back into `scene`.
   // Returns the target the resolve continues from: `scene`, or with upscaling the post phase's
   // target of the same surface, which then holds the full-size result.
@@ -2926,8 +3051,11 @@ struct Backend::Impl {
     // 3 auto exposure off, 6 stencil values in the motion target's dump.
     static const int taa_debug = [] { const char* e = std::getenv("GTAV_TAA_DEBUG"); return e ? std::atoi(e) : 0; }();
     if (taa.spatial) {
-      Transition(list, scene->texture.get(), RenderTextureLayout::SHADER_READ);
-      if (!metalfx::SpatialUpscale(list, scene->texture.get(), w, h, taa.output.get(), true)) {
+      RenderTexture* src = scene->texture.get();
+      if (REXCVAR_GET(gtav_native_cmaa2))
+        if (RenderTexture* aa = RunCmaa2(list, scene, w, h)) src = aa;
+      Transition(list, src, RenderTextureLayout::SHADER_READ);
+      if (!metalfx::SpatialUpscale(list, src, w, h, taa.output.get(), true)) {
         taa.failed = true;
         REXLOG_WARN("[metal] MetalFX spatial upscaling of the scene is not available; off");
         return scene;

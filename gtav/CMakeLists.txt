@@ -422,6 +422,7 @@ set(GTAV_RECTLIST_HLSL ${CMAKE_CURRENT_SOURCE_DIR}/src/native/shaders/native_rec
 set(GTAV_MEMORY_HLSL ${CMAKE_CURRENT_SOURCE_DIR}/src/native/shaders/native_memory.hlsl)
 set(GTAV_MENU_HLSL ${CMAKE_CURRENT_SOURCE_DIR}/src/native/shaders/native_menu.hlsl)
 set(GTAV_TAA_HLSL ${CMAKE_CURRENT_SOURCE_DIR}/src/native/shaders/native_taa.hlsl)
+set(GTAV_CMAA2_HLSL ${CMAKE_CURRENT_SOURCE_DIR}/src/native/shaders/native_cmaa2.hlsl)
 # Optional: copy prebuilt headers from GTAV_PREBUILT_NATIVE_SHADERS instead of running dxc.
 set(GTAV_PREBUILT_NATIVE_SHADERS "" CACHE PATH "Directory of prebuilt native shader headers (skips dxc)")
 if(GTAV_PREBUILT_NATIVE_SHADERS)
@@ -476,6 +477,18 @@ add_custom_command(
     COMMAND ${GTAV_DXC}
             -T ps_6_0 -E PSMotion -spirv -fspv-target-env=vulkan1.1 -Vn g_native_taa_motion_ps
             -Fh ${GTAV_NATIVE_SHADER_DIR}/native_taa_motion_ps.h ${GTAV_TAA_HLSL}
+    COMMAND ${GTAV_DXC}
+            -T cs_6_0 -E EdgesColor2x2CS -spirv -fspv-target-env=vulkan1.1 -Vn g_native_cmaa2_edges_cs
+            -Fh ${GTAV_NATIVE_SHADER_DIR}/native_cmaa2_edges_cs.h ${GTAV_CMAA2_HLSL}
+    COMMAND ${GTAV_DXC}
+            -T cs_6_0 -E ComputeDispatchArgsCS -spirv -fspv-target-env=vulkan1.1 -Vn g_native_cmaa2_args_cs
+            -Fh ${GTAV_NATIVE_SHADER_DIR}/native_cmaa2_args_cs.h ${GTAV_CMAA2_HLSL}
+    COMMAND ${GTAV_DXC}
+            -T cs_6_0 -E ProcessCandidatesCS -spirv -fspv-target-env=vulkan1.1 -Vn g_native_cmaa2_process_cs
+            -Fh ${GTAV_NATIVE_SHADER_DIR}/native_cmaa2_process_cs.h ${GTAV_CMAA2_HLSL}
+    COMMAND ${GTAV_DXC}
+            -T cs_6_0 -E DeferredColorApply2x2CS -spirv -fspv-target-env=vulkan1.1 -Vn g_native_cmaa2_apply_cs
+            -Fh ${GTAV_NATIVE_SHADER_DIR}/native_cmaa2_apply_cs.h ${GTAV_CMAA2_HLSL}
     COMMAND ${CMAKE_COMMAND} -E echo "#pragma once" > ${GTAV_NATIVE_SHADER_DIR}/native_blit_shaders.h
     COMMAND ${CMAKE_COMMAND} -E echo "#include \"native_digits_ps.h\"" >> ${GTAV_NATIVE_SHADER_DIR}/native_blit_shaders.h
     COMMAND ${CMAKE_COMMAND} -E echo "#include \"native_diag_flat_ps.h\"" >> ${GTAV_NATIVE_SHADER_DIR}/native_blit_shaders.h
@@ -483,6 +496,10 @@ add_custom_command(
     COMMAND ${CMAKE_COMMAND} -E echo "#include \"native_ambient_shrink_ps.h\"" >> ${GTAV_NATIVE_SHADER_DIR}/native_blit_shaders.h
     COMMAND ${CMAKE_COMMAND} -E echo "#include \"native_ambient_fill_ps.h\"" >> ${GTAV_NATIVE_SHADER_DIR}/native_blit_shaders.h
     COMMAND ${CMAKE_COMMAND} -E echo "#include \"native_taa_motion_ps.h\"" >> ${GTAV_NATIVE_SHADER_DIR}/native_blit_shaders.h
+    COMMAND ${CMAKE_COMMAND} -E echo "#include \"native_cmaa2_edges_cs.h\"" >> ${GTAV_NATIVE_SHADER_DIR}/native_blit_shaders.h
+    COMMAND ${CMAKE_COMMAND} -E echo "#include \"native_cmaa2_args_cs.h\"" >> ${GTAV_NATIVE_SHADER_DIR}/native_blit_shaders.h
+    COMMAND ${CMAKE_COMMAND} -E echo "#include \"native_cmaa2_process_cs.h\"" >> ${GTAV_NATIVE_SHADER_DIR}/native_blit_shaders.h
+    COMMAND ${CMAKE_COMMAND} -E echo "#include \"native_cmaa2_apply_cs.h\"" >> ${GTAV_NATIVE_SHADER_DIR}/native_blit_shaders.h
     COMMAND ${CMAKE_COMMAND} -E echo "#include \"native_resolve_memory_cs.h\"" >> ${GTAV_NATIVE_SHADER_DIR}/native_blit_shaders.h
     COMMAND ${CMAKE_COMMAND} -E echo "#include \"native_rectlist_gs.h\"" >> ${GTAV_NATIVE_SHADER_DIR}/native_blit_shaders.h
     COMMAND ${CMAKE_COMMAND} -E echo "#include \"native_depth_ps.h\"" >> ${GTAV_NATIVE_SHADER_DIR}/native_blit_shaders.h
@@ -493,6 +510,7 @@ add_custom_command(
     COMMAND ${CMAKE_COMMAND} -E echo "#include \"native_menu_vs.h\"" >> ${GTAV_NATIVE_SHADER_DIR}/native_blit_shaders.h
     COMMAND ${CMAKE_COMMAND} -E echo "#include \"native_menu_ps.h\"" >> ${GTAV_NATIVE_SHADER_DIR}/native_blit_shaders.h
     DEPENDS ${GTAV_BLIT_HLSL} ${GTAV_RECTLIST_HLSL} ${GTAV_MEMORY_HLSL} ${GTAV_MENU_HLSL} ${GTAV_TAA_HLSL}
+            ${GTAV_CMAA2_HLSL} ${CMAKE_CURRENT_SOURCE_DIR}/src/native/shaders/cmaa2.hlsli
     VERBATIM)
 if(ANDROID)
     # No shaderInt64 on Adreno: lower the 64-bit address math of the device-address shaders.
