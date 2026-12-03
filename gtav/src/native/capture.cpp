@@ -942,7 +942,7 @@ void FenceCopiesRecorded(uint64_t frame) {
     big_alloc::Poll();
     gtav_ios_watch_system([](int kind, int value) {
       if (kind == 0)
-        REXLOG_INFO("[native] iOS: thermal state now {} (available {} MB)", kThermalName[std::clamp(value, 0, 3)],
+        REXLOG_WARN("[native] iOS: thermal state now {} (available {} MB)", kThermalName[std::clamp(value, 0, 3)],
                     os_proc_available_memory() >> 20);
       else
         REXLOG_INFO("[native] iOS: memory warning (available {} MB)", os_proc_available_memory() >> 20);
