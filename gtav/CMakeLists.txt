@@ -372,9 +372,10 @@ if(APPLE)
     target_link_libraries(gtav PRIVATE spirv-cross-msl spirv-cross-glsl spirv-cross-core)
     # MetalFX (metalfx.mm), Objective-C++ against the SDK's own headers.
     enable_language(OBJCXX)
-    target_sources(gtav PRIVATE src/native/metalfx.mm)
-    set_source_files_properties(src/native/metalfx.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
-    target_link_libraries(gtav PRIVATE "-framework Metal" "-framework MetalFX" "-framework Foundation")
+    target_sources(gtav PRIVATE src/native/metalfx.mm src/native/display_hdr.mm)
+    set_source_files_properties(src/native/metalfx.mm src/native/display_hdr.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+    target_link_libraries(gtav PRIVATE "-framework Metal" "-framework MetalFX" "-framework Foundation"
+                          "-framework QuartzCore")
     # gtav_msl / gtav_msl_ios (macOS builds): the same translation on the command line, for the
     # precompiled metallibs (tools/metal/make_metallibs.sh).
     if(NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")

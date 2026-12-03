@@ -62,6 +62,9 @@ constexpr const char* kSettings[] = {
     "gtav_native_metalfx_aa",
     "gtav_native_metalfx_framegen",
     "gtav_native_cmaa2",
+    "gtav_native_tv_look",
+    "gtav_native_hdr",
+    "gtav_native_hdr_peak",
     "gtav_vehicle_30fps",
     "gtav_native_vsync",
     "gtav_native_fps",
@@ -348,6 +351,31 @@ void Build(uint32_t fps, double frame_ms) {
                         "game's, so 30 fps is shown as 60. The HUD and menus stay sharp over it. Needs MetalFX\n"
                         "anti-aliasing on; adds about half a frame of delay.");
   };
+  // The picture: the Xbox 360's TV look, Auto HDR (Metal).
+  static const bool hdr_started = GetBool("gtav_native_hdr");
+  auto picture = [&] {
+    check("Xbox 360 TV look", "gtav_native_tv_look",
+          "The picture as the Xbox 360 showed it on a TV, which GTA V was made for: deep blacks and\n"
+          "shadows, richer colour, a touch warmer. Off: the game's raw output, which looks washed out\n"
+          "on computer and phone screens.");
+    if (rex::cvar::GetFlagByName("gtav_native_api") != "metal") return;
+    check("Auto HDR", "gtav_native_hdr",
+          "On HDR screens (iPhone, MacBook Pro / XDR displays): the sun, sky, lights and reflections\n"
+          "shine brighter than white, up to what the screen can show; shadows and the HUD stay as they are.\n"
+          "Takes effect the next time the game starts.");
+    const bool hdr = GetBool("gtav_native_hdr");
+    if (hdr != hdr_started) ImGui::TextColored(ImVec4(1, 0.8f, 0.3f, 1), "Restart the game to apply.");
+    ImGui::BeginDisabled(!hdr);
+    float peak = float(std::atof(rex::cvar::GetFlagByName("gtav_native_hdr_peak").c_str()));
+    if (ImGui::SliderFloat(wide("HDR highlight brightness", 200.0f), &peak, 1.5f, 16.0f, "%.1fx")) {
+      rex::cvar::SetFlagByName("gtav_native_hdr_peak", std::to_string(peak));
+      changed = true;
+    }
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+      ImGui::SetTooltip("Auto HDR: the brightest highlights, in multiples of the screen's normal white. The screen's\n"
+                        "own limit at its current brightness also applies (lower brightness leaves more room).");
+  };
 #if GTAV_MENU_PHONE
   auto anti_aliasing = [&] {
     static const double kScales[] = {0.75, 1.0, 1.25, 1.5};
@@ -487,6 +515,7 @@ void Build(uint32_t fps, double frame_ms) {
   frame_rate();
   anti_aliasing();
   metalfx();
+  picture();
   pacing();
   ImGui::NextColumn();
   check("Touch controls", "gtav_touch_controls", "The on-screen gamepad (hidden while a controller is connected).");
@@ -514,6 +543,7 @@ void Build(uint32_t fps, double frame_ms) {
   frame_rate();
   display_settings();
   metalfx();
+  picture();
   pacing();
   ImGui::Separator();
   ImGui::TextUnformatted("Accuracy");

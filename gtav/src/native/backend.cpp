@@ -229,6 +229,15 @@ REXCVAR_DEFINE_INT32(gtav_native_metalfx_aa, 0, "GTAV",
                      "2 quality (80%), 3 balanced (60%), 4 performance (50%); 5-7: those sizes with the spatial "
                      "scaler instead (anti-aliased by CMAA2 first, gtav_native_cmaa2); 8: CMAA2 alone at 100% "
                      "(the screen's MetalFX upscale of the finished frame still applies)");
+REXCVAR_DEFINE_BOOL(gtav_native_tv_look, true, "GTAV",
+                    "Xbox 360 TV look: the picture as the Xbox showed it on a TV (deeper blacks and shadows, "
+                    "richer colour, a little warmer); off: the game's output values as they are");
+REXCVAR_DEFINE_BOOL(gtav_native_hdr, false, "GTAV",
+                    "Auto HDR (Metal, screens with extended dynamic range): highlights expanded towards the "
+                    "screen's brightest, the HUD kept at SDR white; read at start");
+REXCVAR_DEFINE_DOUBLE(gtav_native_hdr_peak, 6.0, "GTAV",
+                      "Auto HDR: the brightest highlight, in multiples of SDR white (also capped by what the "
+                      "screen can show at its current brightness)");
 REXCVAR_DEFINE_BOOL(gtav_native_cmaa2, true, "GTAV",
                     "Metal: CMAA2 anti-aliasing of the scene before the MetalFX spatial upscaler "
                     "(gtav_native_metalfx_aa 5-7), which keeps jagged edges as they are. Live");
@@ -2444,7 +2453,9 @@ struct Backend::Impl {
         RenderTextureCopyLocation::Subresource(dump_tex.get()));
   }
 
-  void BlitTo(RenderCommandList* list, uint32_t descriptor, RenderFormat format, bool alpha_view = false) {
+  // mode, scale, hudless: PSMain's present options (native_blit.hlsl).
+  void BlitTo(RenderCommandList* list, uint32_t descriptor, RenderFormat format, bool alpha_view = false,
+              uint32_t mode = 0, float scale = 1.0f, uint32_t hudless = 0) {
     InvalidateDrawState();
     auto& pipeline = blit_pipelines[uint32_t(format) | (alpha_view ? 0x10000u : 0u)];
     if (!pipeline) {
@@ -2463,7 +2474,7 @@ struct Backend::Impl {
     list->setGraphicsDescriptorSet(texture_set.get(), 1);
     list->setGraphicsDescriptorSet(texture_set.get(), 2);
     list->setGraphicsDescriptorSet(sampler_set.get(), 3);
-    uint32_t push[2] = {descriptor, blit_sampler};
+    uint32_t push[6] = {descriptor, blit_sampler, hudless, 0, std::bit_cast<uint32_t>(scale), mode};
     list->setGraphicsPushConstants(0, push, 0, sizeof(push));
     list->drawInstanced(3, 1, 0, 0);
   }
@@ -2580,7 +2591,10 @@ struct Backend::Impl {
     }
     if (!ambient_fill_pipeline) return;
     BindBlitSets(list, ambient_fill_pipeline.get());
-    uint32_t push[5] = {descriptor, blit_sampler, w, h, std::bit_cast<uint32_t>(brightness)};
+    // Mode 4: linear output (Auto HDR's swap chain), with the TV look as the picture has it.
+    const uint32_t mode = format == RenderFormat::R16G16B16A16_FLOAT ? 4u | (REXCVAR_GET(gtav_native_tv_look) ? 1u : 0u)
+                          : REXCVAR_GET(gtav_native_tv_look) ? 1u : 0u;
+    uint32_t push[6] = {descriptor, blit_sampler, w, h, std::bit_cast<uint32_t>(brightness), mode};
     list->setGraphicsPushConstants(0, push, 0, sizeof(push));
     list->drawInstanced(3, 1, 0, 0);
   }
@@ -2615,7 +2629,7 @@ struct Backend::Impl {
     list->setGraphicsDescriptorSet(texture_set.get(), 1);
     list->setGraphicsDescriptorSet(texture_set.get(), 2);
     list->setGraphicsDescriptorSet(sampler_set.get(), 3);
-    int32_t push[4] = {int32_t(value), int32_t(scale), x, y};
+    int32_t push[6] = {int32_t(value), int32_t(scale), x, y, 0, format == RenderFormat::R16G16B16A16_FLOAT ? 4 : 0};
     list->setGraphicsPushConstants(0, push, 0, sizeof(push));
     list->drawInstanced(3, 1, 0, 0);
   }
@@ -2709,7 +2723,8 @@ struct Backend::Impl {
           uint64_t vertices;
           uint32_t texture, sampler;
           float inv_half[2];
-        } push{0, uint32_t(cmd.GetTexID()) ? uint32_t(cmd.GetTexID()) : menu_font_descriptor, blit_sampler,
+        } push{format == RenderFormat::R16G16B16A16_FLOAT ? 1u : 0u,  // linear output (Auto HDR)
+               uint32_t(cmd.GetTexID()) ? uint32_t(cmd.GetTexID()) : menu_font_descriptor, blit_sampler,
                {2.0f / w, 2.0f / h}};
         list->setGraphicsPushConstants(0, &push, 0, sizeof(push));
         ResetDrawState(kDsPush);  // not a game draw: the next draw pushes its addresses again
@@ -3201,6 +3216,10 @@ struct Backend::Impl {
   struct FrameGenState {
     size_t hudless_command = ~size_t(0);  // f.commands index of the draw after which the copy is taken
     std::unique_ptr<RenderTexture> hudless[2], output;  // output: as the front buffer
+    std::unique_ptr<RenderTextureView> hudless_views[2];
+    uint32_t hudless_descriptors[2] = {};  // for Auto HDR's present (it keeps the HUD at SDR white)
+    bool for_hdr = false;                  // taken for Auto HDR (also without frame generation)
+    int last = 0;                          // the copy taken last (frame generation flips current)
     uint32_t width = 0, height = 0, output_descriptor = 0;
     RenderFormat format = RenderFormat::UNKNOWN, output_format = RenderFormat::UNKNOWN;
     int current = 0;
@@ -3213,14 +3232,21 @@ struct Backend::Impl {
     if (!t || !t->texture || t->msaa) return;
     const uint32_t w = Sz(1280, t->scale), h = Sz(720, t->scale);
     if (fg.width != w || fg.height != h || fg.format != t->format) {
-      for (auto& h2 : fg.hudless) {
+      for (int i = 0; i < 2; i++) {
         RenderTextureDesc d = RenderTextureDesc::ColorTarget(w, h, t->format);
-        h2 = device->createTexture(d);
+        fg.hudless_views[i].reset();
+        fg.hudless[i] = device->createTexture(d);
+        if (!fg.hudless[i]) continue;
+        fg.hudless_views[i] = fg.hudless[i]->createTextureView(RenderTextureViewDesc::Texture2D(t->format));
+        if (!fg.hudless_descriptors[i]) fg.hudless_descriptors[i] = AllocDescriptor();
+        texture_set->setTexture(fg.hudless_descriptors[i], fg.hudless[i].get(), RenderTextureLayout::SHADER_READ,
+                                fg.hudless_views[i].get());
       }
       fg.width = w, fg.height = h, fg.format = t->format;
       fg.have_previous = false;
     }
     RenderTexture* dst = fg.hudless[fg.current].get();
+    fg.last = fg.current;
     InvalidateDrawState();
     Transition(list, t->texture.get(), RenderTextureLayout::COPY_SOURCE);
     Transition(list, dst, RenderTextureLayout::COPY_DEST);
@@ -8468,9 +8494,9 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
   s.taa.gbuffer_stencil = 0;
   s.fg.captured = false;
   s.fg.hudless_command = ~size_t(0);
-  if (s.taa.active && REXCVAR_GET(gtav_native_metalfx_framegen) && !s.fg.failed) {
+  if ((s.taa.active && REXCVAR_GET(gtav_native_metalfx_framegen) && !s.fg.failed) || s.fg.for_hdr) {
     size_t last = ~size_t(0), before = ~size_t(0);
-    for (size_t ci = s.taa.resolve_command + 1; ci < f.commands.size(); ci++) {
+    for (size_t ci = s.taa.active ? s.taa.resolve_command + 1 : 0; ci < f.commands.size(); ci++) {
       if (f.commands[ci].kind != CommandKind::kResolve) continue;
       const auto& rc = f.resolves[f.commands[ci].index];
       const uint32_t* words = rc.dest_words + 7;
@@ -8942,9 +8968,14 @@ void Backend::DrawCounter(RenderCommandList* list, uint32_t value, int32_t x, in
   impl_->DrawCounter(list, value, x, y, scale, target_format);
 }
 
-void Backend::Blit(RenderCommandList* list, uint32_t descriptor, RenderFormat target_format) {
-  impl_->BlitTo(list, descriptor, target_format);
+void Backend::Blit(RenderCommandList* list, uint32_t descriptor, RenderFormat target_format, uint32_t mode,
+                   float scale, bool hudless) {
+  const auto& fg = impl_->fg;
+  const uint32_t hud = hudless && fg.captured && fg.hudless[fg.last] ? fg.hudless_descriptors[fg.last] : 0;
+  impl_->BlitTo(list, descriptor, target_format, false, mode, scale, hud);
 }
+
+void Backend::SetHudlessForHdr(bool on) { impl_->fg.for_hdr = on; }
 
 uint32_t Backend::AmbientShrink(RenderCommandList* list, uint32_t descriptor) {
   return impl_->AmbientShrink(list, descriptor);

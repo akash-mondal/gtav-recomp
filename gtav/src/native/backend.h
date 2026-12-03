@@ -93,7 +93,13 @@ class Backend {
   void WriteDump();
 
   // Draws `descriptor` (a 2D texture in the heap) over the bound framebuffer.
-  void Blit(plume::RenderCommandList* list, uint32_t descriptor, plume::RenderFormat target_format);
+  // mode, scale: the present options of native_blit.hlsl's PSMain (1: Xbox 360 TV look, 2: Auto HDR
+  // up to scale). hudless: with Auto HDR, keep the HUD at SDR white (the frame's HUD-less copy).
+  static constexpr uint32_t kPresentTvLook = 1, kPresentHdr = 2;
+  void Blit(plume::RenderCommandList* list, uint32_t descriptor, plume::RenderFormat target_format, uint32_t mode = 0,
+            float scale = 1.0f, bool hudless = false);
+  // Auto HDR: take the frame's HUD-less copy (as frame generation does) also without frame generation.
+  void SetHudlessForHdr(bool on);
 
   // Ambient bars: shrinks `descriptor` into a tiny target of the backend's (binding its framebuffer:
   // the caller binds its own again) and returns that target's descriptor, 0 when unavailable;

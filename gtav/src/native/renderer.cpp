@@ -4,6 +4,7 @@
 #include "../linux_threads.h"
 
 #include "backend.h"
+#include "display_hdr.h"
 #include "deferred_list.h"
 #include "capture.h"
 #include "frame.h"
@@ -82,6 +83,9 @@ REXCVAR_DEFINE_BOOL(gtav_native_record_thread, false, "GTAV",
 REXCVAR_DECLARE(int32_t, gtav_native_record_workers);
 REXCVAR_DECLARE(int32_t, gtav_fps_limit);
 REXCVAR_DECLARE(bool, gtav_native_metalfx_framegen);
+REXCVAR_DECLARE(bool, gtav_native_tv_look);
+REXCVAR_DECLARE(bool, gtav_native_hdr);
+REXCVAR_DECLARE(double, gtav_native_hdr_peak);
 REXCVAR_DEFINE_BOOL(gtav_native_metal_pacing, true, "GTAV",
                     "Metal with --gtav_fps_limit: every frame stays on screen 1/limit s, on the display's refresh "
                     "grid (at 30 fps on a 120 Hz screen: 4 refreshes each, not 3 or 5)");
@@ -965,6 +969,12 @@ class Renderer {
     queue_cmd_ = device_->createCommandQueue(plume::RenderCommandListType::DIRECT);
     // Init steps are logged: a cold first boot after a rebuild sometimes never got past here.
     REXLOG_INFO("[native] init: queue created, creating the swap chain");
+    menu::LoadSettings();
+#ifdef __APPLE__
+    // Auto HDR: an RGBA16Float swap chain in extended linear sRGB (Metal only; read at start).
+    hdr_ = REXCVAR_GET(gtav_native_hdr) && REXCVAR_GET(gtav_native_api) == "metal" && render_window_.view;
+    if (hdr_) swap_format_ = plume::RenderFormat::R16G16B16A16_FLOAT;
+#endif
     swapchain_ = queue_cmd_->createSwapChain(
         plume::RenderSwapChainDesc(
 #if defined(__APPLE__) || defined(__ANDROID__)
@@ -972,8 +982,14 @@ class Renderer {
 #else
             window_,
 #endif
-            kSwapchainFormat, kSwapchainBuffers));
-    menu::LoadSettings();
+            swap_format_, kSwapchainBuffers));
+#ifdef __APPLE__
+    if (hdr_ && !display_hdr::ConfigureLayer(render_window_.view, true)) {
+      REXLOG_INFO("[native] Auto HDR: the layer cannot show extended dynamic range");
+    }
+    if (hdr_) REXLOG_INFO("[native] Auto HDR on: screen headroom {:.2f}x SDR white", display_hdr::Headroom());
+    backend_.SetHudlessForHdr(hdr_);
+#endif
     vsync_ = REXCVAR_GET(gtav_native_vsync);
     swapchain_->setVsyncEnabled(vsync_);
     REXLOG_INFO("[native] init: swap chain created, resizing");
@@ -1030,8 +1046,11 @@ class Renderer {
       std::lock_guard lock(present_mutex_);
       swapchain_.reset();  // destroys the old VkSurface before one is made on the window again
       render_window_ = now;
-      swapchain_ = queue_cmd_->createSwapChain(plume::RenderSwapChainDesc(render_window_, kSwapchainFormat,
+      swapchain_ = queue_cmd_->createSwapChain(plume::RenderSwapChainDesc(render_window_, swap_format_,
                                                                           kSwapchainBuffers));
+#ifdef __APPLE__
+      if (hdr_) display_hdr::ConfigureLayer(render_window_.view, true);
+#endif
       swapchain_->setVsyncEnabled(vsync_);
     }
     if (!swapchain_->resize()) {  // retried in a second
@@ -1434,7 +1453,9 @@ class Renderer {
   // The frame into the window (bound: swap chain image `image`): MetalFX upscaling, the phone's
   // bars, then the frame counter and the menu over it. The game's frame and a generated one alike.
   void DrawWindow(plume::RenderCommandList* list, const plume::RenderFramebuffer* fb, plume::RenderTexture* front,
-                  uint32_t front_descriptor, ImDrawData* menu_data, bool upscale = true) {
+                  uint32_t front_descriptor, ImDrawData* menu_data, bool upscale = true, bool sdr = false) {
+    // sdr: an 8-bit target of the swap chain's own format (the capture bundle), not the HDR swap chain.
+    const plume::RenderFormat target_format = sdr ? kSwapchainFormat : swap_format_;
     uint32_t w = swapchain_->getWidth(), h = swapchain_->getHeight();
     list->setFramebuffer(fb);
     list->setViewports(plume::RenderViewport(0, 0, float(w), float(h)));
@@ -1470,14 +1491,15 @@ class Renderer {
           list->setViewports(plume::RenderViewport(0, 0, fw, fh));
           list->setScissors(plume::RenderRect(0, 0, int32_t(w), int32_t(h)));
           backend_.AmbientFill(list, ambient, w, h, float(REXCVAR_GET(gtav_native_ambient_brightness)) / 100.0f,
-                               kSwapchainFormat);
+                               target_format);
         } else {
           list->clearColor(0, plume::RenderColor(0.0f, 0.0f, 0.0f, 1.0f));
         }
         list->setViewports(plume::RenderViewport((fw - vw) * 0.5f, (fh - vh) * 0.5f, vw, vh));
       }
 #endif
-      backend_.Blit(list, present_descriptor, kSwapchainFormat);
+      const uint32_t mode = sdr ? PresentMode() & ~Backend::kPresentHdr : PresentMode();
+      backend_.Blit(list, present_descriptor, target_format, mode, PresentPeak(), hdr_ && !sdr);
 #if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IPHONE)
       list->setViewports(plume::RenderViewport(0, 0, float(w), float(h)));
 #endif
@@ -1485,8 +1507,8 @@ class Renderer {
       list->clearColor(0, plume::RenderColor(0.12f, 0.0f, 0.12f, 1.0f));
     }
     if (backend_ok_ && REXCVAR_GET(gtav_native_fps))
-      backend_.DrawCounter(list, fps_value_, 8, 8, std::max(1u, h / 720), kSwapchainFormat);
-    if (menu_data) backend_.DrawMenu(list, menu_data, kSwapchainFormat);
+      backend_.DrawCounter(list, fps_value_, 8, 8, std::max(1u, h / 720), target_format);
+    if (menu_data) backend_.DrawMenu(list, menu_data, target_format);
   }
 
   // MetalFX frame generation (--gtav_native_metalfx_framegen): before the game's frame, the frame
@@ -1840,7 +1862,7 @@ class Renderer {
       // GTAV_FRAMEGEN_SHOT=1 (testing): shots of the generated frame instead of the game's.
       static const bool framegen_shot = std::getenv("GTAV_FRAMEGEN_SHOT") != nullptr;
       backend_.Blit(list_, framegen_shot && generated_descriptor_ ? generated_descriptor_ : front_descriptor,
-                    plume::RenderFormat::R8G8B8A8_UNORM);
+                    plume::RenderFormat::R8G8B8A8_UNORM, REXCVAR_GET(gtav_native_tv_look) ? Backend::kPresentTvLook : 0);
       list_->barriers(plume::RenderBarrierStage::COPY,
                       plume::RenderTextureBarrier(shot_tex_.get(), plume::RenderTextureLayout::COPY_SOURCE));
       list_->copyTextureRegion(plume::RenderTextureCopyLocation::PlacedFootprint(
@@ -1969,7 +1991,7 @@ class Renderer {
     for (int i = 0; i < 1; i++) {
       list_->barriers(plume::RenderBarrierStage::GRAPHICS,
                       plume::RenderTextureBarrier(capture_tex_[i].get(), plume::RenderTextureLayout::COLOR_WRITE));
-      DrawWindow(list_, capture_fb_[i].get(), front, front_descriptor, menu_data);
+      DrawWindow(list_, capture_fb_[i].get(), front, front_descriptor, menu_data, true, true);
       list_->barriers(plume::RenderBarrierStage::COPY,
                       plume::RenderTextureBarrier(capture_tex_[i].get(), plume::RenderTextureLayout::COPY_SOURCE));
       list_->copyTextureRegion(plume::RenderTextureCopyLocation::PlacedFootprint(capture_rb_[i].get(), kSwapchainFormat,
@@ -2411,6 +2433,16 @@ class Renderer {
 #ifdef __APPLE__
   SDL_MetalView metal_view_ = nullptr;
   plume::RenderWindow render_window_ = {};
+  // Auto HDR (--gtav_native_hdr, read at start): the swap chain's format and the present's options.
+  bool hdr_ = false;
+  plume::RenderFormat swap_format_ = kSwapchainFormat;
+  uint32_t PresentMode() const {
+    return (REXCVAR_GET(gtav_native_tv_look) ? Backend::kPresentTvLook : 0) | (hdr_ ? Backend::kPresentHdr : 0);
+  }
+  float PresentPeak() const {
+    return hdr_ ? std::clamp(std::min(float(REXCVAR_GET(gtav_native_hdr_peak)), display_hdr::Headroom()), 1.0f, 16.0f)
+                : 1.0f;
+  }
   static inline std::atomic<bool> ios_background_{false}, ios_drained_{false};
 #elif defined(__ANDROID__)
   plume::RenderWindow render_window_ = nullptr;  // ANativeWindow* of SDLActivity's surface

@@ -2,7 +2,8 @@
 // layout: texture heap in set 0, samplers in set 3.
 
 struct PushConstants {
-    uint2 Unused;        // formerly the vertex device address; kept so the layout stays 24 bytes
+    uint LinearOutput;   // 1: an extended linear sRGB target (Auto HDR)
+    uint Unused;         // (formerly the vertex device address: the layout stays 24 bytes)
     uint TextureIndex;
     uint SamplerIndex;
     float2 InvHalfSize;  // 2 / display size
@@ -23,5 +24,7 @@ void VSMenu([[vk::location(0)]] float2 pos : POSITION, [[vk::location(1)]] float
 }
 
 float4 PSMenu(float4 position : SV_Position, float2 uv : TEXCOORD0, float4 color : COLOR0) : SV_Target {
-    return color * g_Textures[g_Push.TextureIndex].SampleLevel(g_Samplers[g_Push.SamplerIndex], uv, 0);
+    float4 c = color * g_Textures[g_Push.TextureIndex].SampleLevel(g_Samplers[g_Push.SamplerIndex], uv, 0);
+    if (g_Push.LinearOutput) c.rgb = pow(saturate(c.rgb), 2.2);
+    return c;
 }

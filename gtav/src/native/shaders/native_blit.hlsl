@@ -20,8 +20,44 @@ void VSMain(uint id : SV_VertexID, out float4 position : SV_Position, out float2
     position = float4(uv * 2.0 - 1.0, 0.0, 1.0);  // Vulkan: y = -1 is the top of the target
 }
 
+// Present (Mode bits; 0 for the other blits):
+// 1: Xbox 360 TV look. The Xbox drove TVs (gamma ~2.5, video black level) and GTA V was graded on
+//    them; shown on a computer or phone screen as is (gamma 2.2) the picture is washed out: lifted
+//    blacks and shadows, pale colours, a little cool. Measured against an Xbox 360 capture (day and
+//    night, 12-03): black at 14/255, then gamma 1.16, warmer white balance.
+// 2: Auto HDR into an extended linear sRGB swap chain (1.0 = the screen's SDR white). Scale: the
+//    brightest value to use (the screen's EDR headroom, capped). Highlights (the sun, sky, lights,
+//    reflections) are expanded towards it, mid-tones and shadows stay as in SDR. SourceMinusDest.x:
+//    the frame without its HUD (0: none), whose difference from the frame marks the HUD, which is
+//    kept at SDR white.
+float3 TvLook(float3 c) {
+    c = pow(saturate((c - 0.054) / (1.0 - 0.054)), 1.16);
+    return saturate(c * float3(1.033, 0.991, 0.976));
+}
+
 float4 PSMain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
-    return float4(g_Textures[g_Push.TextureIndex].SampleLevel(g_Samplers[g_Push.SamplerIndex], uv, 0).rgb, 1.0);
+    float3 c = g_Textures[g_Push.TextureIndex].SampleLevel(g_Samplers[g_Push.SamplerIndex], uv, 0).rgb;
+    if (g_Push.Mode & 1) c = TvLook(c);
+    if (g_Push.Mode & 2) {
+        float3 sdr = pow(saturate(c), 2.2);
+        float hud = 0.0;
+        if (g_Push.SourceMinusDest.x != 0) {
+            float3 scene = g_Textures[g_Push.SourceMinusDest.x].SampleLevel(g_Samplers[g_Push.SamplerIndex], uv, 0).rgb;
+            if (g_Push.Mode & 1) scene = TvLook(scene);
+            float3 d = abs(saturate(c) - saturate(scene));
+            hud = saturate(max(d.r, max(d.g, d.b)) * 12.0 - 0.25);
+        }
+        float luma = dot(sdr, float3(0.2126, 0.7152, 0.0722));
+        // Gain 1 below the knee, up to the peak at SDR white; smooth (C1) in between.
+        const float kKnee = 0.4;
+        float t = saturate((luma - kKnee) / (1.0 - kKnee));
+        float gain = 1.0 + (max(g_Push.Scale, 1.0) - 1.0) * t * t * t;
+        float3 hdr = sdr * gain;
+        // The brightest highlights towards white, as a camera or an eye sees them (no neon hues).
+        hdr = lerp(hdr, dot(hdr, float3(0.2126, 0.7152, 0.0722)), 0.25 * t * t);
+        return float4(lerp(hdr, sdr, hud), 1.0);
+    }
+    return float4(c, 1.0);
 }
 
 // Depth resolve: copy depth texels (depth-aspect view of the depth target) into an R32_FLOAT
@@ -117,7 +153,9 @@ float4 PSDigits(float4 position : SV_Position) : SV_Target {
               ((s & 0x04) && Segment(c, float4(11, 12, 14, 22))) || ((s & 0x08) && Segment(c, float4(2, 21, 12, 24))) ||
               ((s & 0x10) && Segment(c, float4(0, 12, 3, 22))) || ((s & 0x20) && Segment(c, float4(0, 2, 3, 12))) ||
               ((s & 0x40) && Segment(c, float4(2, 10.5, 12, 13.5)));
-    return on ? float4(0.2, 1.0, 0.3, 1.0) : float4(0.0, 0.0, 0.0, 0.6);
+    float4 color = on ? float4(0.2, 1.0, 0.3, 1.0) : float4(0.0, 0.0, 0.0, 0.6);
+    if (g_Push.Mode & 4) color.rgb = pow(color.rgb, 2.2);  // linear output (Auto HDR)
+    return color;
 }
 
 // Tree-orb diagnostic (F11 "flat" modes): replaces a guest pixel shader with magenta in RT0, no
@@ -168,5 +206,8 @@ float4 PSAmbientFill(float4 position : SV_Position) : SV_Target {
                                                                    uv + float2(x, y) * 0.5 / size, 0).rgb;
             weight += w;
         }
-    return float4(sum / weight * g_Push.Scale, 1.0);
+    float3 c = sum / weight;
+    if (g_Push.Mode & 1) c = TvLook(c);
+    if (g_Push.Mode & 4) c = pow(saturate(c), 2.2);  // linear output (Auto HDR)
+    return float4(c * g_Push.Scale, 1.0);
 }
