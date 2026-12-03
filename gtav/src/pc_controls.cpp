@@ -311,6 +311,7 @@ void Select(PPCContext& ctx, uint8_t* base, uint32_t ped, int request) {
 }  // namespace
 
 REXCVAR_DECLARE(bool, gtav_widescreen);
+REXCVAR_DECLARE(double, gtav_hud_scale);
 #if defined(__APPLE__) && TARGET_OS_IPHONE
 extern "C" float gtav_ios_hud_safe_zone();
 #endif
@@ -449,7 +450,7 @@ REX_HOOK_RAW(sub_82CE9CA8) {
       }
     }
 #if defined(__APPLE__) && TARGET_OS_IPHONE
-    if (REXCVAR_GET(gtav_widescreen)) {
+    if (REXCVAR_GET(gtav_widescreen) && REXCVAR_GET(gtav_hud_scale) > 1.001) {  // (the HUD as the game lays it out)
       static auto next_zone = now;
       // Within the game's own 0..10, written when it differs, never with the pause menu open (its
       // settings page owns the value then).

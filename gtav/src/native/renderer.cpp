@@ -134,7 +134,7 @@ REXCVAR_DEFINE_BOOL(gtav_native_metalfx, true, "GTAV",
 REXCVAR_DEFINE_BOOL(gtav_widescreen, GTAV_WIDESCREEN_DEFAULT, "GTAV",
                     "Widescreen: the game's 16:9 aspect ratio is replaced by the screen's (a wider view, no "
                     "bars; the HUD laid out for the wider screen). Off: the Xbox's 16:9 picture. Read at start");
-REXCVAR_DEFINE_DOUBLE(gtav_hud_scale, 0.0, "GTAV",
+REXCVAR_DEFINE_DOUBLE(gtav_hud_scale, 1.0, "GTAV",
                       "HUD size: the HUD shown this many times larger (1: the game's own size), still inside the "
                       "screen's safe area; 0: automatic, from the screen's physical size (~1.35 on a phone, 1 on "
                       "an iPad or a Mac). Live");
@@ -2481,14 +2481,14 @@ class Renderer {
     const float s = std::clamp(HudScaleSetting(), 1.0f, 1.6f);
     return s > 1.001f && backend_ok_ && backend_.HudlessCaptured() ? s : 1.0f;
   }
-  // Widescreen: the screen's shape while the game draws its world; 16:9 with the blurred side bars
-  // for the logos, videos and loading screens (made for 16:9: they were stretched), after a second
-  // without a world (no switching on the odd frame without one).
+  // Widescreen: the screen's shape while the game draws its world or its pause menu; 16:9 with the
+  // blurred side bars for the logos, videos and loading screens (made for 16:9: they were
+  // stretched), after a second without a world (no switching on the odd frame without one).
   int frames_without_world_ = 0;
   float ShownAspect() {
     if (backend_ok_ && backend_.SceneThisFrame()) frames_without_world_ = 0;
     else frames_without_world_ = std::min(frames_without_world_ + 1, 1000);
-    return frames_without_world_ > 30 ? 16.0f / 9.0f : WidescreenAspect();
+    return frames_without_world_ > 30 && !PauseMenuOpen() ? 16.0f / 9.0f : WidescreenAspect();
   }
   float PresentPeak() const {
     return hdr_ ? std::clamp(std::min(float(REXCVAR_GET(gtav_native_hdr_peak)), display_hdr::Headroom()), 1.0f, 16.0f)
