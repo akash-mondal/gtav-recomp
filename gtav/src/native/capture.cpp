@@ -1137,8 +1137,12 @@ static DrawCommand* RecordDraw(uint32_t device, bool indexed, uint32_t primitive
       d.streams[s].endian = word1 & 3;
       d.streams[s].offset = g_bound.streams[s][1];
       d.streams[s].stride = g_bound.streams[s][2];
+      d.streams[s].sample =
+          CaptureSample(REX_KERNEL_MEMORY()->TranslatePhysical(d.streams[s].address), d.streams[s].size);
     }
   }
+  if (d.indexed && d.index_address && !d.inline_index_size)
+    d.index_sample = CaptureSample(REX_KERNEL_MEMORY()->TranslatePhysical(d.index_address), d.index_size);
   for (int i = 0; i < 4; i++) d.render_targets[i] = be32(dev + d3d::kDevRenderTargets + 4 * i);
   d.depth_stencil = be32(dev + d3d::kDevDepthStencil);
   if (REXCVAR_GET(gtav_native_check_draw_data))

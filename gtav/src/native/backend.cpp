@@ -1868,6 +1868,7 @@ struct CachedBuffer {
   // Its contents changed after it was made: rewritten in place by the game (the player car's
   // deformed vertices), so the sampled check is not trusted for it any more (ValidateBuffer).
   bool rewritten = false;
+  uint64_t changed_frame = 0;  // frame its contents last changed (ValidateBuffer's torn check)
   WatchState watch;
   // Hashed ahead on the hash pool at the start of the frame (PreHash): valid for pre_frame.
   uint64_t pre_frame = ~0ull, pre_index = 0, pre_size = 0;
@@ -2183,6 +2184,7 @@ struct Backend::Impl {
   std::vector<PreHashItem> prehash_next, prehash_now;
   std::unique_ptr<HashPool> hash_pool;  // after the vectors: destroyed (and finished) first
   uint64_t prehash_hits = 0, prehash_late = 0, prehash_misses = 0;
+  std::atomic<uint64_t> torn_kept{0};  // ValidateBuffer kept a stable buffer over torn guest bytes
   double prehash_ms = 0;
   bool prehash_on = false;
 
@@ -6309,11 +6311,18 @@ struct Backend::Impl {
     return a;
   }
 
+  // The whole guest buffer a draw was issued with and its CaptureSample then (ValidateBuffer).
+  struct TornCheck {
+    const uint8_t* data = nullptr;
+    uint32_t size = 0, sample = 0;
+  };
+  static constexpr uint64_t kStableFrames = 30;
   // The converted (host-endian, repacked) copy of a guest vertex or index buffer, cached by guest
   // range and content (the entry DrawFront looked up), checked against the guest bytes once a frame.
   template <class F>
   const RenderBuffer* ValidateBuffer(RecordContext& rc, CachedBuffer& b, uint64_t key, uint32_t physical,
-                                     const uint8_t* guest, uint64_t guest_size, uint64_t host_size, const F& convert) {
+                                     const uint8_t* guest, uint64_t guest_size, uint64_t host_size, const F& convert,
+                                     const TornCheck& torn) {
     // (checked this frame: the buffer is not replaced again before the next one)
     if (b.checked_frame.load(std::memory_order_acquire) == frame) return b.buffer.get();
     std::lock_guard lock(CacheLock(key));
@@ -6364,6 +6373,16 @@ struct Backend::Impl {
     }
     content = pre ? pre->raw : Hash(guest, guest_size);
     if (prehash_on && guest_size <= kSmallBuffer) rc.prehash_next.push_back({key, guest, guest_size, {}});
+    // A buffer unchanged for a while whose bytes changed after the draw was issued: the game is
+    // rewriting that memory in place (streaming reloading into it) while this frame records. Its
+    // torn bytes drew huge stretched triangles for one frame, in the shadow map too (12-03, the
+    // iPhone around Mirror Park: ~1 every 40 s). The copy stays; next frame checks again.
+    if (b.buffer && b.content != content && b.size == host_size && torn.data &&
+        frame - b.changed_frame >= kStableFrames && CaptureSample(torn.data, torn.size) != torn.sample) {
+      torn_kept.fetch_add(1, std::memory_order_relaxed);
+      b.checked_frame.store(frame, std::memory_order_release);
+      return b.buffer.get();
+    }
     b.full_frame = frame;
     if (guest_size > kSmallBuffer) b.sampled = SampledHash(guest, guest_size);
     if (!b.buffer || b.content != content || b.size != host_size) {
@@ -6383,6 +6402,7 @@ struct Backend::Impl {
       rc.conv_bytes[3] += host_size;
       rc.conv_draws[3]++;
       b.content = content;
+      b.changed_frame = frame;
       rc.buffer_bytes += host_size - b.size;
       b.size = host_size;
     }
@@ -6752,9 +6772,10 @@ struct Backend::Impl {
         }
         ref = RenderBufferReference(a.buffer, a.offset);
       } else {
+        const TornCheck torn{REX_KERNEL_MEMORY()->TranslatePhysical(sb.address), sb.size, sb.sample};
         ref = RenderBufferReference(ValidateBuffer(rc, *rec.stream_buffer[s], rec.stream_key[s], sb.address + sb.offset,
                                                    guest, uint64_t(vertices) * stride, uint64_t(vertices) * host_stride,
-                                                   convert));
+                                                   convert, torn));
       }
       views[slot_count] = RenderVertexBufferView(ref, uint32_t(vertices) * host_stride);
       slots[slot_count++] = RenderInputSlot(s, host_stride);
@@ -6907,8 +6928,9 @@ struct Backend::Impl {
         ConvertInto(rc, a.cpu, ix.bytes, [&](uint8_t* out) { swap(out, guest); });
         ib_ref = RenderBufferReference(a.buffer, a.offset);
       } else {
+        const TornCheck torn{REX_KERNEL_MEMORY()->TranslatePhysical(d.index_address), d.index_size, d.index_sample};
         ib_ref = RenderBufferReference(ValidateBuffer(rc, *rec.index_buffer, rec.index_key, d.index_address, guest,
-                                                      d.index_size, d.index_size, swap));
+                                                      d.index_size, d.index_size, swap, torn));
       }
       RenderIndexBufferView view(ib_ref, ix.bytes, d.index32 ? RenderFormat::R32_UINT : RenderFormat::R16_UINT);
       bind_index(view);
@@ -8500,6 +8522,8 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
                   "{:.0f} pipeline binds",
                   t.descriptor_ms / n, s.slot_memo_hits / n, s.block_memo_hits / n, s.stat_pipeline_binds / n);
       s.stat_pipeline_binds = 0;
+      if (const uint64_t torn = s.torn_kept.exchange(0, std::memory_order_relaxed))
+        REXLOG_INFO("[native]   torn buffers kept: {} (rewritten in place after their draw was issued)", torn);
       if (s.prehash_on) {
         REXLOG_INFO("[native]   hashed ahead per frame: {:.0f} used, {:.0f} not ready yet, {:.0f} not listed "
                     "(hashed on the render thread), {:.2f} ms to start",

@@ -36,7 +36,21 @@ struct StreamBinding {
   uint32_t size = 0;     // bytes, from the vertex buffer's fetch constant
   uint32_t offset = 0, stride = 0;
   uint32_t endian = 0;   // fetch constant endian mode (xenos::Endian)
+  uint32_t sample = 0;   // CaptureSample of [address, address + size) at the D3D call
 };
+
+// A small fingerprint of a buffer (16 runs of 16 bytes), taken at the D3D call and again when the
+// renderer is about to replace a buffer that had been stable: unequal means the game rewrote that
+// memory after issuing the draw (ValidateBuffer).
+inline uint32_t CaptureSample(const uint8_t* p, uint32_t size) {
+  uint32_t h = 2166136261u ^ size;
+  if (!p) return h;
+  for (uint32_t k = 0; k < 16; k++) {
+    const uint32_t at = uint32_t(uint64_t(size) * k / 16);
+    for (uint32_t b = 0; b < 16 && at + b < size; b++) h = (h ^ p[at + b]) * 16777619u;
+  }
+  return h;
+}
 
 enum class CommandKind : uint8_t { kDraw, kClear, kResolve, kQuery };
 
@@ -49,6 +63,7 @@ struct DrawCommand {
   int32_t base_vertex = 0;
   uint32_t start = 0, count = 0;
   uint32_t index_address = 0, index_size = 0;  // guest physical, bytes
+  uint32_t index_sample = 0;                   // CaptureSample of the index buffer at the D3D call
   // BeginVertices/EndVertices draws: stream 0 is CPU-written data copied into the arena.
   uint32_t inline_vertices = 0, inline_size = 0;
   // BeginIndexedVertices draws: the CPU-written indices, copied into the arena as well.
