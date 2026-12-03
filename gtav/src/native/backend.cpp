@@ -109,6 +109,9 @@ REXCVAR_DEFINE_INT32(gtav_native_texture_recheck_frames, 30, "GTAV",
 #endif
 REXCVAR_DEFINE_INT32(gtav_native_texture_sample_frames, GTAV_TEXTURE_SAMPLE_FRAMES_DEFAULT, "GTAV",
                      "Frames between the sampled checks of a large cached texture (1: every frame it is used)");
+REXCVAR_DEFINE_BOOL(gtav_native_torn_log, false, "GTAV",
+                    "Diagnostic: log the guest range of each torn buffer ValidateBuffer keeps and of each "
+                    "resolve written back to guest memory (to match the two up)");
 REXCVAR_DEFINE_BOOL(gtav_native_exact_cache, false, "GTAV",
                     "Check cached vertex/index buffers and textures with a full content hash every frame "
                     "(no sampled-hash shortcut for large ones)");
@@ -6314,7 +6317,7 @@ struct Backend::Impl {
   // The whole guest buffer a draw was issued with and its CaptureSample then (ValidateBuffer).
   struct TornCheck {
     const uint8_t* data = nullptr;
-    uint32_t size = 0, sample = 0;
+    uint32_t size = 0, sample = 0, address = 0;
   };
   static constexpr uint64_t kStableFrames = 30;
   // The converted (host-endian, repacked) copy of a guest vertex or index buffer, cached by guest
@@ -6380,6 +6383,13 @@ struct Backend::Impl {
     if (b.buffer && b.content != content && b.size == host_size && torn.data &&
         frame - b.changed_frame >= kStableFrames && CaptureSample(torn.data, torn.size) != torn.sample) {
       torn_kept.fetch_add(1, std::memory_order_relaxed);
+      if (REXCVAR_GET(gtav_native_torn_log)) {
+        static std::atomic<uint32_t> logged{0};
+        if (logged++ < 400)
+          REXLOG_INFO("[torn] buffer {:08X}+{:X} (draw range {:08X}+{:X}) frame {}, unchanged since frame {}", physical,
+                      guest_size, torn.address, torn.size, frame,
+                      b.changed_frame);
+      }
       b.checked_frame.store(frame, std::memory_order_release);
       return b.buffer.get();
     }
@@ -6772,7 +6782,7 @@ struct Backend::Impl {
         }
         ref = RenderBufferReference(a.buffer, a.offset);
       } else {
-        const TornCheck torn{REX_KERNEL_MEMORY()->TranslatePhysical(sb.address), sb.size, sb.sample};
+        const TornCheck torn{REX_KERNEL_MEMORY()->TranslatePhysical(sb.address), sb.size, sb.sample, sb.address};
         ref = RenderBufferReference(ValidateBuffer(rc, *rec.stream_buffer[s], rec.stream_key[s], sb.address + sb.offset,
                                                    guest, uint64_t(vertices) * stride, uint64_t(vertices) * host_stride,
                                                    convert, torn));
@@ -6928,7 +6938,8 @@ struct Backend::Impl {
         ConvertInto(rc, a.cpu, ix.bytes, [&](uint8_t* out) { swap(out, guest); });
         ib_ref = RenderBufferReference(a.buffer, a.offset);
       } else {
-        const TornCheck torn{REX_KERNEL_MEMORY()->TranslatePhysical(d.index_address), d.index_size, d.index_sample};
+        const TornCheck torn{REX_KERNEL_MEMORY()->TranslatePhysical(d.index_address), d.index_size, d.index_sample,
+                             d.index_address};
         ib_ref = RenderBufferReference(ValidateBuffer(rc, *rec.index_buffer, rec.index_key, d.index_address, guest,
                                                       d.index_size, d.index_size, swap, torn));
       }
@@ -8731,6 +8742,12 @@ void Backend::FrameComplete(uint32_t slot) {
           std::memcpy(guest, data + w.offset, w.size);
         }
         write_watch::Touch(w.address, w.size);  // a physical-view write: no fault to see it
+        if (REXCVAR_GET(gtav_native_torn_log)) {
+          static std::atomic<uint32_t> logged{0};
+          if (logged++ < 4000)
+            REXLOG_INFO("[torn] writeback {:08X}+{:X}{} at frame {}", w.address, w.size, w.r8_tiled ? " r8" : "",
+                        impl_->frame);
+        }
         // GTAV_DUMP_WRITEBACKS=1 (diagnostic): every frame's write-backs as logs/wb/<address>.bin (the
         // last frame's remain).
         static const bool dump_wb = std::getenv("GTAV_DUMP_WRITEBACKS") != nullptr;
