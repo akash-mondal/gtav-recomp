@@ -3347,6 +3347,48 @@ struct Backend::Impl {
   bool SceneDraw(const uint8_t* r, uint32_t dc, const RenderTarget* depth) const {
     return depth && (dc & 2) && regs::Depth(r).base == 0 && regs::Surface(r).pitch == 1280;
   }
+  // Ray tracing, step 0 (GTAV_RT_SURVEY=1): how much world geometry a sun-shadow ray tracer would
+  // hold. Per 300 frames: G-buffer draws whose positions are float3 (an acceleration structure can
+  // take them as they are), their triangles, those within 150 m of the camera, distinct meshes.
+  const bool rt_survey = std::getenv("GTAV_RT_SURVEY") != nullptr;
+  struct {
+    uint64_t draws = 0, float3 = 0, tris = 0, near_tris = 0, frames = 0, last_frame = 0;
+    std::unordered_set<uint64_t> meshes, near_meshes;
+  } rts;
+  void RtSurvey(const FramePacket& f, const DrawCommand& d) {
+    if (rts.last_frame != frame) {
+      rts.last_frame = frame;
+      if (++rts.frames % 300 == 0) {
+        REXLOG_INFO("[rt] per frame: {:.0f} depth-writing scene draws, {:.0f} with float3 positions, {:.0f}k triangles "
+                    "({:.0f}k within 150 m); {} distinct meshes ({} near) in 300 frames",
+                    rts.draws / 300.0, rts.float3 / 300.0, rts.tris / 300e3, rts.near_tris / 300e3, rts.meshes.size(),
+                    rts.near_meshes.size());
+        rts.draws = rts.float3 = rts.tris = rts.near_tris = 0;
+        rts.meshes.clear(), rts.near_meshes.clear();
+      }
+    }
+    rts.draws++;
+    bool float3 = false;
+    for (uint32_t i = 0; i < d.element_count; i++)
+      if (d.elements[i].usage == 0 && d.elements[i].usage_index == 0) float3 = d.elements[i].type == 0x2A23B9u;
+    if (!float3 || !d.vs_consts || (d.primitive != 4 && d.primitive != 5 && d.primitive != 6)) return;
+    rts.float3++;
+    const uint32_t tris = d.primitive == 4 ? d.count / 3 : d.count > 2 ? d.count - 2 : 0;
+    rts.tris += tris;
+    const uint8_t* c = f.At(d.vs_consts);
+    float pos[3];
+    for (int k = 0; k < 3; k++) {
+      const uint32_t v = be32(c + 48 + 4 * k);  // gWorld row 3: the mesh's origin
+      std::memcpy(&pos[k], &v, 4);
+    }
+    const float* eye = taa.has_view_inverse ? taa.view_inverse + 12 : nullptr;
+    float d2 = 0;
+    if (eye) for (int k = 0; k < 3; k++) d2 += (pos[k] - eye[k]) * (pos[k] - eye[k]);
+    const uint64_t mesh = (uint64_t(d.streams[0].address) << 32) ^ d.index_address ^ d.start ^ (uint64_t(d.count) << 20);
+    rts.meshes.insert(mesh);
+    if (eye && d2 < 150.0f * 150.0f) rts.near_tris += tris, rts.near_meshes.insert(mesh);
+  }
+
   // A G-buffer draw of a vehicle or ped (its stencil reference: the class, 0x80 the player, who
   // moves with the camera): its mesh and world matrix (see TemporalAA::MovingObject).
   void CaptureObject(const FramePacket& f, const DrawCommand& d, uint32_t stencil) {
@@ -6109,6 +6151,7 @@ struct Backend::Impl {
     const bool scene_draw = !taa.camera || taa.active ? SceneDraw(r, dc, depth) : false;
     if (scene_draw && !taa.camera) CaptureCamera(f, d);  // (also without anti-aliasing: captures, track log)
     if (scene_draw && taa.active && !taa.spatial && (dc & 1)) CaptureObject(f, d, regs::Read(r, regs::RB_STENCILREFMASK));
+    if (scene_draw && (dc & 4) && rt_survey) RtSurvey(f, d);  // (depth writes: the G-buffer and shadows' casters)
     if (count == 0 && !depth) {
       stat_skipped++;
       return false;
