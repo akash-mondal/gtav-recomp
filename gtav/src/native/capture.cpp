@@ -940,6 +940,13 @@ void FenceCopiesRecorded(uint64_t frame) {
     // with no report (11-27) and the memory line every 120 frames left the last seconds unseen.
     static const char* kThermalName[] = {"nominal", "fair", "serious", "critical"};
     big_alloc::Poll();
+    // The thermal state every 30 s at warning level as well (changes alone left a steady state unseen).
+    static auto next_thermal = std::chrono::steady_clock::now();
+    if (const auto now = std::chrono::steady_clock::now(); now >= next_thermal) {
+      next_thermal = now + std::chrono::seconds(30);
+      REXLOG_WARN("[native] iOS: thermal state {} (available {} MB)",
+                  kThermalName[std::clamp(gtav_ios_thermal_state(), 0, 3)], os_proc_available_memory() >> 20);
+    }
     gtav_ios_watch_system([](int kind, int value) {
       if (kind == 0)
         REXLOG_WARN("[native] iOS: thermal state now {} (available {} MB)", kThermalName[std::clamp(value, 0, 3)],
