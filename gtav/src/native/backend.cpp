@@ -5177,7 +5177,9 @@ struct Backend::Impl {
       n = {d.vs_hash, d.ps_hash, d.render_targets[0], d.depth_stencil, d.streams[0].address, d.streams[0].size,
            d.streams[0].stride, d.indexed ? d.index_address : 0, d.start, d.count, d.primitive, d.base_vertex,
            {}, uint8_t(d.snap_vertices != 0), 0, 0, 0, {},
-           DrawDataHash(d, [](uint32_t a) { return REX_KERNEL_MEMORY()->TranslatePhysical(a); })};
+           DrawDataHash(d, [](uint32_t a) { return REX_KERNEL_MEMORY()->TranslatePhysical(a); }),
+           regs::Color(f.At(d.regs), 0).base | uint32_t(regs::Color(f.At(d.regs), 0).format) << 12 |
+               regs::Surface(f.At(d.regs)).pitch << 16};
       const uint8_t* fetch = f.At(d.fetch);
       for (uint32_t slot = 0, k = 0; slot < 32 && k < 4; slot++) {
         uint32_t w0 = be32(fetch + slot * 24), w1 = be32(fetch + slot * 24 + 4);
@@ -5189,6 +5191,27 @@ struct Backend::Impl {
           uint32_t w = be32(c + 4 * i);
           std::memcpy(&n.vsc[i], &w, 4);
         }
+      }
+      if (d.ps_consts) {
+        const uint8_t* c = f.At(d.ps_consts);
+        uint64_t h = 1469598103934665603ull;
+        auto run = [&](uint32_t first, uint32_t count) {
+          for (uint32_t i = first * 16; i < (first + count) * 16; i++) h = (h ^ c[i]) * 1099511628211ull;
+          if (d.vs_hash == 0xE43FC991314379AEull)
+            for (uint32_t r = first; r < first + count; r++) {
+              float v[4];
+              for (int k = 0; k < 4; k++) {
+                uint32_t w = be32(c + r * 16 + k * 4);
+                std::memcpy(&v[k], &w, 4);
+              }
+              n.ps_consts += fmt::format(" c{}={:.4g},{:.4g},{:.4g},{:.4g}", r, v[0], v[1], v[2], v[3]);
+            }
+        };
+        if (d.ps_use)
+          for (const auto& r : d.ps_use->runs) run(r.first, r.count);
+        else
+          run(0, 256);
+        n.ps_hash_consts = h;
       }
       note = notes.size() - 1;
       skipped = stat_skipped + main_ctx.skipped, uploads = stat_textures, rewritten = stat_rewritten;
@@ -5207,6 +5230,10 @@ struct Backend::Impl {
     }
     if (take_notes) {
       auto& m = notes[note];
+      if (d.vs_hash == 0xE43FC991314379AEull && rec.slots) {  // the sun pass: its 2D descriptors per slot
+        m.ps_consts += " desc";
+        for (uint32_t slot = 0; slot < 16; slot++) m.ps_consts += fmt::format(" {}", rec.slots[slot]);
+      }
       m.skipped = stat_skipped + main_ctx.skipped != skipped;
       m.uploads = uint8_t(std::min<uint32_t>(stat_textures - uploads, 255));
       m.rewritten = stat_rewritten != rewritten;
@@ -6719,7 +6746,11 @@ struct Backend::Impl {
       uint32_t vertices = (sb.size - sb.offset) / stride;
       uint32_t host_stride = vl.host_stride[s];
       const bool snapped = d.snap_vertices && !inline_data && !rec.indirect;
-      if (snapped) vertices = d.snap_vertices;  // the snapshot starts at vertex snap_first
+      // The snapshot starts at vertex snap_first, each stream with the bytes it had (as unsnapped
+      // streams have their own lengths). snap_vertices is the shortest stream's: applied to all,
+      // it cut the longer ones short, and their missing vertices drew huge triangles, which in the
+      // shadow maps shadowed everything (flat lighting for a frame on fence-copy-heavy frames).
+      if (snapped) vertices = d.snap_stream_bytes[s] ? d.snap_stream_bytes[s] / stride : d.snap_vertices;
       uint32_t rect_skip = 0;  // rect lists: only the vertices the rects use (RectGather)
       if (rect_cpu) {
         rect_skip = std::min(vertices, rect_min);
@@ -6821,8 +6852,23 @@ struct Backend::Impl {
           uint32_t bytes = inline_data ? d.inline_size : sb.size > sb.offset && sb.address ? sb.size - sb.offset : 0;
           if (!bytes) continue;
           auto a = ContextUpload(rc, bytes, 16);
-          std::memcpy(a.cpu, inline_data ? f.At(d.inline_vertices) : mem->TranslatePhysical(sb.address + sb.offset),
+          // Through the draw guard like the other streams: the tiled sun pass reads its 10,800 tile
+          // rects so, and torn copies of them lit nothing for a frame (flat lighting, no sun shadows)
+          // where the game streamed in place under unrecorded frames (12-03, first drive through).
+          std::memcpy(a.cpu,
+                      inline_data ? f.At(d.inline_vertices)
+                                  : draw_guard::View(sb.address + sb.offset, bytes, f.index, rc.guard_scratch[e.stream]),
                       bytes);
+          // A fence copy (the game passed the fence after this draw before it was recorded and may
+          // be writing the memory again): its bytes, from vertex snap_first, are what the draw read.
+          // The tiled sun pass took live, rewritten tile rects so and lit nothing for a frame (flat
+          // lighting, no sun shadows) on the first drive through streaming-heavy spots (12-03).
+          if (!inline_data && d.snap_vertices && d.snap_stream_bytes[e.stream]) {
+            const uint64_t lo = uint64_t(d.snap_first) * sb.stride;
+            if (lo < bytes)
+              std::memcpy(a.cpu + lo, f.At(d.snap_stream[e.stream]),
+                          size_t(std::min<uint64_t>(d.snap_stream_bytes[e.stream], bytes - lo)));
+          }
           raw[e.stream] = a.gpu;
         }
         uint8_t* record = shared_cpu + kIndirectFetchRecords + location * 32;
@@ -7472,6 +7518,7 @@ struct Backend::Impl {
   // Per-frame state of a frame in flight (see Backend::BeginFrame). The members above are the
   // state of the frame being recorded; EndFrame parks them here until the slot's fence passed.
   struct Parked {
+    uint64_t guest_frame = 0;  // the frame recorded with this slot (GTAV_TILE_LOG)
     UploadRing upload;
     std::vector<uint32_t> pending_free_descriptors;
     std::vector<std::unique_ptr<RenderTexture>> dead_textures;
@@ -7486,7 +7533,9 @@ struct Backend::Impl {
   Parked parked[Backend::kFramesInFlight];
   bool slot_targets = false;
 
+  uint64_t guest_frame = 0;  // of the frame being recorded
   void SwapFrameState(Parked& p) {
+    p.guest_frame = guest_frame;
     std::swap(upload, p.upload);
     std::swap(pending_free_descriptors, p.pending_free_descriptors);
     std::swap(dead_textures, p.dead_textures);
@@ -8194,6 +8243,7 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
   auto ms_since = [](SlowClock::time_point t) { return std::chrono::duration<double, std::milli>(SlowClock::now() - t).count(); };
   s.null_lookups = 0;
   s.frame++;
+  s.guest_frame = f.index;
   s.PreHash();
   if (int threads = REXCVAR_GET(gtav_native_convert_threads); threads > 0 && !s.converter_pool)
     s.converter_pool = std::make_unique<StreamConverter>(std::min(threads, 6));
@@ -8236,6 +8286,21 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
   s.far_snapshot_done = false;
   s.per_draw_budget = std::max(0, REXCVAR_GET(gtav_native_dump_rt_count));
   s.rt_draws_seen = 0;
+  // GTAV_DUMP_ON_VS=<vs hash> (diagnostic): dump the first frames (up to 3) that draw with it.
+  static const uint64_t dump_on_vs = [] { const char* e = std::getenv("GTAV_DUMP_ON_VS"); return e ? std::strtoull(e, nullptr, 16) : 0ull; }();
+  static int dump_on_vs_left = 3;
+  static const uint64_t dump_on_vs_after = [] { const char* e = std::getenv("GTAV_DUMP_ON_VS_AFTER"); return e ? std::strtoull(e, nullptr, 10) : 0ull; }();
+  // (only a frame where it appears: absent from the frame before)
+  static bool dump_on_vs_seen = true;
+  if (dump_on_vs) {
+    bool seen = false;
+    for (const auto& d : f.draws) seen = seen || d.vs_hash == dump_on_vs;
+    if (seen && !dump_on_vs_seen && dump_on_vs_left > 0 && !requested && f.index >= dump_on_vs_after) {
+      requested = true;
+      dump_on_vs_left--;
+    }
+    dump_on_vs_seen = seen;
+  }
   s.dumping = requested || (dump_at > 0 && f.index >= uint64_t(dump_at) && s.dump_frame == 0);
   if (s.dumping) {
     s.dump_frame = f.index;
@@ -8768,6 +8833,22 @@ void Backend::FrameComplete(uint32_t slot) {
           std::memcpy(guest, data + w.offset, w.size);
         }
         write_watch::Touch(w.address, w.size);  // a physical-view write: no fault to see it
+        // GTAV_TILE_LOG=1 (diagnostic): a line per frame about the sun's 80x45 tile records (raw
+        // 16-bit channel means, big-endian, and tiles whose first channel is 0).
+        static const bool tile_log = std::getenv("GTAV_TILE_LOG") != nullptr;
+        if (tile_log && w.address == 0x058C7000 && w.size >= 8) {
+          double sum[4] = {};
+          uint32_t zero = 0, n = uint32_t(w.size / 8);
+          for (uint32_t i = 0; i < n; i++)
+            for (int c = 0; c < 4; c++) {
+              const uint8_t* q = guest + i * 8 + c * 2;
+              const uint32_t v = uint32_t(q[0]) << 8 | q[1];
+              sum[c] += v;
+              if (c == 0 && v == 0) zero++;
+            }
+          REXLOG_INFO("[tiles] frame {} means {:.0f} {:.0f} {:.0f} {:.0f}, first channel 0 in {} of {}", p.guest_frame,
+                      sum[0] / n, sum[1] / n, sum[2] / n, sum[3] / n, zero, n);
+        }
         if (REXCVAR_GET(gtav_native_torn_log)) {
           static std::atomic<uint32_t> logged{0};
           if (logged++ < 4000)

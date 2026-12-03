@@ -86,6 +86,7 @@ struct DrawCommand {
   // arena at the D3D call (snap_index holds indices [start, start + count)).
   uint32_t snap_first = 0, snap_vertices = 0;  // vertices [snap_first, snap_first + snap_vertices)
   uint32_t snap_stream[kMaxStreams] = {};
+  uint32_t snap_stream_bytes[kMaxStreams] = {};  // bytes copied of each (from vertex snap_first)
   uint32_t snap_index = 0, snap_index_size = 0;
 };
 

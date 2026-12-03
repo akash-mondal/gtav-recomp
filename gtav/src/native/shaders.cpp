@@ -52,6 +52,9 @@ std::unordered_map<uint64_t, std::unique_ptr<ConstantUse>> g_constant_uses;
 const ConstantUse g_all_constants;
 
 const ConstantUse* MakeConstantUse(bool pixel, const uint8_t* ucode, uint32_t size, uint64_t ucode_hash) {
+  // GTAV_ALL_CONSTANTS=1 (diagnostic): every shader gets all 256 float constants copied.
+  static const bool all = std::getenv("GTAV_ALL_CONSTANTS") != nullptr;
+  if (all) return &g_all_constants;
   auto& slot = g_constant_uses[ucode_hash ^ (pixel ? 1 : 0)];
   if (slot) return slot.get();
   uint64_t bits[4];

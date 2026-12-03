@@ -487,6 +487,7 @@ static void SnapshotDrawData(DrawCommand& d, ByteArena& arena) {
       uint64_t lo = uint64_t(first) * sb.stride, hi = std::min<uint64_t>(uint64_t(last) * sb.stride, sb.size - sb.offset);
       if (lo >= hi) { d.snap_vertices = 0; break; }
       d.snap_stream[s] = push(mem->TranslatePhysical(sb.address + sb.offset) + lo, uint32_t(hi - lo));
+      d.snap_stream_bytes[s] = uint32_t(hi - lo);
       d.snap_vertices = std::min<uint32_t>(d.snap_vertices, uint32_t((hi - lo) / sb.stride));
     }
   }
@@ -732,7 +733,10 @@ void ApplyFenceCopies(FramePacket& f) {
     if (d.snap_vertices) continue;
     d.snap_first = c.d.snap_first;
     d.snap_vertices = c.d.snap_vertices;
-    for (uint32_t s = 0; s < kMaxStreams; s++) d.snap_stream[s] = c.d.snap_stream[s] | kFenceBit;
+    for (uint32_t s = 0; s < kMaxStreams; s++) {
+      d.snap_stream[s] = c.d.snap_stream[s] | kFenceBit;
+      d.snap_stream_bytes[s] = c.d.snap_stream_bytes[s];
+    }
     d.snap_index = c.d.snap_index | kFenceBit;
     d.snap_index_size = c.d.snap_index_size;
   }
@@ -1370,6 +1374,7 @@ struct QueryState {
   uint32_t issued = 0, done = 0;  // serial of the last END, and of the last published result
   uint32_t samples = 0;
   uint64_t issue_frame = 0;
+  bool sun = false;  // its bracket held the sun disc's draw (GTAV_SUN_QUERY_LOG)
 };
 std::mutex g_query_mutex;
 std::unordered_map<uint32_t, QueryState> g_queries;
@@ -1391,6 +1396,16 @@ void OnQueryIssue(uint32_t query, uint32_t flags) {
     if (!(flags & 1)) return;
     std::lock_guard lock(g_query_mutex);
     QueryState& st = g_queries[query];
+    // GTAV_SUN_QUERY_LOG=1 (diagnostic): mark the query whose bracket holds the sun disc (vs 1454EF27).
+    static const bool sun_log = std::getenv("GTAV_SUN_QUERY_LOG") != nullptr;
+    if (sun_log)
+      for (auto it = g_packet.commands.rbegin(); it != g_packet.commands.rend(); ++it) {
+        if (it->kind == CommandKind::kQuery) break;
+        if (it->kind == CommandKind::kDraw && g_packet.draws[it->index].vs_hash == 0x1454EF27092E5C24ull) {
+          st.sun = true;
+          break;
+        }
+      }
     c.serial = ++st.issued;
     st.issue_frame = g_frame.load(std::memory_order_relaxed);
     g_query_stats.issued++;
@@ -1404,6 +1419,9 @@ void PublishQueryResult(uint32_t query, uint32_t serial, uint64_t samples) {
   auto it = g_queries.find(query);
   if (it == g_queries.end() || serial < it->second.done) return;
   it->second.done = serial;
+  if (it->second.sun)
+    REXLOG_INFO("[sunq] query {:08X} #{} {} samples, guest frame {}", query, serial, samples,
+                g_frame.load(std::memory_order_relaxed));
   // GTAV_QUERY_TRANSITIONS=1 (diagnostic): results that turn zero or non-zero, with the frame.
   static const bool log_t = std::getenv("GTAV_QUERY_TRANSITIONS") != nullptr;
   if (log_t && (it->second.samples == 0) != (samples == 0))

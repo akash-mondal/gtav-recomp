@@ -80,6 +80,9 @@ class Backend {
     uint8_t copied, rewritten, skipped, uploads;  // data from a copy / changed since the D3D call / texture uploads
     float vsc[48];  // vertex shader constants c0-c11 (only those the shader reads are captured)
     uint64_t data;  // DrawDataHash of its vertex and index data as recorded (one-frame changes)
+    uint32_t edram;  // colour 0 EDRAM base | format << 12 | pitch << 16
+    uint64_t ps_hash_consts = 0;  // hash of the pixel shader constant registers it reads
+    std::string ps_consts;        // the sun pass only (vs E43FC991): those registers, "cN=x,y,z,w"
   };
   const std::vector<DrawNote>& LastNotes() const;
   // The last frame's recording breakdown when it took over 10 ms (empty otherwise).
