@@ -731,8 +731,16 @@ class Renderer {
 
   // Captures, replays, frame dumps and flicker sets pile up (each capture with its replay and dump
   // is ~0.5 GB): at start, only the newest two of each are kept (12-02, the phone's storage filled).
+  // logs/clean_request (pushed to the phone, which cannot delete app files from the Mac): all of
+  // them go, and the request with them.
   static void PruneDiagnostics() {
     std::error_code ec;
+    if (std::filesystem::exists(LogPath("clean_request"), ec)) {
+      for (const char* name : {"capture", "replay", "native_dump", "flicker", "wb"})
+        std::filesystem::remove_all(LogPath(name), ec);
+      std::filesystem::remove(LogPath("clean_request"), ec);
+      return;
+    }
     for (const char* name : {"capture", "replay", "native_dump"}) {
       std::vector<std::filesystem::path> entries;
       for (auto it = std::filesystem::directory_iterator(LogPath(name), ec); !ec && it != std::filesystem::directory_iterator();
@@ -1242,9 +1250,9 @@ class Renderer {
             uint32_t k = 0;
             for (const auto& n : list)
               out << fmt::format("{:4} vs {:016X} ps {:016X} rt {:08X} ds {:08X} vb {:08X}+{:X}/{} ib {:08X} "
-                                 "start {} count {} prim {} bv {} tex {:08X} {:08X} {:08X} {:08X}{}{}{}{}\n",
+                                 "start {} count {} prim {} bv {} tex {:08X} {:08X} {:08X} {:08X} dh {:016X}{}{}{}{}\n",
                                  k++, n.vs, n.ps, n.rt0, n.depth, n.vb, n.vb_size, n.stride, n.ib, n.start, n.count,
-                                 n.prim, n.base_vertex, n.tex[0], n.tex[1], n.tex[2], n.tex[3],
+                                 n.prim, n.base_vertex, n.tex[0], n.tex[1], n.tex[2], n.tex[3], n.data,
                                  n.copied ? " COPY" : "", n.rewritten ? " REWRITTEN" : "", n.skipped ? " SKIPPED" : "",
                                  n.uploads ? fmt::format(" UPLOADS {}", n.uploads) : "")
                   << fmt::format("     vsc {:.6g}\n", fmt::join(n.vsc, " "));

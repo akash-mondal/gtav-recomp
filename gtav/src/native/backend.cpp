@@ -5170,7 +5170,8 @@ struct Backend::Impl {
       Backend::DrawNote& n = notes.emplace_back();
       n = {d.vs_hash, d.ps_hash, d.render_targets[0], d.depth_stencil, d.streams[0].address, d.streams[0].size,
            d.streams[0].stride, d.indexed ? d.index_address : 0, d.start, d.count, d.primitive, d.base_vertex,
-           {}, uint8_t(d.snap_vertices != 0), 0, 0, 0};
+           {}, uint8_t(d.snap_vertices != 0), 0, 0, 0, {},
+           DrawDataHash(d, [](uint32_t a) { return REX_KERNEL_MEMORY()->TranslatePhysical(a); })};
       const uint8_t* fetch = f.At(d.fetch);
       for (uint32_t slot = 0, k = 0; slot < 32 && k < 4; slot++) {
         uint32_t w0 = be32(fetch + slot * 24), w1 = be32(fetch + slot * 24 + 4);

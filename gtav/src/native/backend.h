@@ -79,6 +79,7 @@ class Backend {
     uint32_t tex[4];  // base addresses of the first four bound textures
     uint8_t copied, rewritten, skipped, uploads;  // data from a copy / changed since the D3D call / texture uploads
     float vsc[48];  // vertex shader constants c0-c11 (only those the shader reads are captured)
+    uint64_t data;  // DrawDataHash of its vertex and index data as recorded (one-frame changes)
   };
   const std::vector<DrawNote>& LastNotes() const;
   // The last frame's recording breakdown when it took over 10 ms (empty otherwise).
