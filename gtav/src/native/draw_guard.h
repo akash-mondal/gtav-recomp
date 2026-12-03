@@ -1,0 +1,49 @@
+// gtav - copy-on-write protection of the guest memory queued draws read.
+//
+// The renderer records a frame after the game finished building it, and reads each draw's vertex
+// and index data from guest memory then. Meanwhile the game keeps going: it refills its rotating
+// index rings and streams meshes in place, assuming the GPU finished those frames already. On the
+// iPhone (10-14 ms a frame to record) the renderer then read half-rewritten meshes: huge stretched
+// triangles for one frame, in the shadow map too (12-03: ~1 every 40 s around Mirror Park).
+//
+// Each draw marks the guest pages it reads as used by its frame, and those pages are write-
+// protected (the SDK's physical access callbacks). The game's first write to one faults into
+// OnWrite before the write lands: if a finished frame that is not recorded yet uses the page, its
+// old contents are saved, tagged with the frame being built. When the renderer reads for a draw
+// of frame F it gets the bytes as they were before any write made while a later frame was being
+// built. The frame still being built reads live memory: the game fills some buffers after the
+// D3D call, which the real GPU (running behind) reads filled.
+
+#pragma once
+
+#include <cstdint>
+#include <vector>
+
+namespace gtav::native::draw_guard {
+
+// --gtav_native_draw_guard (macOS/iOS by default).
+bool Enabled();
+
+// Game thread, at each draw: [physical, physical + size) is read by a draw of `frame` (the frame
+// being built).
+void Use(uint32_t physical, uint32_t size, uint64_t frame);
+
+// Game thread, at each swap: `frame` is the frame now being built.
+void BeginFrame(uint64_t frame);
+
+// Render thread: frames up to `frame` are recorded (their saved pages can go).
+void Recorded(uint64_t frame);
+
+// [physical, physical + size) as a draw of `frame` must read it: the live bytes, or a copy in
+// `scratch` with the pages saved for it laid over (*copied set). Null for an unmapped address.
+const uint8_t* View(uint32_t physical, uint32_t size, uint64_t frame, std::vector<uint8_t>& scratch,
+                    bool* copied = nullptr);
+
+// Counters since the last call (the renderer's 10 s log line).
+struct Stats {
+  uint64_t faults = 0, saved = 0, dropped = 0, views = 0, armed_runs = 0;
+  uint32_t held = 0;
+};
+Stats TakeStats();
+
+}  // namespace gtav::native::draw_guard

@@ -8,6 +8,7 @@
 #include "textures.h"
 #include "shaders.h"
 #include "write_watch.h"
+#include "draw_guard.h"
 #include "vertex_layout.h"
 #include "xenos_regs.h"
 #include "paths.h"
@@ -5289,6 +5290,7 @@ struct Backend::Impl {
     const uint32_t* shared_slots = nullptr;
     uint32_t shared_words[32];
     std::vector<uint8_t> convert_scratch, guest_buffer_scratch;
+    std::vector<uint8_t> guard_scratch[kMaxStreams];  // draw guard copies of the streams
     // CPU rect lists (no geometry shaders, see rect_gs). rect_src: the source vertex of every rect
     // corner as the draw fetches it (host stream index, ~0u when out of range); rect_conv: each
     // stream converted to the host layout.
@@ -5527,10 +5529,12 @@ struct Backend::Impl {
     uint32_t bytes;
     bool inline_indices;  // CPU-written per draw (in the packet)
   };
-  static IndexSource IndexData(const FramePacket& f, const DrawCommand& d) {
+  static IndexSource IndexData(const FramePacket& f, const DrawCommand& d, bool* guarded = nullptr) {
+    thread_local std::vector<uint8_t> scratch;  // (the draw guard's copy, per recording thread)
+    if (guarded) *guarded = false;
     return {d.inline_index_size ? f.At(d.inline_indices)
             : d.snap_index_size ? f.At(d.snap_index)
-            : d.index_address   ? REX_KERNEL_MEMORY()->TranslatePhysical(d.index_address)
+            : d.index_address   ? draw_guard::View(d.index_address, d.index_size, f.index, scratch, guarded)
                                 : nullptr,
             d.inline_index_size ? d.inline_index_size : d.snap_index_size ? d.snap_index_size : d.index_size,
             d.inline_index_size != 0 || d.snap_index_size != 0};
@@ -6316,8 +6320,9 @@ struct Backend::Impl {
 
   // The whole guest buffer a draw was issued with and its CaptureSample then (ValidateBuffer).
   struct TornCheck {
-    const uint8_t* data = nullptr;
+    const uint8_t* data = nullptr;  // null: no check (the bytes came from the draw guard's saved pages)
     uint32_t size = 0, sample = 0, address = 0;
+    bool copy = false;  // `guest` is a copy (draw guard), not guest memory: not hashed ahead
   };
   static constexpr uint64_t kStableFrames = 30;
   // The converted (host-endian, repacked) copy of a guest vertex or index buffer, cached by guest
@@ -6375,7 +6380,7 @@ struct Backend::Impl {
       rc.prehash_misses += prehash_on;
     }
     content = pre ? pre->raw : Hash(guest, guest_size);
-    if (prehash_on && guest_size <= kSmallBuffer) rc.prehash_next.push_back({key, guest, guest_size, {}});
+    if (prehash_on && guest_size <= kSmallBuffer && !torn.copy) rc.prehash_next.push_back({key, guest, guest_size, {}});
     // A buffer unchanged for a while whose bytes changed after the draw was issued: the game is
     // rewriting that memory in place (streaming reloading into it) while this frame records. Its
     // torn bytes drew huge stretched triangles for one frame, in the shadow map too (12-03, the
@@ -6712,9 +6717,11 @@ struct Backend::Impl {
         rect_skip = std::min(vertices, rect_min);
         vertices = std::min(vertices - rect_skip, rect_max + 1);
       }
+      bool guarded = false;  // from pages saved by the draw guard
       const uint8_t* guest = (inline_data ? f.At(d.inline_vertices)
                               : snapped   ? f.At(d.snap_stream[s])
-                                          : mem->TranslatePhysical(sb.address + sb.offset)) +
+                                          : draw_guard::View(sb.address + sb.offset, sb.size - sb.offset, f.index,
+                                                             rc.guard_scratch[s], &guarded)) +
                              size_t(rect_skip) * stride;
       StreamJob job;
       job.guest = guest, job.stride = stride, job.host_stride = host_stride, job.vertices = vertices;
@@ -6782,7 +6789,8 @@ struct Backend::Impl {
         }
         ref = RenderBufferReference(a.buffer, a.offset);
       } else {
-        const TornCheck torn{REX_KERNEL_MEMORY()->TranslatePhysical(sb.address), sb.size, sb.sample, sb.address};
+        const TornCheck torn{guarded ? nullptr : REX_KERNEL_MEMORY()->TranslatePhysical(sb.address), sb.size, sb.sample,
+                             sb.address, guarded};
         ref = RenderBufferReference(ValidateBuffer(rc, *rec.stream_buffer[s], rec.stream_key[s], sb.address + sb.offset,
                                                    guest, uint64_t(vertices) * stride, uint64_t(vertices) * host_stride,
                                                    convert, torn));
@@ -6900,7 +6908,8 @@ struct Backend::Impl {
     // slice, so both are rebased (not for vertex shaders that fetch by a computed index).
     const uint32_t snap_first = d.snap_vertices && !rec.indirect ? d.snap_first : 0;
     const uint32_t first_index = d.snap_index_size ? 0 : d.start;
-    const IndexSource ix = IndexData(f, d);
+    bool ix_guarded = false;
+    const IndexSource ix = IndexData(f, d, &ix_guarded);
     if (rect_cpu) {
       list->drawInstanced(rect_draw_vertices, 1, 0, 0);
     } else if (d.primitive == 13 || d.primitive == 5) {
@@ -6938,8 +6947,8 @@ struct Backend::Impl {
         ConvertInto(rc, a.cpu, ix.bytes, [&](uint8_t* out) { swap(out, guest); });
         ib_ref = RenderBufferReference(a.buffer, a.offset);
       } else {
-        const TornCheck torn{REX_KERNEL_MEMORY()->TranslatePhysical(d.index_address), d.index_size, d.index_sample,
-                             d.index_address};
+        const TornCheck torn{ix_guarded ? nullptr : REX_KERNEL_MEMORY()->TranslatePhysical(d.index_address),
+                             d.index_size, d.index_sample, d.index_address, ix_guarded};
         ib_ref = RenderBufferReference(ValidateBuffer(rc, *rec.index_buffer, rec.index_key, d.index_address, guest,
                                                       d.index_size, d.index_size, swap, torn));
       }
@@ -8533,6 +8542,11 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
                   "{:.0f} pipeline binds",
                   t.descriptor_ms / n, s.slot_memo_hits / n, s.block_memo_hits / n, s.stat_pipeline_binds / n);
       s.stat_pipeline_binds = 0;
+      if (draw_guard::Enabled()) {
+        const auto g = draw_guard::TakeStats();
+        REXLOG_INFO("[native]   draw guard: {} write faults, {} pages saved ({} dropped, {} held), {} reads from "
+                    "saved pages, {} protect calls", g.faults, g.saved, g.dropped, g.held, g.views, g.armed_runs);
+      }
       if (const uint64_t torn = s.torn_kept.exchange(0, std::memory_order_relaxed))
         REXLOG_INFO("[native]   torn buffers kept: {} (rewritten in place after their draw was issued)", torn);
       if (s.prehash_on) {

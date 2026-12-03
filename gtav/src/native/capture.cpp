@@ -34,6 +34,7 @@
 
 #include "safe_read.h"
 #include "../gpu_fence_wait.h"
+#include "draw_guard.h"
 #include "../linux_threads.h"
 #ifndef _WIN32
 #include <unistd.h>
@@ -904,6 +905,7 @@ static void LogThreadCpu(uint64_t frame) {
 #endif
 
 void FenceCopiesRecorded(uint64_t frame) {
+  draw_guard::Recorded(frame);  // its guest memory has been read
   {
     std::lock_guard lock(g_copy_mutex);
     g_recording = ~0ull;
@@ -1143,6 +1145,12 @@ static DrawCommand* RecordDraw(uint32_t device, bool indexed, uint32_t primitive
   }
   if (d.indexed && d.index_address && !d.inline_index_size)
     d.index_sample = CaptureSample(REX_KERNEL_MEMORY()->TranslatePhysical(d.index_address), d.index_size);
+  if (draw_guard::Enabled()) {  // write-protected until the renderer has read them
+    const uint64_t frame = g_frame.load(std::memory_order_relaxed);
+    for (const auto& sb : d.streams)
+      if (sb.address && sb.size) draw_guard::Use(sb.address, sb.size, frame);
+    if (d.indexed && d.index_address && !d.inline_index_size) draw_guard::Use(d.index_address, d.index_size, frame);
+  }
   for (int i = 0; i < 4; i++) d.render_targets[i] = be32(dev + d3d::kDevRenderTargets + 4 * i);
   d.depth_stencil = be32(dev + d3d::kDevDepthStencil);
   if (REXCVAR_GET(gtav_native_check_draw_data))
@@ -1570,6 +1578,7 @@ void OnCaptureSwap(uint32_t front_buffer) {
     g_buffer_stats = {0, 0, 0, 0, g_buffer_stats.frames};
   }
   uint64_t frame = g_frame.fetch_add(1, std::memory_order_relaxed);
+  draw_guard::BeginFrame(frame + 1);
   if (g_collapse.frame_bad || g_collapse.frame_good) {
     g_collapse.streak = g_collapse.frame_bad && !g_collapse.frame_good ? g_collapse.streak + 1 : 0;
     if (g_collapse.streak == 120 && !g_collapse.requested) {

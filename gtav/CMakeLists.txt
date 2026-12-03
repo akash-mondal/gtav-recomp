@@ -84,6 +84,7 @@ set(GTAV_SOURCES
     src/native/deferred_list.cpp
     src/native/textures.cpp
     src/native/write_watch.cpp
+    src/native/draw_guard.cpp
     src/native/shader_compiler.cpp
     src/native/metal_shaders.cpp
     src/native/touch_controls.cpp
