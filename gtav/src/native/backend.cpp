@@ -3494,6 +3494,7 @@ struct Backend::Impl {
       r.ax = hud.radar[0], r.ay = hud.radar[3];
       r.dx = 0;
       r.exclusive = true;
+      r.opaque[0] = r.opaque[1] = r.opaque[2] = r.opaque[3] = 0;
       radar_region = count - 1;
     }
     count += HudRegions(regions + count, int(kHudMax) - count);
@@ -3502,9 +3503,13 @@ struct Backend::Impl {
     uint32_t n = 0;
     for (int i = 0; i < count; i++) {
       const HudRegion& r = regions[i];
+      if (r.opaque[2] > r.opaque[0]) std::memcpy(t + (3 * kHudMax + n) * 4, r.opaque, 16);
       if (i == radar_region) {  // row 3: the part that is HUD throughout
         float* opaque = t + (3 * kHudMax + n) * 4;
-        opaque[0] = hud.radar[0], opaque[1] = hud.radar[1], opaque[2] = hud.radar[2], opaque[3] = hud.radar[3];
+        // (The map inside the frame: the viewport's margins outside the frame show the world,
+        // copied scaled they made a second border.)
+        opaque[0] = hud.radar[0] + 7 / 1280.0f, opaque[1] = hud.radar[1] + 7 / 720.0f;
+        opaque[2] = hud.radar[2] - 8 / 1280.0f, opaque[3] = hud.radar[3] - 3 / 720.0f;
       }
       if (!(r.x1 > r.x0 && r.y1 > r.y0)) continue;
       // As large as fits on the screen (after its move to the safe edge).
@@ -6595,8 +6600,8 @@ struct Backend::Impl {
     // The radar map composite (ps BDD15BDA) fills the minimap's scissor, its frame's border sits 6 px
     // inside it: the map's own edge kept it in at 16:9, in widescreen the map spilled past the frame.
     if (d.ps_hash == 0xBDD15BDA8062F1BCull && scissor.right - scissor.left > 64) {
-      const int32_t k = redirect2x ? 2 : 1;  // (the frame's border begins 4 px in on the left)
-      scissor.left += 4 * k, scissor.right -= 6 * k;
+      const int32_t k = redirect2x ? 2 : 1;  // (the frame's border is 2 px in on the left)
+      scissor.left += 2 * k, scissor.right -= 6 * k;
     }
     if (const float ts = count ? color[0]->scale : depth->scale; ts != 1.0f) {
       vp = ScaleViewport(vp, ts);

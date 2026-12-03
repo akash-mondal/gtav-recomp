@@ -75,7 +75,14 @@ float4 PSMain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
                 float3 frame = g_Textures[g_Push.TextureIndex].SampleLevel(smp, from, 0).rgb;
                 hud = HudMask(frame, scene_tex.SampleLevel(smp, from, 0).rgb);
                 float4 opaque = table.Load(int3(i, 3, 0));  // a box that is HUD throughout (the minimap)
-                if (all(from >= opaque.xy) && all(from <= opaque.zw) && opaque.z > opaque.x) hud = 1.0;
+                if (all(from >= opaque.xy) && all(from <= opaque.zw) && opaque.z > opaque.x) {
+                    // HUD wherever the frame is not the scene: a translucent panel darkens what is
+                    // behind it even where that is nearly the scene's colour (the help box's fill);
+                    // the box may reach past the panel, where the frame is the scene.
+                    float3 sc = scene_tex.SampleLevel(smp, from, 0).rgb;
+                    float3 dd = abs(frame - sc);
+                    if (max(dd.r, max(dd.g, dd.b)) > 0.004) hud = 1.0;
+                }
                 for (int k = 0; k < i; k++) {  // an earlier exclusive region's pixels are its own
                     float4 other = table.Load(int3(k, 0, 0));
                     if (table.Load(int3(k, 2, 0)).y > 0.5 && all(from >= other.xy) && all(from <= other.zw)) hud = 0.0;

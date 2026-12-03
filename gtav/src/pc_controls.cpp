@@ -411,6 +411,13 @@ REX_HOOK_RAW(sub_82CE9CA8) {
           r.ay = v == 'T' ? std::max(0.0f, y0) : v == 'B' ? std::min(1.0f, y0 + hgt) : (r.y0 + r.y1) * 0.5f;
           // Out to the minimap's edge (the screen's safe margin).
           r.dx = h == 'L' ? m - r.ax : (1 - m) - r.ax;
+          // The help text's panel is HUD throughout (its dark, translucent fill differs little from
+          // the scene: taken for the scene it showed holes); the names have no panel.
+          r.opaque[0] = r.opaque[1] = r.opaque[2] = r.opaque[3] = 0;
+          if (id == 10) {
+            r.opaque[0] = screen_x(x0) + 0.002f, r.opaque[1] = y0 + 0.004f;
+            r.opaque[2] = screen_x(x0 + w) - 0.002f, r.opaque[3] = y0 + hgt - 0.004f;
+          }
           r.exclusive = true;
           out[n++] = r;
         }
@@ -427,6 +434,7 @@ REX_HOOK_RAW(sub_82CE9CA8) {
           r.ay = g.v == 'T' ? m : g.v == 'B' ? 1 - m : (r.y0 + r.y1) * 0.5f;
           r.dx = 0;
           r.exclusive = false;
+          r.opaque[0] = r.opaque[1] = r.opaque[2] = r.opaque[3] = 0;
           out[n++] = r;
         }
         gtav::native::SetHudRegions(out, n);

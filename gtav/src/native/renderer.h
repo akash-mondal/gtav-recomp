@@ -30,6 +30,7 @@ struct HudRegion {
   float ax, ay;          // the corner or centre it grows from
   float dx;              // its shift to the true safe edge
   bool exclusive;        // its pixels are its own (later regions over it leave them)
+  float opaque[4];       // a box in it that is HUD throughout (the help text's panel), or all 0
 };
 void SetHudRegions(const HudRegion* regions, int count);
 int HudRegions(HudRegion* out, int max);
