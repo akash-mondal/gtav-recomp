@@ -42,8 +42,84 @@ float3 TvLook(float3 c) {
     return saturate(c * float3(1.033, 0.991, 0.976));
 }
 
+// 4: Snapdragon Game Super Resolution 1 (GSR 1), the upscale to the size the frame is shown at:
+// Qualcomm's single-pass spatial upscaler (snapdragon-gsr, sgsr/v1, the 2025 edge-direction
+// variant; BSD-3-Clause, Copyright (c) 2025 Qualcomm Innovation Center, Inc.). A 12-tap Lanczos-like
+// filter on green as luma, steered along the local edge, its change added to the bilinear colour;
+// flat areas keep the bilinear sample (no extra work there).
+float GsrLanczos2(float x) {
+    float wA = x - 4.0;
+    float wB = x * wA - wA;
+    wA *= wA;
+    return wB * wA;
+}
+float2 GsrWeightY(float dx, float dy, float c, float3 data) {
+    float std = data.x;
+    float2 dir = data.yz;
+    float edgeDis = dx * dir.y + dy * dir.x;
+    float x = (dx * dx + dy * dy) + (edgeDis * edgeDis) * (saturate(c * c * std) * 0.7 - 1.0);
+    float w = GsrLanczos2(x);
+    return float2(w, w * c);
+}
+float2 GsrEdgeDirection(float4 left, float4 right) {
+    float RxLz = right.x - left.z;
+    float RwLy = right.w - left.y;
+    float2 delta = float2(RxLz + RwLy, RxLz - RwLy);
+    float lengthInv = rsqrt(delta.x * delta.x + 3.075740e-05 + delta.y * delta.y);
+    return delta * lengthInv;
+}
+float3 Gsr(Texture2D<float4> tex, SamplerState s, float2 uv) {
+    const float kEdgeThreshold = 8.0 / 255.0, kEdgeSharpness = 2.0;
+    float4 color = float4(tex.SampleLevel(s, uv, 0).rgb, 0.0);
+    float width, height;
+    tex.GetDimensions(width, height);
+    float4 con = float4(1.0 / width, 1.0 / height, width, height);
+    float2 imgCoord = uv * con.zw + float2(-0.5, 0.5);
+    float2 imgCoordPixel = floor(imgCoord);
+    float2 coord = imgCoordPixel * con.xy;
+    float2 pl = imgCoord - imgCoordPixel;
+    float4 left = tex.GatherGreen(s, coord);
+    float edgeVote = abs(left.z - left.y) + abs(color.g - left.y) + abs(color.g - left.z);
+    if (edgeVote > kEdgeThreshold) {
+        coord.x += con.x;
+        float4 right = tex.GatherGreen(s, coord + float2(con.x, 0.0));
+        float4 upDown;
+        upDown.xy = tex.GatherGreen(s, coord + float2(0.0, -con.y)).wz;
+        upDown.zw = tex.GatherGreen(s, coord + float2(0.0, con.y)).yx;
+        float mean = (left.y + left.z + right.x + right.w) * 0.25;
+        left -= mean;
+        right -= mean;
+        upDown -= mean;
+        color.w = color.g - mean;
+        float sum = abs(left.x) + abs(left.y) + abs(left.z) + abs(left.w) + abs(right.x) + abs(right.y) +
+                    abs(right.z) + abs(right.w) + abs(upDown.x) + abs(upDown.y) + abs(upDown.z) + abs(upDown.w);
+        float sumMean = 1.014185e+01 / sum;
+        float3 data = float3(sumMean * sumMean, GsrEdgeDirection(left, right));
+        float2 aWY = GsrWeightY(pl.x, pl.y + 1.0, upDown.x, data);
+        aWY += GsrWeightY(pl.x - 1.0, pl.y + 1.0, upDown.y, data);
+        aWY += GsrWeightY(pl.x - 1.0, pl.y - 2.0, upDown.z, data);
+        aWY += GsrWeightY(pl.x, pl.y - 2.0, upDown.w, data);
+        aWY += GsrWeightY(pl.x + 1.0, pl.y - 1.0, left.x, data);
+        aWY += GsrWeightY(pl.x, pl.y - 1.0, left.y, data);
+        aWY += GsrWeightY(pl.x, pl.y, left.z, data);
+        aWY += GsrWeightY(pl.x + 1.0, pl.y, left.w, data);
+        aWY += GsrWeightY(pl.x - 1.0, pl.y - 1.0, right.x, data);
+        aWY += GsrWeightY(pl.x - 2.0, pl.y - 1.0, right.y, data);
+        aWY += GsrWeightY(pl.x - 2.0, pl.y, right.z, data);
+        aWY += GsrWeightY(pl.x - 1.0, pl.y, right.w, data);
+        float finalY = aWY.y / aWY.x;
+        float maxY = max(max(left.y, left.z), max(right.x, right.w));
+        float minY = min(min(left.y, left.z), min(right.x, right.w));
+        float deltaY = clamp(kEdgeSharpness * finalY, minY, maxY) - color.w;
+        deltaY = clamp(deltaY, -23.0 / 255.0, 23.0 / 255.0);  // (smooths high-contrast input)
+        if (isfinite(deltaY)) color.rgb = saturate(color.rgb + deltaY);
+    }
+    return color.rgb;
+}
+
 float4 PSMain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
-    float3 c = g_Textures[g_Push.TextureIndex].SampleLevel(g_Samplers[g_Push.SamplerIndex], uv, 0).rgb;
+    float3 c = (g_Push.Mode & 4) ? Gsr(g_Textures[g_Push.TextureIndex], g_Samplers[g_Push.SamplerIndex], uv)
+                                 : g_Textures[g_Push.TextureIndex].SampleLevel(g_Samplers[g_Push.SamplerIndex], uv, 0).rgb;
     if (g_Push.Mode & 1) c = TvLook(c);
     if (g_Push.Mode & 2) {
         float3 sdr = SrgbToLinear(c);

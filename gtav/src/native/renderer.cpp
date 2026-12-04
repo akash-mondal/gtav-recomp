@@ -140,6 +140,9 @@ REXCVAR_DEFINE_BOOL(gtav_native_ambient_bars, true, "GTAV",
                     "(false: black bars)");
 REXCVAR_DEFINE_INT32(gtav_native_ambient_brightness, 45, "GTAV",
                      "Phones: brightness of the --gtav_native_ambient_bars fill, in percent of the frame's");
+REXCVAR_DEFINE_INT32(gtav_native_upscaler, 1, "GTAV",
+                     "The upscale of the finished frame to the size it is shown at: 0 bilinear, 1 MetalFX Spatial "
+                     "(Apple), 2 Snapdragon Game Super Resolution 1 (GSR 1, Qualcomm). Live");
 REXCVAR_DEFINE_BOOL(gtav_native_metalfx, true, "GTAV",
                     "Metal (--gtav_native_api=metal): upscale the picture to the screen with MetalFX's spatial "
                     "scaler instead of a bilinear stretch (up to 2x the rendered size)");
@@ -1519,7 +1522,8 @@ class Renderer {
       // Metal: MetalFX upscales the frame to the size it is shown at (up to 2x; the blit stretches
       // what is left), then that is presented in its place.
       uint32_t present_descriptor = front_descriptor;
-      if (g_metal && backend_ok_ && REXCVAR_GET(gtav_native_metalfx) && upscale) {
+      const int32_t upscaler = REXCVAR_GET(gtav_native_metalfx) ? REXCVAR_GET(gtav_native_upscaler) : 0;
+      if (g_metal && backend_ok_ && upscaler == 1 && upscale) {
         float sw = float(w), sh = float(h);
 #if defined(__ANDROID__) || defined(__APPLE__)
         const float aspect = ShownAspect();  // the shape it is shown in
@@ -1556,7 +1560,9 @@ class Renderer {
         list->setViewports(plume::RenderViewport((fw - vw) * 0.5f, (fh - vh) * 0.5f, vw, vh));
       }
 #endif
-      const uint32_t mode = sdr ? PresentMode() & ~Backend::kPresentHdr : PresentMode();
+      uint32_t mode = sdr ? PresentMode() & ~Backend::kPresentHdr : PresentMode();
+      // (GSR 1: the frame as the game made it, upscaled in the blit itself)
+      if (upscaler == 2 && upscale && present_descriptor == front_descriptor) mode |= Backend::kPresentGsr;
       backend_.Blit(list, present_descriptor, target_format, mode, PresentPeak(), hdr_ && !sdr);
 #if defined(__ANDROID__) || defined(__APPLE__)
       list->setViewports(plume::RenderViewport(0, 0, float(w), float(h)));

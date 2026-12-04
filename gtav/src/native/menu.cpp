@@ -64,6 +64,7 @@ constexpr const char* kSettings[] = {
     "gtav_native_cmaa2",
     "gtav_native_tv_look",
     "gtav_widescreen",
+    "gtav_native_upscaler",
     "gtav_native_hdr",
     "gtav_native_hdr_peak",
     "gtav_vehicle_30fps",
@@ -326,22 +327,38 @@ void Build(uint32_t fps, double frame_ms) {
   // MetalFX (Metal only): temporal anti-aliasing, and upscaling from a share of the Xbox's 1280x720.
   auto metalfx = [&] {
     if (rex::cvar::GetFlagByName("gtav_native_api") != "metal") return;
-    static const char* kNames[] = {"Off", "Native AA (100%)", "Quality (81%)", "Balanced (63%)", "Performance (50%)",
+    static const char* kNames[] = {"Game's FXAA only", "Native AA (100%)", "Quality (81%)", "Balanced (63%)", "Performance (50%)",
                                    "Spatial Quality (81%)", "Spatial Balanced (63%)", "Spatial Performance (50%)",
                                    "Spatial Native (100%)", "Xbox 720p upscaled to the resolution"};
     int choice = std::clamp(std::atoi(rex::cvar::GetFlagByName("gtav_native_metalfx_aa").c_str()), 0, 9);
-    if (ImGui::Combo(wide("MetalFX", 260.0f), &choice, kNames, 10)) {
+    if (ImGui::Combo(wide("Scene anti-aliasing", 260.0f), &choice, kNames, 10)) {
       rex::cvar::SetFlagByName("gtav_native_metalfx_aa", std::to_string(choice));
       changed = true;
     }
     if (ImGui::IsItemHovered())
-      ImGui::SetTooltip("Apple's MetalFX on the 3D scene: temporal anti-aliasing (smooth, stable edges).\n"
+      ImGui::SetTooltip("Anti-aliasing of the 3D scene, on top of the game's own FXAA (always on).\n"
+                        "MetalFX temporal: smooth, stable edges.\n"
                         "Quality, Balanced and Performance render the scene at 81%, 63% or 50% of the Xbox's\n"
                         "1280x720 and upscale it: faster and cooler, a little softer. The HUD is not affected.\n"
                         "Spatial: the same sizes upscaled from each frame alone (cheapest, no ghosting, no frame\n"
                         "generation); its edges are smoothed by CMAA2 first (below).\n"
                         "Xbox 720p upscaled: the 3D drawn at the Xbox's 1280x720, MetalFX's temporal scaler up to the\n"
                         "resolution below (1920x1080: 1.5x).");
+    {  // the finished frame's upscale to the screen
+      static const char* kUpscalers[] = {"Bilinear", "MetalFX Spatial (Apple)",
+                                         "Snapdragon Game Super Resolution 1 (GSR 1)"};
+      int up = std::clamp(std::atoi(rex::cvar::GetFlagByName("gtav_native_upscaler").c_str()), 0, 2);
+      if (ImGui::Combo(wide("Screen upscaler", 260.0f), &up, kUpscalers, 3)) {
+        rex::cvar::SetFlagByName("gtav_native_upscaler", std::to_string(up));
+        changed = true;
+      }
+      if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("How the finished frame is enlarged to the size it is shown at (after anti-aliasing).\n"
+                          "Bilinear: plain stretch, the cheapest, a little soft.\n"
+                          "MetalFX Spatial: Apple's edge-aware upscaler, sharper.\n"
+                          "Snapdragon GSR 1: Qualcomm's single-pass edge-directed upscaler, sharp edges at about\n"
+                          "the cost of bilinear.");
+    }
     bool cmaa2 = rex::cvar::GetFlagByName("gtav_native_cmaa2") == "true";
     ImGui::BeginDisabled(choice < 5 || choice > 8);
     if (ImGui::Checkbox("CMAA2 anti-aliasing", &cmaa2)) {
