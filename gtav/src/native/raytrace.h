@@ -24,11 +24,26 @@ bool Available();
 // --gtav_rt_hybrid: BeginSunShadows/FinishSunShadows in place of ApplySunShadows.
 bool Hybrid();
 
+// A cut-out mesh's alpha (foliage, fences): rays pass where its texture's alpha is under the
+// reference.
+struct Material {
+  void* texture = nullptr;  // MTLTexture (retained by the mesh)
+  uint64_t texture_key = 0;
+  int uv_element = -1;      // (the caller's: the vertex element its texture coordinates are in)
+  float alpha_ref = 0.5f;
+};
+
 // A mesh instance of this frame (world: the row-vector world matrix, gWorld). `fill` gives its
-// positions (xyz floats) and triangle list indices the first time the mesh is seen; false:
-// unusable.
-using FillFn = std::function<bool(std::vector<float>& positions, std::vector<uint32_t>& indices)>;
-void AddInstance(uint64_t key, const float world[16], const FillFn& fill);
+// positions (xyz floats), triangle list indices and, with a material, texture coordinates (uv
+// floats per vertex) the first time the mesh is seen; false: unusable.
+using FillFn = std::function<bool(std::vector<float>& positions, std::vector<uint32_t>& indices,
+                                  std::vector<float>* uvs)>;
+void AddInstance(uint64_t key, const float world[16], const Material* material, const FillFn& fill);
+// A mesh whose vertices move (skinned peds and vehicles): this frame's positions (xyz, before
+// `world`), its triangle list indices and, with a material, texture coordinates. In this frame's
+// scene only; its structure is refitted while the key's vertex and index counts stay the same.
+void AddDynamic(uint64_t key, const float world[16], const Material* material, const std::vector<float>& positions,
+                const std::vector<uint32_t>& indices, const std::vector<float>* uvs);
 
 struct ShadowInputs {
   plume::RenderTexture* target = nullptr;  // the shadow pass's render target (multiplied in)

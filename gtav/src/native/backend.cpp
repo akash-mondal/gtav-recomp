@@ -3411,90 +3411,499 @@ struct Backend::Impl {
       default: return v;
     }
   }
-  void RtCapture(const FramePacket& f, const DrawCommand& d, const uint8_t* r) {
-    // Alpha-tested, alpha-to-coverage or discarding draws (foliage, fences) are not solid: the
-    // cascades keep their shadows.
-    if ((regs::Read(r, regs::RB_COLORCONTROL) & 0x18) || (d.ps_hash && (!d.ps_use || d.ps_use->kills))) return;
-    if (!d.vs_consts || (d.primitive != 4 && d.primitive != 5 && d.primitive != 6) || d.count < 3 || d.is_inline) return;
-    // Float3 positions; not skinned (blend weights or indices: the positions are not where they draw).
-    int pos = -1;
-    for (uint32_t i = 0; i < d.element_count; i++) {
-      const auto& e = d.elements[i];
-      if (e.usage == 1 || e.usage == 2) return;
-      if (e.usage == 0 && e.usage_index == 0) pos = e.type == 0x2A23B9u ? int(i) : -2;
+  uint64_t rt_skip[12] = {}, rt_skip_frame = 0, rt_derived = 0, rt_pass[6] = {};
+  struct CascadeVp {
+    uint64_t frame = ~0ull;
+    double inv[16];
+  };
+  std::unordered_map<uint64_t, CascadeVp> rt_cascade_vp;  // by the cascade's viewport origin
+  double rt_inv_vp[16];
+  uint64_t rt_inv_frame = ~0ull;
+  static bool MatInvertD(const float* m, double* out) {
+    double a[4][8];
+    for (int i = 0; i < 4; i++)
+      for (int j = 0; j < 8; j++) a[i][j] = j < 4 ? m[i * 4 + j] : (j - 4 == i ? 1.0 : 0.0);
+    for (int c = 0; c < 4; c++) {
+      int p = c;
+      for (int r = c + 1; r < 4; r++)
+        if (std::fabs(a[r][c]) > std::fabs(a[p][c])) p = r;
+      if (std::fabs(a[p][c]) < 1e-12) return false;
+      if (p != c)
+        for (int j = 0; j < 8; j++) std::swap(a[p][j], a[c][j]);
+      const double dd = a[c][c];
+      for (int j = 0; j < 8; j++) a[c][j] /= dd;
+      for (int r = 0; r < 4; r++)
+        if (r != c) {
+          const double fr = a[r][c];
+          for (int j = 0; j < 8; j++) a[r][j] -= fr * a[c][j];
+        }
     }
-    if (pos < 0) return;
-    if (d.vs_use) {  // the shader reads gWorld (c0-c3)
-      bool covered = false;
-      for (const auto& run : d.vs_use->runs) covered = covered || (run.first == 0 && run.count >= 4);
-      if (!covered) return;
-    }
+    for (int i = 0; i < 4; i++)
+      for (int j = 0; j < 4; j++) out[i * 4 + j] = a[i][j + 4];
+    return true;
+  }
+  struct MeshWorld {
+    float w[16];
+    bool unique;
+  };
+  std::unordered_map<uint64_t, MeshWorld> rt_mesh_world;  // meshes' world matrices from the G-buffer
+  struct Deferred {
+    DrawCommand d;
+    int pos;
+    uint64_t vkey;
+    float wvp[16];
+    bool cutout;
+    raytrace::Material material;
+  };
+  std::vector<Deferred> rt_deferred;  // this frame's cascade draws before their view-projection
+  uint64_t rt_cascades_found = 0;
+  static bool WorldFrom(const float* wvp, const double* inv, float* world) {
+    for (int i = 0; i < 4; i++)
+      for (int j = 0; j < 4; j++) {
+        double v = 0;
+        for (int k = 0; k < 4; k++) v += double(wvp[i * 4 + k]) * inv[k * 4 + j];
+        world[i * 4 + j] = float(v);
+      }
+    if (!(std::fabs(world[15] - 1.0f) < 1e-3f && std::fabs(world[3]) < 1e-3f && std::fabs(world[7]) < 1e-3f &&
+          std::fabs(world[11]) < 1e-3f && std::isfinite(world[12]) && std::isfinite(world[13]) && std::isfinite(world[14])))
+      return false;
+    world[3] = world[7] = world[11] = 0.0f, world[15] = 1.0f;
+    return true;
+  }
+  void RtAddKeyed(const DrawCommand& d, int pos, const float* world, const raytrace::Material* material = nullptr) {
     const auto& e = d.elements[pos];
     const StreamBinding sb = d.streams[e.stream];
-    if (!sb.address || !sb.stride) return;
-    float world[16];
-    const uint8_t* c = f.At(d.vs_consts);
-    for (int i = 0; i < 16; i++) world[i] = std::bit_cast<float>(be32(c + 4 * i));
-    if (std::fabs(world[15] - 1.0f) > 1e-3f || std::fabs(world[3]) > 1e-3f || std::fabs(world[7]) > 1e-3f ||
-        std::fabs(world[11]) > 1e-3f || !std::isfinite(world[12]))
-      return;
     uint64_t key = 0xCBF29CE484222325ull;
     for (uint64_t v : {uint64_t(sb.address) + sb.offset, uint64_t(sb.stride), uint64_t(e.offset), uint64_t(d.index_address),
                        uint64_t(d.start), uint64_t(d.count), uint64_t(uint32_t(d.base_vertex)), uint64_t(d.primitive),
                        uint64_t(d.index32), uint64_t(sb.sample), uint64_t(d.index_sample), uint64_t(d.indexed)})
       key = (key ^ v) * 0x100000001B3ull;
-    rt_draws++;
-    raytrace::AddInstance(key, world, [&](std::vector<float>& positions, std::vector<uint32_t>& indices) {
-      auto* mem = REX_KERNEL_MEMORY();
-      // The vertex numbers the draw reads, in order.
-      std::vector<uint32_t> seq;
-      seq.reserve(d.count);
-      if (d.indexed) {
-        const uint32_t isz = d.index32 ? 4 : 2;
-        if (!d.index_address || (uint64_t(d.start) + d.count) * isz > d.index_size) return false;
-        const uint8_t* ip = mem->TranslatePhysical(d.index_address);
-        if (!ip) return false;
-        ip += size_t(d.start) * isz;
-        for (uint32_t i = 0; i < d.count; i++) {
-          uint32_t v = d.index32 ? be32(ip + 4 * i) : uint32_t(ip[2 * i] << 8 | ip[2 * i + 1]);
-          if (!d.index32 && v == 0xFFFF) v = ~0u;
-          seq.push_back(v == ~0u ? ~0u : v + uint32_t(d.base_vertex));
+    if (material) key = (key ^ material->texture_key) * 0x100000001B3ull;
+    RtAdd(d, pos, key, world, material);
+  }
+  // (diagnostic) Which constants hold a skinned draw's bones: for each base register, the draw's
+  // vertices skinned by 3-register bones there, their extent and where their centre lands on screen.
+  void RtSkinProbe(const FramePacket& f, const DrawCommand& d) {
+    const StreamBinding s0 = d.streams[0];
+    const uint8_t* vp = s0.address ? REX_KERNEL_MEMORY()->TranslatePhysical(s0.address + s0.offset) : nullptr;
+    if (!vp || !s0.stride) return;
+    int pe = -1, we = -1, ie = -1;
+    for (uint32_t k = 0; k < d.element_count; k++) {
+      const auto& ek = d.elements[k];
+      if (ek.usage == 0 && ek.usage_index == 0) pe = int(k);
+      if (ek.usage == 1 && ek.usage_index == 0) we = int(k);
+      if (ek.usage == 2 && ek.usage_index == 0) ie = int(k);
+    }
+    if (pe < 0 || we < 0 || ie < 0) return;
+    const uint8_t* c = f.At(d.vs_consts);
+    auto reg = [&](int r, int k) { return std::bit_cast<float>(be32(c + r * 16 + 4 * k)); };
+    const uint32_t n = std::min<uint32_t>(s0.size / s0.stride, 2000);
+    auto word = [&](uint32_t v, int off) {
+      uint32_t w;
+      std::memcpy(&w, vp + size_t(v) * s0.stride + off, 4);
+      return SwapWord(w, s0.endian);
+    };
+    for (int layout = 0; layout < 2; layout++)
+      for (int base = 0; base + 3 <= 256; base++) {
+        float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f};
+        bool bad = false;
+        for (uint32_t v = 0; v < n && !bad; v++) {
+          float p[3];
+          for (int k = 0; k < 3; k++) p[k] = std::bit_cast<float>(word(v, d.elements[pe].offset + 4 * k));
+          const uint32_t wv = word(v, d.elements[we].offset), iv = word(v, d.elements[ie].offset);
+          const int sh[4] = {16, 8, 0, 24};
+          float out[3] = {};
+          for (int j = 0; j < 4; j++) {
+            const float w = float((wv >> sh[j]) & 0xFF) / 255.0f;
+            if (w == 0) continue;
+            const int b = base + 3 * int((iv >> sh[j]) & 0xFF);
+            if (b + 3 > 256) { bad = true; break; }
+            for (int k = 0; k < 3; k++) {
+              float t;
+              if (layout == 0)  // rows: out.k = dot(reg[b + k], (p, 1))
+                t = reg(b + k, 0) * p[0] + reg(b + k, 1) * p[1] + reg(b + k, 2) * p[2] + reg(b + k, 3);
+              else  // columns: out.k = sum_r reg[b + r].k p.r (+ translation in .w of ... none)
+                t = reg(b, k) * p[0] + reg(b + 1, k) * p[1] + reg(b + 2, k) * p[2];
+              out[k] += w * t;
+            }
+          }
+          for (int k = 0; k < 3; k++)
+            if (!std::isfinite(out[k])) bad = true;
+            else lo[k] = std::min(lo[k], out[k]), hi[k] = std::max(hi[k], out[k]);
         }
-      } else {
-        for (uint32_t i = 0; i < d.count; i++) seq.push_back(d.start + i);
+        if (bad) continue;
+        const float ext = std::max({hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]});
+        if (!(ext > 0.05f && ext < 6.0f)) continue;
+        float cc[3] = {(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, (lo[2] + hi[2]) / 2}, clip[4];
+        for (int k = 0; k < 4; k++) clip[k] = cc[0] * taa.vp[k] + cc[1] * taa.vp[4 + k] + cc[2] * taa.vp[8 + k] + taa.vp[12 + k];
+        REXLOG_INFO("[rt] skin probe vs {:016X} layout {} base c{}: extent {:.2f} centre ({:.1f},{:.1f},{:.1f}) screen "
+                    "({:.2f},{:.2f}) w {:.1f}", d.vs_hash, layout, base, ext, cc[0], cc[1], cc[2], clip[0] / clip[3],
+                    clip[1] / clip[3], clip[3]);
       }
-      uint32_t lo = ~0u, hi = 0;
-      for (uint32_t v : seq)
-        if (v != ~0u) lo = std::min(lo, v), hi = std::max(hi, v);
-      if (lo > hi || hi - lo >= (1u << 20)) return false;
-      const uint64_t avail = sb.size > sb.offset ? (sb.size - sb.offset) / sb.stride : 0;
-      if (hi >= avail) return false;
-      const uint8_t* vp = mem->TranslatePhysical(sb.address + sb.offset);
-      if (!vp) return false;
-      positions.resize(size_t(hi - lo + 1) * 3);
-      for (uint32_t v = lo; v <= hi; v++)
+  }
+  void RtCapture(const FramePacket& f, const DrawCommand& d, const uint8_t* r, bool cascade, float vx, float vy) {
+    // GTAV_RT_SKIPS=1 (diagnostic): why depth-writing draws stay out of the structures, per 300 frames.
+    static const bool skip_log = std::getenv("GTAV_RT_SKIPS") != nullptr;
+    if (skip_log && frame / 300 != rt_skip_frame) {
+      rt_skip_frame = frame / 300;
+      REXLOG_INFO("[rt] capture in 300 frames: taken {}, alpha test {}, kill {}, no ps use {}, primitive {}, skinned {}, "
+                  "position type {}, no world {}, stream {}, world {}, no view-projection {}; derived {}, cut-outs {}", rt_skip[9], rt_skip[0],
+                  rt_skip[1], rt_skip[2], rt_skip[3], rt_skip[4], rt_skip[5], rt_skip[6], rt_skip[7], rt_skip[8],
+                  rt_skip[10], rt_derived, rt_cutouts);
+      REXLOG_INFO("[rt] skinned in 300 frames: {}", rt_skinned);
+      rt_cutouts = 0, rt_skinned = 0;
+      REXLOG_INFO("[rt] shadow pass draws {}: no target {}, no camera {}, no sun {}, again {}; traced {}", rt_pass[0],
+                  rt_pass[1], rt_pass[2], rt_pass[3], rt_pass[4], rt_pass[5]);
+      std::fill(std::begin(rt_pass), std::end(rt_pass), 0);
+      REXLOG_INFO("[rt] capture: no camera yet {}, cascade view-projections {} found {}, meshes known {}", rt_skip[11],
+                  rt_cascade_vp.size(), rt_cascades_found, rt_mesh_world.size());
+      rt_cascades_found = 0;
+      rt_derived = 0;
+      std::fill(std::begin(rt_skip), std::end(rt_skip), 0);
+    }
+    // Alpha-tested, alpha-to-coverage or discarding draws (foliage, fences): their rays test the
+    // alpha of the texture they sample first (at its texture coordinates).
+    const uint32_t colorcontrol = regs::Read(r, regs::RB_COLORCONTROL);
+    if (d.ps_hash && !d.ps_use) return void(rt_skip[2]++);
+    const bool cutout = (colorcontrol & 0x18) || (d.ps_hash && d.ps_use->kills);
+    raytrace::Material material;
+    if (cutout) {
+      if (!RtMaterial(f, d, colorcontrol, r, material)) return void(rt_skip[(colorcontrol & 0x18) ? 0 : 1]++);
+      rt_cutouts++;
+    }
+    if (!d.vs_consts || (d.primitive != 4 && d.primitive != 5 && d.primitive != 6) || d.count < 3 || d.is_inline) {
+      if (skip_log) {
+        static std::unordered_set<uint64_t> seen;
+        const uint64_t k = uint64_t(d.primitive) << 8 | (d.is_inline ? 1 : 0) | (d.vs_consts ? 2 : 0) | (d.count < 3 ? 4 : 0);
+        if (seen.size() < 20 && seen.insert(k).second)
+          REXLOG_INFO("[rt] primitive skip: prim {} inline {} consts {} count {} vs {:016X}", d.primitive, d.is_inline,
+                      d.vs_consts != 0, d.count, d.vs_hash);
+      }
+      return void(rt_skip[3]++);
+    }
+    // Float3 positions; not skinned (blend weights or indices: the positions are not where they draw).
+    int pos = -1, weights = -1, bones = -1;
+    for (uint32_t i = 0; i < d.element_count; i++) {
+      const auto& e = d.elements[i];
+      if (e.usage == 1 && e.usage_index == 0) weights = int(i);
+      if (e.usage == 2 && e.usage_index == 0) bones = int(i);
+      if (e.usage == 0 && e.usage_index == 0) pos = e.type == 0x2A23B9u ? int(i) : -2;
+    }
+    if (pos < 0) return void(rt_skip[5]++);
+    // Skinned (peds, vehicles): skinned here every frame, from the view's G-buffer draws (the
+    // cascades keep those out of view).
+    const bool skinned = weights >= 0 || bones >= 0;
+    if (skinned && (cascade || bones < 0 || d.elements[bones].type != 0x182886u ||
+                    (weights >= 0 && d.elements[weights].type != 0x182886u)))
+      return void(rt_skip[4]++);
+    // Its world matrix: gWorld (c0-c3), or else gWorldViewProj (c8-c11) times the inverse of the
+    // view-projection it was drawn with (the camera's, or the shadow cascade's from a draw there that
+    // reads both).
+    auto covered = [&](uint16_t first, uint16_t n) {
+      if (!d.vs_use) return true;
+      for (const auto& run : d.vs_use->runs)
+        if (run.first <= first && run.first + run.count >= first + n) return true;
+      return false;
+    };
+    const bool has_w = covered(0, 4), has_wvp = covered(8, 4);
+    if (!has_w && !has_wvp) {
+      if (skip_log) {  // (once per vertex shader: what it reads)
+        static std::unordered_set<uint64_t> seen;
+        if (seen.size() < 60 && seen.insert(d.vs_hash).second) {
+          std::string runs;
+          for (const auto& run : d.vs_use->runs) runs += fmt::format(" c{}+{}", run.first, run.count);
+          REXLOG_INFO("[rt] no world: vs {:016X} ps {:016X} count {} reads{}", d.vs_hash, d.ps_hash, d.count, runs);
+        }
+      }
+      return void(rt_skip[6]++);
+    }
+    const auto& e = d.elements[pos];
+    const StreamBinding sb = d.streams[e.stream];
+    if (!sb.address || !sb.stride) return void(rt_skip[7]++);
+    const uint8_t* c = f.At(d.vs_consts);
+    auto load = [&](int reg, float* m) {
+      for (int i = 0; i < 16; i++) m[i] = std::bit_cast<float>(be32(c + reg * 16 + 4 * i));
+    };
+    auto affine = [](const float* m) {
+      return std::fabs(m[15] - 1.0f) < 1e-3f && std::fabs(m[3]) < 1e-3f && std::fabs(m[7]) < 1e-3f &&
+             std::fabs(m[11]) < 1e-3f && std::isfinite(m[12]) && std::isfinite(m[13]) && std::isfinite(m[14]);
+    };
+    float world[16];
+    const uint64_t vkey = uint64_t(uint32_t(int32_t(vx))) << 32 | uint32_t(int32_t(vy));
+    if (has_w) {
+      load(0, world);
+      if (cascade && has_wvp && affine(world)) {
+        auto& cv = rt_cascade_vp[vkey];
+        if (cv.frame != frame) {
+          float wvp[16], iw[16], m[16];
+          load(8, wvp);
+          if (MatInvert(world, iw)) {
+            MatMul(iw, wvp, m);
+            if (MatInvertD(m, cv.inv)) cv.frame = frame;
+          }
+        }
+      }
+    } else {
+      const double* inv = nullptr;
+      if (!cascade) {
+        if (!taa.camera) return void(rt_skip[11]++);
+        if (rt_inv_frame != frame) {
+          if (!MatInvertD(taa.vp, rt_inv_vp)) return void(rt_skip[10]++);
+          rt_inv_frame = frame;
+        }
+        inv = rt_inv_vp;
+      } else {
+        float wvp[16];
+        load(8, wvp);
+        auto& cv = rt_cascade_vp[vkey];
+        if (cv.frame != frame) {
+          // A mesh the world has once (its matrix known from the view's G-buffer): the cascade's
+          // view-projection = its world's inverse times this draw's gWorldViewProj.
+          uint64_t mk = 0xCBF29CE484222325ull;
+          for (uint64_t v : {uint64_t(sb.address) + sb.offset, uint64_t(sb.stride), uint64_t(e.offset),
+                             uint64_t(d.index_address), uint64_t(d.start), uint64_t(d.count), uint64_t(uint32_t(d.base_vertex)),
+                             uint64_t(d.primitive), uint64_t(d.index32), uint64_t(sb.sample), uint64_t(d.index_sample),
+                             uint64_t(d.indexed)})
+            mk = (mk ^ v) * 0x100000001B3ull;
+          auto kw = rt_mesh_world.find(mk);
+          float iw[16], m[16];
+          if (kw == rt_mesh_world.end() || !kw->second.unique || !MatInvert(kw->second.w, iw)) {
+            if (rt_deferred.size() < 4096) {  // (placed once the cascade's view-projection is known)
+              rt_deferred.push_back({d, pos, vkey, {}, cutout, material});
+              std::memcpy(rt_deferred.back().wvp, wvp, sizeof(wvp));
+            }
+            return void(rt_skip[10]++);
+          }
+          MatMul(iw, wvp, m);
+          if (!MatInvertD(m, cv.inv)) return void(rt_skip[10]++);
+          cv.frame = frame;
+          rt_cascades_found++;
+          // The draws of this cascade that came before.
+          std::vector<Deferred> waiting;
+          std::erase_if(rt_deferred, [&](Deferred& w) {
+            if (w.vkey != vkey) return false;
+            waiting.push_back(std::move(w));
+            return true;
+          });
+          for (const Deferred& w : waiting) {
+            float ww[16];
+            if (WorldFrom(w.wvp, cv.inv, ww)) RtAddKeyed(w.d, w.pos, ww, w.cutout ? &w.material : nullptr), rt_derived++;
+          }
+        }
+        inv = cv.inv;
+      }
+      float wvp[16];
+      load(8, wvp);
+      for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 4; j++) {
+          double v = 0;
+          for (int k = 0; k < 4; k++) v += double(wvp[i * 4 + k]) * inv[k * 4 + j];
+          world[i * 4 + j] = float(v);
+        }
+      rt_derived++;
+    }
+    if (!affine(world)) return void(rt_skip[8]++);
+    world[3] = world[7] = world[11] = 0.0f, world[15] = 1.0f;
+    rt_skip[9]++;
+    uint64_t key = 0xCBF29CE484222325ull;
+    for (uint64_t v : {uint64_t(sb.address) + sb.offset, uint64_t(sb.stride), uint64_t(e.offset), uint64_t(d.index_address),
+                       uint64_t(d.start), uint64_t(d.count), uint64_t(uint32_t(d.base_vertex)), uint64_t(d.primitive),
+                       uint64_t(d.index32), uint64_t(sb.sample), uint64_t(d.index_sample), uint64_t(d.indexed)})
+      key = (key ^ v) * 0x100000001B3ull;
+    if (skinned) return RtSkin(f, d, pos, weights, bones, key, world, cutout ? &material : nullptr);
+    if (!cascade) {  // (a mesh drawn once in the world: the shadow cascades' view-projections from it)
+      auto [kw, fresh] = rt_mesh_world.try_emplace(key);
+      if (fresh || !kw->second.unique) {
+        if (fresh) std::memcpy(kw->second.w, world, sizeof(world)), kw->second.unique = true;
+      } else {
+        for (int i = 12; i < 15; i++)
+          if (std::fabs(kw->second.w[i] - world[i]) > 0.01f) kw->second.unique = false;
+      }
+    }
+    if (cutout) key = (key ^ material.texture_key) * 0x100000001B3ull;
+    RtAdd(d, pos, key, world, cutout ? &material : nullptr);
+  }
+  uint64_t rt_cutouts = 0, rt_skinned = 0;
+  std::unordered_map<uint64_t, uint32_t> rt_skin_seen;  // this frame's skinned draws of each mesh
+  uint64_t rt_skin_frame = ~0ull;
+  // A skinned draw's vertices as its vertex shader places them (GTA's: bones at c64 + 3 x index,
+  // three rows each, blended by up to four weights; then gWorld).
+  void RtSkin(const FramePacket& f, const DrawCommand& d, int pos, int weights, int bones, uint64_t key,
+              const float* world, const raytrace::Material* material) {
+    if (rt_skin_frame != frame) rt_skin_frame = frame, rt_skin_seen.clear();
+    // (near the camera only: the cascades keep the far ones)
+    if (rt_inv_frame != frame) {
+      if (!taa.camera || !MatInvertD(taa.vp, rt_inv_vp)) return;
+      rt_inv_frame = frame;
+    }
+    const double ew = rt_inv_vp[11];
+    if (std::fabs(ew) < 1e-12) return;
+    const double dx = world[12] - rt_inv_vp[8] / ew, dy = world[13] - rt_inv_vp[9] / ew, dz = world[14] - rt_inv_vp[10] / ew;
+    if (dx * dx + dy * dy + dz * dz > 120.0 * 120.0) return;
+    std::vector<float> positions, uvs;
+    std::vector<uint32_t> indices;
+    uint32_t first = 0;
+    if (!RtReadMesh(d, pos, material, positions, indices, material ? &uvs : nullptr, &first)) return;
+    const uint8_t* c = f.At(d.vs_consts);
+    float reg[192][4];
+    for (int i = 0; i < 192; i++)
+      for (int k = 0; k < 4; k++) reg[i][k] = std::bit_cast<float>(be32(c + (64 + i) * 16 + 4 * k));
+    auto* mem = REX_KERNEL_MEMORY();
+    auto element = [&](int el) -> std::pair<const uint8_t*, uint32_t> {
+      const auto& ek = d.elements[el];
+      const StreamBinding sk = d.streams[ek.stream];
+      const uint8_t* p = sk.address ? mem->TranslatePhysical(sk.address + sk.offset) : nullptr;
+      return {p ? p + ek.offset : nullptr, sk.stride};
+    };
+    auto [ip, istride] = element(bones);
+    auto [wp, wstride] = weights >= 0 ? element(weights) : std::pair<const uint8_t*, uint32_t>{nullptr, 0};
+    if (!ip) return;
+    const uint32_t bendian = d.streams[d.elements[bones].stream].endian;
+    const uint32_t wendian = weights >= 0 ? d.streams[d.elements[weights].stream].endian : 0;
+    const size_t n = positions.size() / 3;
+    for (size_t v = 0; v < n; v++) {
+      uint32_t iw, ww = 0x00FF0000u;  // (no weights: the first bone alone)
+      std::memcpy(&iw, ip + (first + v) * istride, 4);
+      iw = SwapWord(iw, bendian);
+      if (wp) std::memcpy(&ww, wp + (first + v) * wstride, 4), ww = SwapWord(ww, wendian);
+      const float p[3] = {positions[v * 3], positions[v * 3 + 1], positions[v * 3 + 2]};
+      float out[3] = {};
+      static constexpr int kShift[4] = {16, 8, 0, 24};  // D3DCOLOR's x y z w
+      for (int j = 0; j < 4; j++) {
+        const uint32_t wb = (ww >> kShift[j]) & 0xFF;
+        if (!wb) continue;
+        const float w = float(wb) / 255.0f;
+        const int b = int(std::floor(float((iw >> kShift[j]) & 0xFF) / 255.0f * 255.001953125f * 3.0f + 0.5f));
         for (int k = 0; k < 3; k++) {
-          uint32_t w;
-          std::memcpy(&w, vp + size_t(v) * sb.stride + e.offset + 4 * k, 4);
-          w = SwapWord(w, sb.endian);
-          float fv = std::bit_cast<float>(w);
-          if (!std::isfinite(fv)) fv = 0.0f;
-          positions[size_t(v - lo) * 3 + k] = fv;
+          const float* r = reg[std::min(b + k, 191)];
+          out[k] += w * (r[0] * p[0] + r[1] * p[1] + r[2] * p[2] + r[3]);
         }
-      // Triangle lists (strips and fans unrolled, restarts skipped).
-      auto tri = [&](uint32_t a, uint32_t b, uint32_t c2) {
-        if (a == ~0u || b == ~0u || c2 == ~0u || a == b || b == c2 || a == c2) return;
-        indices.push_back(a - lo), indices.push_back(b - lo), indices.push_back(c2 - lo);
-      };
-      if (d.primitive == 4) {
-        for (size_t i = 0; i + 2 < seq.size(); i += 3) tri(seq[i], seq[i + 1], seq[i + 2]);
-      } else if (d.primitive == 5) {
-        for (size_t i = 0; i + 2 < seq.size(); i++) tri(seq[i], seq[i + 1], seq[i + 2]);
-      } else {
-        for (size_t i = 1; i + 1 < seq.size(); i++) tri(seq[0], seq[i], seq[i + 1]);
       }
-      return !indices.empty();
+      for (int k = 0; k < 3; k++) positions[v * 3 + k] = std::isfinite(out[k]) ? out[k] : 0.0f;
+    }
+    const uint64_t dyn_key = (key ^ rt_skin_seen[key]++) * 0x100000001B3ull;
+    rt_skinned++;
+    raytrace::AddDynamic(dyn_key, world, material, positions, indices, material ? &uvs : nullptr);
+  }
+  // The texture a cut-out draw's alpha comes from (its pixel shader's first sampled slot, a texture
+  // from guest memory already decoded), its texture coordinates' element and the alpha reference.
+  bool RtMaterial(const FramePacket& f, const DrawCommand& d, uint32_t colorcontrol, const uint8_t* r,
+                  raytrace::Material& m) {
+    if (!d.ps_use || !d.fetch || d.ps_use->texture_mask == 0 || d.ps_use->texture_mask == ~0u) return false;
+    int uv = -1;
+    for (uint32_t i = 0; i < d.element_count; i++)
+      if (d.elements[i].usage == 5 && d.elements[i].usage_index == 0) uv = int(i);
+    if (uv < 0) return false;
+    const uint32_t type = d.elements[uv].type;
+    if (type != 0x2C23A5u && type != 0x2C235Fu && type != 0x1A2360u && type != 0x1A23A6u) return false;
+    const uint32_t slot = uint32_t(std::countr_zero(d.ps_use->texture_mask));
+    const uint8_t* fetch = f.At(d.fetch);
+    uint32_t words[6];
+    for (int w = 0; w < 6; w++) words[w] = be32(fetch + slot * 24 + w * 4);
+    if (!FetchBaseAddress(words) || ((words[5] >> 9) & 3) != 1) return false;  // (2D only)
+    const uint64_t key = Hash(words, 24);
+    auto it = textures.find(key);
+    if (it == textures.end() || !it->second.texture || it->second.failed) return false;
+    m.texture = it->second.texture->getNativeHandle();
+    m.texture_key = key;
+    m.uv_element = uv;
+    m.alpha_ref = (colorcontrol & 0x8) ? std::clamp(std::bit_cast<float>(regs::Read(r, regs::RB_ALPHA_REF)), 0.05f, 0.95f)
+                                       : 0.5f;
+    return m.texture != nullptr;
+  }
+  // Into the structures: this draw's triangles (once per mesh) placed by its world matrix.
+  void RtAdd(const DrawCommand& d, int pos, uint64_t key, const float* world, const raytrace::Material* material) {
+    const auto& e = d.elements[pos];
+    const StreamBinding sb = d.streams[e.stream];
+    rt_draws++;
+    raytrace::AddInstance(key, world, material, [&](std::vector<float>& positions, std::vector<uint32_t>& indices,
+                                                    std::vector<float>* uvs) {
+      return RtReadMesh(d, pos, material, positions, indices, uvs, nullptr);
     });
+  }
+  // A draw's triangles: its positions (as stored), triangle list indices from 0 at *first_vertex
+  // (optional), and with a material its texture coordinates. False: unusable.
+  bool RtReadMesh(const DrawCommand& d, int pos, const raytrace::Material* material, std::vector<float>& positions,
+                  std::vector<uint32_t>& indices, std::vector<float>* uvs, uint32_t* first_vertex) {
+    const auto& e = d.elements[pos];
+    const StreamBinding sb = d.streams[e.stream];
+    auto* mem = REX_KERNEL_MEMORY();
+    // The vertex numbers the draw reads, in order.
+    std::vector<uint32_t> seq;
+    seq.reserve(d.count);
+    if (d.indexed) {
+      const uint32_t isz = d.index32 ? 4 : 2;
+      if (!d.index_address || (uint64_t(d.start) + d.count) * isz > d.index_size) return false;
+      const uint8_t* ip = mem->TranslatePhysical(d.index_address);
+      if (!ip) return false;
+      ip += size_t(d.start) * isz;
+      for (uint32_t i = 0; i < d.count; i++) {
+        uint32_t v = d.index32 ? be32(ip + 4 * i) : uint32_t(ip[2 * i] << 8 | ip[2 * i + 1]);
+        if (!d.index32 && v == 0xFFFF) v = ~0u;
+        seq.push_back(v == ~0u ? ~0u : v + uint32_t(d.base_vertex));
+      }
+    } else {
+      for (uint32_t i = 0; i < d.count; i++) seq.push_back(d.start + i);
+    }
+    uint32_t lo = ~0u, hi = 0;
+    for (uint32_t v : seq)
+      if (v != ~0u) lo = std::min(lo, v), hi = std::max(hi, v);
+    if (lo > hi || hi - lo >= (1u << 20)) return false;
+    if (first_vertex) *first_vertex = lo;
+    const uint64_t avail = sb.size > sb.offset ? (sb.size - sb.offset) / sb.stride : 0;
+    if (hi >= avail) return false;
+    const uint8_t* vp = mem->TranslatePhysical(sb.address + sb.offset);
+    if (!vp) return false;
+    positions.resize(size_t(hi - lo + 1) * 3);
+    for (uint32_t v = lo; v <= hi; v++)
+      for (int k = 0; k < 3; k++) {
+        uint32_t w;
+        std::memcpy(&w, vp + size_t(v) * sb.stride + e.offset + 4 * k, 4);
+        w = SwapWord(w, sb.endian);
+        float fv = std::bit_cast<float>(w);
+        if (!std::isfinite(fv)) fv = 0.0f;
+        positions[size_t(v - lo) * 3 + k] = fv;
+      }
+    if (uvs) {  // the texture coordinates (float2, half2, half4 or float4: x and y)
+      const auto& ue = d.elements[material->uv_element];
+      const StreamBinding ub = d.streams[ue.stream];
+      const uint64_t uavail = ub.stride && ub.size > ub.offset ? (ub.size - ub.offset) / ub.stride : 0;
+      const uint8_t* up = ub.address ? mem->TranslatePhysical(ub.address + ub.offset) : nullptr;
+      if (!up || hi >= uavail) return false;
+      uvs->resize(size_t(hi - lo + 1) * 2);
+      const bool half = ue.type == 0x2C235Fu || ue.type == 0x1A2360u;
+      for (uint32_t v = lo; v <= hi; v++) {
+        const uint8_t* at = up + size_t(v) * ub.stride + ue.offset;
+        float t[2];
+        if (half) {
+          uint32_t w;
+          std::memcpy(&w, at, 4);
+          w = SwapWord(w, ub.endian);
+          t[0] = float(std::bit_cast<_Float16>(uint16_t(w >> 16)));
+          t[1] = float(std::bit_cast<_Float16>(uint16_t(w & 0xFFFF)));
+        } else {
+          for (int k = 0; k < 2; k++) {
+            uint32_t w;
+            std::memcpy(&w, at + 4 * k, 4);
+            t[k] = std::bit_cast<float>(SwapWord(w, ub.endian));
+          }
+        }
+        for (int k = 0; k < 2; k++) (*uvs)[size_t(v - lo) * 2 + k] = std::isfinite(t[k]) ? t[k] : 0.0f;
+      }
+    }
+    // Triangle lists (strips and fans unrolled, restarts skipped).
+    auto tri = [&](uint32_t a, uint32_t b, uint32_t c2) {
+      if (a == ~0u || b == ~0u || c2 == ~0u || a == b || b == c2 || a == c2) return;
+      indices.push_back(a - lo), indices.push_back(b - lo), indices.push_back(c2 - lo);
+    };
+    if (d.primitive == 4) {
+      for (size_t i = 0; i + 2 < seq.size(); i += 3) tri(seq[i], seq[i + 1], seq[i + 2]);
+    } else if (d.primitive == 5) {
+      for (size_t i = 0; i + 2 < seq.size(); i++) tri(seq[i], seq[i + 1], seq[i + 2]);
+    } else {
+      for (size_t i = 1; i + 1 < seq.size(); i++) tri(seq[0], seq[i], seq[i + 1]);
+    }
+    return !indices.empty();
   }
   bool RtSunShadows(RenderCommandList* list, const uint8_t* r, RenderTarget* target, bool hybrid) {
     RenderTarget* depth = Target(0, regs::Depth(r).float24, true, 1280, 0, 720);
@@ -6340,7 +6749,7 @@ struct Backend::Impl {
     // (which hold what casts a shadow into the view from outside it).
     if (rt_on && (dc & 4) &&
         (scene_draw || (count == 0 && depth && depth->width == 640 && depth->height >= 2560)))
-      RtCapture(f, d, r);
+      RtCapture(f, d, r, !scene_draw, vp.x, vp.y);
     // GTAV_LIGHT_LOG=1 (diagnostic): the constants the deferred light volumes read, every 300 frames.
     static const bool light_log = std::getenv("GTAV_LIGHT_LOG") != nullptr;
     if (light_log && frame % 300 == 0 &&
@@ -6389,10 +6798,28 @@ struct Backend::Impl {
     }
     // Hybrid (with the cascades): the game's pass draws between BeginSunShadows and
     // FinishSunShadows (after DrawBack); not with record workers, which draw it later elsewhere.
-    if (rt_on && d.ps_hash == 0x5416149FB75EBA3Bull && count && color[0] && color[0]->texture && taa.camera &&
+    if (rt_on && count && color[0] && (regs::Read(r, regs::RB_COLOR_MASK) & 0xF) == 0x8 && std::getenv("GTAV_RT_SKIPS")) {
+      static std::unordered_map<uint64_t, uint64_t> seen;  // (alpha-only draws: shadow pass variants)
+      if (seen[d.ps_hash ^ uint64_t(regs::Read(r, regs::RB_BLENDCONTROL0)) << 1]++ == 0)
+        REXLOG_INFO("[rt] alpha-only draw: ps {:016X} vs {:016X} blend {:08X} prim {} count {} pitch {} frame {}", d.ps_hash,
+                    d.vs_hash, regs::Read(r, regs::RB_BLENDCONTROL0), d.primitive, d.count, regs::Surface(r).pitch, frame);
+    }
+    if (rt_on && (d.ps_hash == 0x5416149FB75EBA3Bull || d.ps_hash == 0xC9AB5C28C3F899F5ull)) {  // (diagnostic)
+      rt_pass[0]++;
+      if (!count || !color[0] || !color[0]->texture) rt_pass[1]++;
+      else if (!taa.camera) rt_pass[2]++;
+      else if (!rt_sun_valid) rt_pass[3]++;
+      else if (rt_shadow_frame == frame) rt_pass[4]++;
+    }
+    // (its variants: the same full-screen vertex shader, alpha only, multiplied in)
+    const bool shadow_pass = d.ps_hash == 0x5416149FB75EBA3Bull ||
+                             (d.vs_hash == 0xE82D7C2F822B0D8Aull && regs::Read(r, regs::RB_BLENDCONTROL0) == 0x06000400u &&
+                              (regs::Read(r, regs::RB_COLOR_MASK) & 0xF) == 0x8);
+    if (rt_on && shadow_pass && count && color[0] && color[0]->texture && taa.camera &&
         rt_sun_valid && rt_shadow_frame != frame) {
       const bool hybrid = raytrace::Hybrid() && !stream;
       if (RtSunShadows(list, r, color[0], hybrid)) {
+        rt_pass[5]++;
         rt_shadow_frame = frame;
         if (!hybrid) return false;
         rt_finish = true;
@@ -9042,6 +9469,8 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
   }
   const double loop_ms = ms_since(loop_start);
   s.RtEndLights(list);  // (lights were the last colour draws)
+  s.rt_deferred.clear();
+  if (s.rt_mesh_world.size() > 200000) s.rt_mesh_world.clear();
   raytrace::EndFrame();
   s.taa.previous_objects.swap(s.taa.objects);
   s.taa.objects.clear();

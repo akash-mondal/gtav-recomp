@@ -49,7 +49,8 @@ namespace {
 constexpr uint32_t kSlots = 3;               // frames in flight (instance buffers, scene structures)
 constexpr uint32_t kBuildsPerFrame = 160;    // new meshes' structures a frame (the rest wait)
 constexpr uint64_t kBuildTrisPerFrame = 600000;
-constexpr uint32_t kMaxInstances = 8192;
+constexpr uint32_t kMaxInstances = 32768;
+constexpr uint64_t kKeepFrames = 900;  // an unseen instance out of view stays this long (static world)
 
 const char* kShaderSource = R"(
 #include <metal_stdlib>
@@ -62,17 +63,20 @@ struct Params {
   float4x4 prev_vp;     // world -> previous clip
   float4 sun;           // xyz towards the sun, w: tan of the disc's angular radius
   float4 eye;           // xyz the camera
-  uint2 size;
+  uint2 size;           // the visibility's (half the scene's)
   uint frame;
   uint rays;
   uint history;
   uint debug;
+  uint2 full;           // the scene's (depth)
+  uint phase;           // which pixel of its 2x2 a visibility texel traces this frame
+  uint pad;
 };
 
 float3 WorldAt(depth2d<float> depth, constant Params& p, int2 q) {
-  q = clamp(q, int2(0), int2(p.size) - 1);
+  q = clamp(q, int2(0), int2(p.full) - 1);
   float d = depth.read(uint2(q));
-  float2 uv = (float2(q) + 0.5) / float2(p.size);
+  float2 uv = (float2(q) + 0.5) / float2(p.full);
   float4 clip = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, d, 1.0);
   float4 w = clip * p.inv_vp;
   return w.xyz / w.w;
@@ -81,19 +85,60 @@ float3 WorldAt(depth2d<float> depth, constant Params& p, int2 q) {
 // Interleaved gradient noise (Jimenez): cheap, well spread per pixel; R2 offsets per sample/frame.
 float Ign(float2 px) { return fract(52.9829189 * fract(dot(px, float2(0.06711056, 0.00583715)))); }
 
+// A cut-out instance's alpha: its mesh's indices and texture coordinates, the texture, the reference.
+struct Material {
+  device const uint* idx;
+  device const float2* uv;
+  texture2d<float> tex;
+  float ref;
+  uint flags;  // 1: cut-out (alpha tested), 2: moving (its own surface: hits right at the start skipped)
+};
+
+// Any hit along the ray: opaque triangles at once, cut-out ones where their texture's alpha is at
+// least the reference.
+bool Occluded(ray r, instance_acceleration_structure scene, device const Material* mats) {
+  intersection_params params;
+  params.accept_any_intersection(true);
+  params.assume_geometry_type(geometry_type::triangle);
+  intersection_query<triangle_data, instancing> q;
+  q.reset(r, scene, 0xFF, params);
+  constexpr sampler s(address::repeat, filter::linear, mip_filter::linear);
+  while (q.next()) {
+    device const Material& m = mats[q.get_candidate_instance_id()];
+    // (a ped's or vehicle's rays start on its skinned surface, which is near but not exactly where
+    // the game drew it)
+    if ((m.flags & 2) && q.get_candidate_triangle_distance() < 0.3) continue;
+    bool solid = true;
+    if (m.flags & 1) {
+      const uint prim = q.get_candidate_primitive_id();
+      const float2 b = q.get_candidate_triangle_barycentric_coord();
+      const float2 uv = m.uv[m.idx[prim * 3]] * (1.0 - b.x - b.y) + m.uv[m.idx[prim * 3 + 1]] * b.x +
+                        m.uv[m.idx[prim * 3 + 2]] * b.y;
+      solid = m.tex.sample(s, uv, level(1.0)).a >= m.ref;
+    }
+    if (solid) {
+      q.commit_triangle_intersection();
+      q.abort();
+    }
+  }
+  return q.get_committed_intersection_type() != intersection_type::none;
+}
+
 kernel void SunVisibility(depth2d<float> depth [[texture(0)]],
                           texture2d<float, access::read> history [[texture(1)]],
                           texture2d<float, access::write> out [[texture(2)]],
                           instance_acceleration_structure scene [[buffer(0)]],
                           constant Params& p [[buffer(1)]],
+                          device const Material* mats [[buffer(2)]],
                           uint2 gid [[thread_position_in_grid]]) {
   if (gid.x >= p.size.x || gid.y >= p.size.y) return;
-  float d = depth.read(gid);
+  // (half resolution: one of the 2x2 pixels, a different one each frame)
+  int2 q = min(int2(gid) * 2 + int2(p.phase & 1, p.phase >> 1), int2(p.full) - 1);
+  float d = depth.read(uint2(q));
   if (d <= 0.0) {  // the sky (reversed depth: 0 is far)
     out.write(float4(1.0, 1e6, 0.0, 1.0), gid);
     return;
   }
-  int2 q = int2(gid);
   float3 P = WorldAt(depth, p, q);
   float dist = length(P - p.eye.xyz);
   // The surface's normal from its neighbours, each axis from the side nearer in depth (edges).
@@ -102,7 +147,7 @@ kernel void SunVisibility(depth2d<float> depth [[texture(0)]],
   float3 dx = length(px1 - P) < length(P - px0) ? px1 - P : P - px0;
   float3 dy = length(py1 - P) < length(P - py0) ? py1 - P : P - py0;
   float3 N = normalize(cross(dy, dx));
-  float footprint = max(length(dx), 1e-4);  // world size of a pixel here
+  float footprint = max(length(dx), 1e-4) * 2.0;  // world size of a visibility texel here
   float3 V = normalize(p.eye.xyz - P);
   if (dot(N, V) < 0.0) N = -N;
   float3 L = normalize(p.sun.xyz);
@@ -112,10 +157,6 @@ kernel void SunVisibility(depth2d<float> depth [[texture(0)]],
     float3 b = cross(L, t);
     // Off the surface by its own scale (depth precision grows with distance).
     float3 origin = P + N * (0.015 + 0.0015 * dist) + L * (0.01 + 0.0005 * dist);
-    intersector<triangle_data, instancing> isect;
-    isect.accept_any_intersection(true);
-    isect.assume_geometry_type(geometry_type::triangle);
-    isect.force_opacity(forced_opacity::opaque);
     float noise = Ign(float2(gid) + float(p.frame % 64) * 5.588238);
     uint hit = 0;
     for (uint i = 0; i < p.rays; i++) {
@@ -124,9 +165,7 @@ kernel void SunVisibility(depth2d<float> depth [[texture(0)]],
       float2 u = fract(float2(0.7548777, 0.5698403) * float(i + (p.frame % 64) * p.rays) + noise);
       float r = sqrt(u.x) * p.sun.w, a = 6.2831853 * u.y;
       float3 dir = normalize(L + t * (r * cos(a)) + b * (r * sin(a)));
-      ray rr(origin, dir, 0.0, 4000.0);
-      intersection_result<triangle_data, instancing> res = isect.intersect(rr, scene, 0xFF);
-      hit += res.type != intersection_type::none ? 1u : 0u;
+      hit += Occluded(ray(origin, dir, 0.0, 4000.0), scene, mats) ? 1u : 0u;
     }
     vis = 1.0 - float(hit) / float(p.rays);
   }
@@ -141,26 +180,46 @@ kernel void SunVisibility(depth2d<float> depth [[texture(0)]],
   }
   if (p.debug == 2) vis = 0.0;
   if (p.debug == 3) vis = (int(floor(P.x)) + int(floor(P.y))) & 1 ? 0.2 : 1.0;
-  // Accumulated over frames where this point was seen at the same distance (reprojected).
-  float result = vis, weight = 1.0;
+  // (w < 0: facing away from the sun, dark without a shadow: not a shadow around for the hybrid)
+  out.write(float4(vis, dist, 1.0, dot(N, L) > 0.0 ? footprint : -footprint), gid);
+}
+
+// Accumulated over frames where this point was seen at the same distance (reprojected), the
+// history held to the range of this frame's neighbours on the same surface (moving shadows leave
+// no trail).
+kernel void SunTemporal(depth2d<float> depth [[texture(0)]],
+                        texture2d<float, access::read> raw [[texture(1)]],
+                        texture2d<float, access::read> history [[texture(2)]],
+                        texture2d<float, access::write> out [[texture(3)]],
+                        constant Params& p [[buffer(1)]],
+                        uint2 gid [[thread_position_in_grid]]) {
+  if (gid.x >= p.size.x || gid.y >= p.size.y) return;
+  float4 c = raw.read(gid);
+  if (c.y > 1e5 || p.debug == 6) { out.write(c, gid); return; }
+  float lo = c.x, hi = c.x;
+  for (int y = -1; y <= 1; y++)
+    for (int x = -1; x <= 1; x++) {
+      float4 n = raw.read(uint2(clamp(int2(gid) + int2(x, y), int2(0), int2(p.size) - 1)));
+      if (abs(n.y - c.y) < 0.05 * c.y + 0.1) lo = min(lo, n.x), hi = max(hi, n.x);
+    }
+  float result = c.x, count = 1.0;
   if (p.history != 0) {
+    int2 q = min(int2(gid) * 2 + int2(p.phase & 1, p.phase >> 1), int2(p.full) - 1);
+    float3 P = WorldAt(depth, p, q);
     float4 pc = float4(P, 1.0) * p.prev_vp;
     if (pc.w > 1e-4) {
       float2 puv = float2(pc.x / pc.w * 0.5 + 0.5, 0.5 - pc.y / pc.w * 0.5);
       int2 pq = int2(puv * float2(p.size));
       if (all(pq >= int2(0)) && all(pq < int2(p.size))) {
         float4 h = history.read(uint2(pq));
-        float prev_dist = h.y;
-        if (abs(prev_dist - dist) < 0.03 * dist + 0.05) {
-          float count = min(h.z + 1.0, 24.0);
-          result = mix(h.x, vis, 1.0 / count);
-          weight = count;
+        if (abs(h.y - c.y) < 0.03 * c.y + 0.05) {
+          count = min(h.z + 1.0, 16.0);
+          result = mix(clamp(h.x, lo - 0.1, hi + 0.1), c.x, 1.0 / count);
         }
       }
     }
   }
-  // (w < 0: facing away from the sun, dark without a shadow: not a shadow around for the hybrid)
-  out.write(float4(result, dist, weight, dot(N, L) > 0.0 ? footprint : -footprint), gid);
+  out.write(float4(result, c.y, count, c.w), gid);
 }
 
 // Edge-aware spatial filter: neighbours at a similar distance (and not across a normal break),
@@ -171,7 +230,7 @@ kernel void SunFilter(texture2d<float, access::read> in [[texture(0)]],
                       uint2 gid [[thread_position_in_grid]]) {
   if (gid.x >= p.size.x || gid.y >= p.size.y) return;
   float4 c = in.read(gid);
-  if (c.y > 1e5) { out.write(float4(1.0), gid); return; }
+  if (c.y > 1e5) { out.write(float4(1.0, 1.0, 6e4, 1.0), gid); return; }
   // The darkest accumulated visibility around on the same surface (about half a metre): where the
   // world's own shadow is, the cascades' (blurrier) one gives way to it.
   float around = c.w > 0.0 ? c.x : 1.0;
@@ -196,7 +255,7 @@ kernel void SunFilter(texture2d<float, access::read> in [[texture(0)]],
       sum += s.x * w;
       wsum += w;
     }
-  out.write(float4(sum / max(wsum, 1e-5), around, 0.0, 1.0), gid);
+  out.write(float4(sum / max(wsum, 1e-5), around, c.y, 1.0), gid);
 }
 
 // Local lights (point and spot): soft visibility towards a sphere around the light, the size of
@@ -220,6 +279,7 @@ kernel void LightVisibility(depth2d<float> depth [[texture(0)]],
                             texture2d<float, access::write> out [[texture(1)]],
                             instance_acceleration_structure scene [[buffer(0)]],
                             constant LightParams& p [[buffer(1)]],
+                            device const Material* mats [[buffer(2)]],
                             uint2 tid [[thread_position_in_grid]]) {
   if (any(tid >= p.extent)) return;
   uint2 gid = tid + p.origin;
@@ -240,10 +300,6 @@ kernel void LightVisibility(depth2d<float> depth [[texture(0)]],
   float3 L = to / len;
   if (dot(N, L) <= 0.0) { out.write(float4(1.0, dist, 0.0, 0.0), gid); return; }  // (unlit by it anyway)
   float3 origin = P + N * (0.01 + 0.0015 * dist) + L * 0.01;
-  intersector<triangle_data, instancing> isect;
-  isect.accept_any_intersection(true);
-  isect.assume_geometry_type(geometry_type::triangle);
-  isect.force_opacity(forced_opacity::opaque);
   // (stable per pixel: no frame-to-frame shimmer)
   float noise = fract(52.9829189 * fract(dot(float2(gid), float2(0.06711056, 0.00583715))));
   float lamp = p.eye.w;
@@ -257,8 +313,7 @@ kernel void LightVisibility(depth2d<float> depth [[texture(0)]],
     // (stops short of the lamp: its own fitting, or the ground an uplight is set in, holds it)
     float tmax = l - max(max(lamp * 1.5, 0.3), 0.08 * p.light.w);
     if (tmax <= 0.0) continue;
-    intersection_result<triangle_data, instancing> res = isect.intersect(ray(origin, v / l, 0.0, tmax), scene, 0xFF);
-    hit += res.type != intersection_type::none ? 1u : 0u;
+    hit += Occluded(ray(origin, v / l, 0.0, tmax), scene, mats) ? 1u : 0u;
   }
   out.write(float4(1.0 - float(hit) / float(p.rays), dist, 0.0, 0.0), gid);
 }
@@ -271,9 +326,31 @@ vertex VOut FullscreenVS(uint id [[vertex_id]]) {
   o.uv = uv;
   return o;
 }
-fragment float4 MultiplyPS(VOut i [[stage_in]], texture2d<float> vis [[texture(0)]], constant Params& p [[buffer(1)]]) {
-  constexpr sampler s(filter::linear, address::clamp_to_edge);
-  float v = vis.sample(s, i.uv).x;
+// The half-resolution visibility at a scene pixel: its four nearest texels, weighted by how close
+// their view distance is to the pixel's (x: visibility, y: the darkest around).
+float2 Upsample(texture2d<float> vis, depth2d<float> depth, constant Params& p, float2 pos) {
+  int2 q = int2(pos);
+  float d = depth.read(uint2(clamp(q, int2(0), int2(p.full) - 1)));
+  if (d <= 0.0) return float2(1.0);
+  float dist = length(WorldAt(depth, p, q) - p.eye.xyz);
+  float2 h = pos * 0.5 - 0.5;
+  int2 b = int2(floor(h));
+  float2 f = h - floor(h);
+  float2 sum = 0.0;
+  float wsum = 0.0;
+  for (int k = 0; k < 4; k++) {
+    int2 o = int2(k & 1, k >> 1);
+    float4 s = vis.read(uint2(clamp(b + o, int2(0), int2(p.size) - 1)));
+    float w = (o.x ? f.x : 1.0 - f.x) * (o.y ? f.y : 1.0 - f.y);
+    w = w * exp(-abs(s.z - dist) / (0.02 * dist + 0.05)) + 1e-5;
+    sum += s.xy * w;
+    wsum += w;
+  }
+  return sum / wsum;
+}
+fragment float4 MultiplyPS(VOut i [[stage_in]], texture2d<float> vis [[texture(0)]], depth2d<float> depth [[texture(3)]],
+                           constant Params& p [[buffer(1)]]) {
+  float v = Upsample(vis, depth, p, i.pos.xy).x;
   return float4(v, v, v, v);
 }
 // A light's visibility (bilateral 5x5 on the view distance) into the target's alpha, which the
@@ -302,9 +379,8 @@ fragment float4 RestoreAlphaPS(VOut i [[stage_in]], texture2d<float> saved [[tex
 // The target's channels before (x) and after (y) the game's cascade pass multiplied its factor in.
 fragment float4 CombinePS(VOut i [[stage_in]], texture2d<float> vis [[texture(0)]],
                           texture2d<float> before [[texture(1)]], texture2d<float> after [[texture(2)]],
-                          constant Params& p [[buffer(1)]]) {
-  constexpr sampler s(filter::linear, address::clamp_to_edge);
-  float2 v = vis.sample(s, i.uv).xy;
+                          depth2d<float> depth [[texture(3)]], constant Params& p [[buffer(1)]]) {
+  float2 v = Upsample(vis, depth, p, i.pos.xy);
   uint2 q = uint2(i.pos.xy);
   float4 x = before.read(q), y = after.read(q);
   float4 cascades = select(float4(1.0), saturate(y / max(x, 1e-4)), x > 1.0 / 255.0);
@@ -322,27 +398,59 @@ struct Mesh {
   uint32_t vertex_count = 0, index_count = 0;
   id<MTLAccelerationStructure> blas = nil;
   uint64_t last_frame = 0;
+  float center[3] = {}, radius = 0;  // its vertices' bounding sphere
   bool failed = false;
+  // A cut-out mesh: its texture coordinates and the texture whose alpha the rays test.
+  id<MTLBuffer> uvs = nil;
+  id<MTLTexture> texture = nil;
+  float alpha_ref = 0.5f;
+};
+
+// A moving mesh: its vertices per frame slot (refitted in place), this frame's positions.
+struct DynMesh {
+  Mesh mesh;
+  id<MTLBuffer> vertices[3] = {};
+  std::vector<float> positions;
+  float m[12];
+  uint64_t frame = ~0ull;
+  bool built = false;
+};
+
+struct GpuMaterial {  // as the shaders' Material
+  uint64_t idx, uv;
+  MTLResourceID tex;
+  float ref;
+  uint32_t flags;  // 1 cut-out, 2 moving
 };
 
 struct Instance {
   Mesh* mesh;
   float m[12];  // MTLPackedFloat4x3: 4 columns of xyz
+  float center[3], radius;  // in the world
+  uint64_t seen;            // the last frame the game drew it
 };
 
 struct State {
   std::once_flag init;
   bool ok = false;
   id<MTLDevice> device = nil;
-  id<MTLComputePipelineState> visibility = nil, filter = nil;
+  id<MTLComputePipelineState> visibility = nil, temporal = nil, filter = nil;
+  id<MTLTexture> depth = nil;  // this frame's scene depth (the upsampling's)
   id<MTLLibrary> library = nil;
   std::unordered_map<uint64_t, id<MTLRenderPipelineState>> pipelines;  // by function, pixel format, mask
   std::unordered_map<uint64_t, Mesh> meshes;
   std::vector<uint64_t> pending;
   std::unordered_set<uint64_t> pending_set;
-  std::vector<Instance> instances;
-  std::unordered_set<uint64_t> instance_keys;
+  // The static world's instances by mesh and placement: kept while out of view (casters the game
+  // does not draw this frame), dropped once in view and not drawn (gone, moved, a lower detail).
+  std::unordered_map<uint64_t, Instance> instances;
+  std::unordered_map<uint64_t, DynMesh> dynamic;  // by key; this frame's are dynamic_frame
+  std::vector<DynMesh*> dynamic_frame;
+  id<MTLBuffer> dynamic_scratch = nil;
+  float cam_vp[16] = {};
   id<MTLBuffer> instance_buffers[kSlots] = {};
+  id<MTLBuffer> material_buffers[kSlots] = {};  // GpuMaterial per scene instance
+  NSMutableArray<id<MTLResource>>* scene_resources = nil;  // what the cut-out materials point at
   id<MTLAccelerationStructure> scenes[kSlots] = {};
   uint64_t scene_sizes[kSlots] = {};
   id<MTLBuffer> scratch = nil;
@@ -393,9 +501,10 @@ void Init() {
   }
   g.visibility = [g.device newComputePipelineStateWithFunction:[g.library newFunctionWithName:@"SunVisibility"] error:&error];
   g.filter = [g.device newComputePipelineStateWithFunction:[g.library newFunctionWithName:@"SunFilter"] error:&error];
+  g.temporal = [g.device newComputePipelineStateWithFunction:[g.library newFunctionWithName:@"SunTemporal"] error:&error];
   g.light_visibility = [g.device newComputePipelineStateWithFunction:[g.library newFunctionWithName:@"LightVisibility"]
                                                                error:&error];
-  if (!g.visibility || !g.filter || !g.light_visibility) {
+  if (!g.visibility || !g.filter || !g.temporal || !g.light_visibility) {
     REXLOG_ERROR("[rt] compute pipelines failed: {}", error ? error.localizedDescription.UTF8String : "?");
     return;
   }
@@ -461,6 +570,7 @@ void DrawToTarget(id<MTLCommandBuffer> cb, id<MTLTexture> target, id<MTLRenderPi
   MTLViewport vp = {0, 0, double(width), double(height), 0, 1};
   [re setViewport:vp];
   [re setFragmentTexture:g.filtered atIndex:0];
+  [re setFragmentTexture:g.depth atIndex:3];
   if (combine) {
     [re setFragmentTexture:g.before atIndex:1];
     [re setFragmentTexture:g.after atIndex:2];
@@ -486,6 +596,14 @@ MTLAccelerationStructurePassDescriptor* TimedPass(uint32_t slot, uint32_t first)
   return d;
 }
 
+void UseSceneResources(id<MTLComputeCommandEncoder> enc) {
+  const NSUInteger n = g.scene_resources.count;
+  if (!n) return;
+  std::vector<__unsafe_unretained id<MTLResource>> list(n);
+  for (NSUInteger i = 0; i < n; i++) list[i] = g.scene_resources[i];
+  [enc useResources:list.data() count:n usage:MTLResourceUsageRead];
+}
+
 id<MTLTexture> MakeTexture(MTLPixelFormat format, uint32_t w, uint32_t h) {
   MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:w height:h mipmapped:NO];
   d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
@@ -502,7 +620,7 @@ bool Available() {
 
 bool Hybrid() { return REXCVAR_GET(gtav_rt_hybrid); }
 
-void AddInstance(uint64_t key, const float w[16], const FillFn& fill) {
+void AddInstance(uint64_t key, const float w[16], const Material* material, const FillFn& fill) {
   if (!Available()) return;
   std::lock_guard lock(g.mutex);
   // Once per mesh and placement (the G-buffer and the shadow cascades draw the same things).
@@ -511,13 +629,18 @@ void AddInstance(uint64_t key, const float w[16], const FillFn& fill) {
     int32_t q = int32_t(std::lround(w[i] * 64.0f));
     h = (h ^ uint32_t(q)) * 0x100000001B3ull;
   }
-  if (g.instances.size() >= kMaxInstances || !g.instance_keys.insert(h).second) return;
+  if (auto found = g.instances.find(h); found != g.instances.end()) {
+    found->second.seen = g.frame;
+    return;
+  }
+  if (g.instances.size() >= kMaxInstances) return;
   auto [it, fresh] = g.meshes.try_emplace(key);
   Mesh& m = it->second;
   if (fresh) {
-    std::vector<float> positions;
+    std::vector<float> positions, uvs;
     std::vector<uint32_t> indices;
-    if (!fill(positions, indices) || positions.size() < 9 || indices.size() < 3) {
+    if (!fill(positions, indices, material ? &uvs : nullptr) || positions.size() < 9 || indices.size() < 3 ||
+        (material && uvs.size() != positions.size() / 3 * 2)) {
       m.failed = true;
     } else {
       m.vertex_count = uint32_t(positions.size() / 3), m.index_count = uint32_t(indices.size() / 3 * 3);
@@ -528,18 +651,71 @@ void AddInstance(uint64_t key, const float w[16], const FillFn& fill) {
       m.indices = [g.device newBufferWithBytes:indices.data() length:size_t(m.index_count) * 4
                                        options:MTLResourceStorageModeShared];
       if (!m.vertices || !m.indices) m.failed = true;
+      if (material && material->texture) {
+        m.uvs = [g.device newBufferWithBytes:uvs.data() length:uvs.size() * 4 options:MTLResourceStorageModeShared];
+        m.texture = (__bridge id<MTLTexture>)material->texture;
+        m.alpha_ref = material->alpha_ref;
+        if (!m.uvs || !m.texture) m.failed = true;
+      }
+      float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f};
+      for (size_t i = 0; i < positions.size(); i++) lo[i % 3] = std::min(lo[i % 3], positions[i]), hi[i % 3] = std::max(hi[i % 3], positions[i]);
+      float r2 = 0;
+      for (int k = 0; k < 3; k++) m.center[k] = (lo[k] + hi[k]) * 0.5f, r2 += (hi[k] - lo[k]) * (hi[k] - lo[k]) * 0.25f;
+      m.radius = std::sqrt(r2);
     }
   }
   if (m.failed) return;
   m.last_frame = g.frame;
-  if (!m.blas) {
-    if (g.pending_set.insert(key).second) g.pending.push_back(key);
-    return;
-  }
-  Instance inst{&m, {}};
+  if (!m.blas && g.pending_set.insert(key).second) g.pending.push_back(key);
+  Instance inst{&m, {}, {}, 0, g.frame};
   for (int c = 0; c < 4; c++)  // column c: row c of the row-vector matrix
     for (int r = 0; r < 3; r++) inst.m[c * 3 + r] = w[c * 4 + r];
-  g.instances.push_back(inst);
+  float scale = 0;
+  for (int r = 0; r < 3; r++) {
+    inst.center[r] = m.center[0] * w[r] + m.center[1] * w[4 + r] + m.center[2] * w[8 + r] + w[12 + r];
+    scale = std::max(scale, std::sqrt(w[r * 4] * w[r * 4] + w[r * 4 + 1] * w[r * 4 + 1] + w[r * 4 + 2] * w[r * 4 + 2]));
+  }
+  inst.radius = m.radius * scale;
+  g.instances.emplace(h, inst);
+}
+
+void AddDynamic(uint64_t key, const float w[16], const Material* material, const std::vector<float>& positions,
+                const std::vector<uint32_t>& indices, const std::vector<float>* uvs) {
+  if (!Available() || positions.size() < 9 || indices.size() < 3) return;
+  std::lock_guard lock(g.mutex);
+  DynMesh& dm = g.dynamic[key];
+  if (dm.frame == g.frame) return;
+  Mesh& m = dm.mesh;
+  const uint32_t vcount = uint32_t(positions.size() / 3), icount = uint32_t(indices.size() / 3 * 3);
+  if (m.failed) return;
+  if (dm.built && (m.vertex_count != vcount || m.index_count != icount)) {  // another mesh under the key
+    if (m.blas) g.graveyard.push_back({g.frame, m.blas});
+    dm = DynMesh{};
+  }
+  if (!m.indices) {
+    std::vector<uint32_t> idx(indices.begin(), indices.begin() + icount);
+    for (uint32_t& i : idx)
+      if (i >= vcount) i = 0;
+    m.vertex_count = vcount, m.index_count = icount;
+    m.indices = [g.device newBufferWithBytes:idx.data() length:size_t(icount) * 4 options:MTLResourceStorageModeShared];
+    for (auto& v : dm.vertices)
+      v = [g.device newBufferWithLength:positions.size() * 4 options:MTLResourceStorageModeShared];
+    if (material && material->texture && uvs && uvs->size() == size_t(vcount) * 2) {
+      m.uvs = [g.device newBufferWithBytes:uvs->data() length:uvs->size() * 4 options:MTLResourceStorageModeShared];
+      m.texture = (__bridge id<MTLTexture>)material->texture;
+      m.alpha_ref = material->alpha_ref;
+    }
+    if (!m.indices || !dm.vertices[0] || !dm.vertices[1] || !dm.vertices[2]) {
+      m.failed = true;
+      return;
+    }
+  }
+  dm.positions = positions;
+  for (int c = 0; c < 4; c++)
+    for (int r = 0; r < 3; r++) dm.m[c * 3 + r] = w[c * 4 + r];
+  dm.frame = g.frame;
+  m.last_frame = g.frame;
+  g.dynamic_frame.push_back(&dm);
 }
 
 namespace {
@@ -548,6 +724,7 @@ struct Params {  // as the shaders'
   float inv_vp[16], prev_vp[16];
   float sun[4], eye[4];
   uint32_t size[2], frame, rays, history, debug;
+  uint32_t full[2], phase, pad;
 };
 
 // The frame's structures, then the visibility (accumulated, filtered) into g.filtered. Nil: nothing
@@ -579,7 +756,7 @@ bool BuildScene(id<MTLCommandBuffer> cb, uint64_t frame) {
       geo.indexBuffer = m.indices;
       geo.indexType = MTLIndexTypeUInt32;
       geo.triangleCount = m.index_count / 3;
-      geo.opaque = YES;
+      geo.opaque = m.texture == nil;
       MTLPrimitiveAccelerationStructureDescriptor* desc = [MTLPrimitiveAccelerationStructureDescriptor descriptor];
       desc.geometryDescriptors = @[ geo ];
       MTLAccelerationStructureSizes sizes = [g.device accelerationStructureSizesWithDescriptor:desc];
@@ -603,6 +780,58 @@ bool BuildScene(id<MTLCommandBuffer> cb, uint64_t frame) {
     }
   }
 
+  // Moving meshes: this frame's positions into the slot's vertices, a first build or a refit.
+  if (!g.dynamic_frame.empty()) {
+    struct Op {
+      DynMesh* dm;
+      MTLPrimitiveAccelerationStructureDescriptor* desc;
+      uint64_t offset;
+      bool refit;
+    };
+    std::vector<Op> ops;
+    uint64_t scratch = 0;
+    for (DynMesh* dm : g.dynamic_frame) {
+      Mesh& m = dm->mesh;
+      id<MTLBuffer> vb = dm->vertices[slot];
+      std::memcpy(vb.contents, dm->positions.data(), dm->positions.size() * 4);
+      MTLAccelerationStructureTriangleGeometryDescriptor* geo = [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
+      geo.vertexBuffer = vb;
+      geo.vertexStride = 12;
+      geo.vertexFormat = MTLAttributeFormatFloat3;
+      geo.indexBuffer = m.indices;
+      geo.indexType = MTLIndexTypeUInt32;
+      geo.triangleCount = m.index_count / 3;
+      geo.opaque = NO;  // (the shaders skip hits right at the ray's start on it)
+      MTLPrimitiveAccelerationStructureDescriptor* desc = [MTLPrimitiveAccelerationStructureDescriptor descriptor];
+      desc.geometryDescriptors = @[ geo ];
+      desc.usage = MTLAccelerationStructureUsageRefit | MTLAccelerationStructureUsagePreferFastBuild;
+      MTLAccelerationStructureSizes sizes = [g.device accelerationStructureSizesWithDescriptor:desc];
+      const bool refit = dm->built && m.blas;
+      if (!refit) {
+        m.blas = [g.device newAccelerationStructureWithSize:sizes.accelerationStructureSize];
+        if (!m.blas) continue;
+      }
+      ops.push_back({dm, desc, scratch, refit});
+      scratch += ((refit ? sizes.refitScratchBufferSize : sizes.buildScratchBufferSize) + 255) & ~uint64_t(255);
+    }
+    if (!ops.empty()) {
+      if (!g.dynamic_scratch || g.dynamic_scratch.length < scratch)
+        g.dynamic_scratch = [g.device newBufferWithLength:std::max<uint64_t>(scratch * 2, 16ull << 20)
+                                                  options:MTLResourceStorageModePrivate];
+      id<MTLAccelerationStructureCommandEncoder> enc = [cb accelerationStructureCommandEncoder];
+      for (const Op& op : ops) {
+        if (op.refit)
+          [enc refitAccelerationStructure:op.dm->mesh.blas descriptor:op.desc destination:op.dm->mesh.blas
+                            scratchBuffer:g.dynamic_scratch scratchBufferOffset:op.offset];
+        else
+          [enc buildAccelerationStructure:op.dm->mesh.blas descriptor:op.desc scratchBuffer:g.dynamic_scratch
+                      scratchBufferOffset:op.offset];
+        op.dm->built = true;
+      }
+      [enc endEncoding];
+    }
+  }
+
   // The scene: this frame's instances of built meshes.
   NSMutableArray<id<MTLAccelerationStructure>>* structures = [NSMutableArray array];
   std::unordered_map<Mesh*, uint32_t> index_of;
@@ -610,17 +839,88 @@ bool BuildScene(id<MTLCommandBuffer> cb, uint64_t frame) {
   if (!ib) ib = [g.device newBufferWithLength:kMaxInstances * sizeof(MTLAccelerationStructureInstanceDescriptor)
                                      options:MTLResourceStorageModeShared];
   auto* descs = static_cast<MTLAccelerationStructureInstanceDescriptor*>(ib.contents);
+  auto& mb = g.material_buffers[slot];
+  if (!mb) mb = [g.device newBufferWithLength:kMaxInstances * sizeof(GpuMaterial) options:MTLResourceStorageModeShared];
+  auto* mats = static_cast<GpuMaterial*>(mb.contents);
+  NSMutableArray<id<MTLResource>>* resources = [NSMutableArray array];
+  std::unordered_set<Mesh*> cutouts;
   uint32_t count = 0;
-  for (const Instance& inst : g.instances) {
-    if (!inst.mesh->blas) continue;
-    auto [it, fresh] = index_of.try_emplace(inst.mesh, uint32_t(structures.count));
+  // The camera's frustum's side planes (row-vector clip = v * vp: w + x, w - x, w + y, w - y).
+  float planes[4][4];
+  {
+    const float* m = g.cam_vp;
+    for (int k = 0; k < 4; k++) {
+      const int axis = k / 2;
+      const float sgn = k & 1 ? -1.0f : 1.0f;
+      float len = 0;
+      for (int i = 0; i < 4; i++) planes[k][i] = m[i * 4 + 3] + sgn * m[i * 4 + axis];
+      for (int i = 0; i < 3; i++) len += planes[k][i] * planes[k][i];
+      len = std::sqrt(std::max(len, 1e-20f));
+      for (int i = 0; i < 4; i++) planes[k][i] /= len;
+    }
+  }
+  for (auto it = g.instances.begin(); it != g.instances.end();) {
+    Instance& inst = it->second;
+    const uint64_t age = g.frame - inst.seen;
+    if (age > 2) {
+      bool in_view = true;
+      for (int k = 0; k < 4 && in_view; k++)
+        in_view = planes[k][0] * inst.center[0] + planes[k][1] * inst.center[1] + planes[k][2] * inst.center[2] +
+                      planes[k][3] > -inst.radius;
+      if (in_view || age > kKeepFrames) {
+        it = g.instances.erase(it);
+        continue;
+      }
+    }
+    ++it;
+    if (!inst.mesh->blas || count >= kMaxInstances) continue;
+    inst.mesh->last_frame = g.frame;
+    auto [slot_it, fresh] = index_of.try_emplace(inst.mesh, uint32_t(structures.count));
     if (fresh) [structures addObject:inst.mesh->blas];
+    Mesh* mesh = inst.mesh;
+    GpuMaterial& mat = mats[count];
+    std::memset(&mat, 0, sizeof(mat));
+    if (mesh->texture) {
+      mat.idx = mesh->indices.gpuAddress, mat.uv = mesh->uvs.gpuAddress;
+      mat.tex = mesh->texture.gpuResourceID;
+      mat.ref = mesh->alpha_ref;
+      mat.flags = 1;
+      if (cutouts.insert(mesh).second) {
+        [resources addObject:mesh->indices];
+        [resources addObject:mesh->uvs];
+        [resources addObject:mesh->texture];
+      }
+    }
     MTLAccelerationStructureInstanceDescriptor& d = descs[count++];
     std::memset(&d, 0, sizeof(d));
     std::memcpy(&d.transformationMatrix, inst.m, sizeof(inst.m));
-    d.options = MTLAccelerationStructureInstanceOptionOpaque;
+    d.options = mesh->texture ? MTLAccelerationStructureInstanceOptionNone : MTLAccelerationStructureInstanceOptionOpaque;
     d.mask = 0xFF;
-    d.accelerationStructureIndex = it->second;
+    d.accelerationStructureIndex = slot_it->second;
+  }
+  for (DynMesh* dm : g.dynamic_frame) {
+    Mesh* mesh = &dm->mesh;
+    if (!dm->built || !mesh->blas || count >= kMaxInstances) continue;
+    auto [slot_it, fresh] = index_of.try_emplace(mesh, uint32_t(structures.count));
+    if (fresh) [structures addObject:mesh->blas];
+    GpuMaterial& mat = mats[count];
+    std::memset(&mat, 0, sizeof(mat));
+    if (mesh->texture) {
+      mat.idx = mesh->indices.gpuAddress, mat.uv = mesh->uvs.gpuAddress;
+      mat.tex = mesh->texture.gpuResourceID;
+      mat.ref = mesh->alpha_ref;
+      mat.flags = 1;
+      [resources addObject:mesh->indices];
+      [resources addObject:mesh->uvs];
+      [resources addObject:mesh->texture];
+    }
+    MTLAccelerationStructureInstanceDescriptor& d = descs[count++];
+    std::memset(&d, 0, sizeof(d));
+    mat.flags |= 2;
+    std::memcpy(&d.transformationMatrix, dm->m, sizeof(dm->m));
+    d.options = MTLAccelerationStructureInstanceOptionNonOpaque;
+    d.mask = 0xFF;
+    d.accelerationStructureIndex = slot_it->second;
   }
   if (!count) return false;
   MTLInstanceAccelerationStructureDescriptor* sd = [MTLInstanceAccelerationStructureDescriptor descriptor];
@@ -642,6 +942,7 @@ bool BuildScene(id<MTLCommandBuffer> cb, uint64_t frame) {
   }
 
   g.scene_structures = structures;
+  g.scene_resources = resources;
   g.scene_count = count;
   g.scene_ok = true;
   return true;
@@ -654,18 +955,21 @@ id<MTLCommandBuffer> Trace(plume::RenderCommandList* list, const ShadowInputs& i
   id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)list->beginExternalEncoding();
   if (!cb) return nil;
   const uint32_t slot = uint32_t(in.frame % kSlots);
+  std::memcpy(g.cam_vp, in.view_proj, sizeof(g.cam_vp));
   if (!BuildScene(cb, in.frame)) return nil;
   NSArray<id<MTLAccelerationStructure>>* structures = g.scene_structures;
   const uint32_t count = g.scene_count;
 
   // Visibility, accumulated and filtered, at the target's size.
-  if (g.tex_w != in.width || g.tex_h != in.height) {
-    g.raw = MakeTexture(MTLPixelFormatRGBA32Float, in.width, in.height);
-    g.history[0] = MakeTexture(MTLPixelFormatRGBA32Float, in.width, in.height);
-    g.history[1] = MakeTexture(MTLPixelFormatRGBA32Float, in.width, in.height);
-    g.filtered = MakeTexture(MTLPixelFormatRG16Float, in.width, in.height);
-    g.tex_w = in.width, g.tex_h = in.height;
+  const uint32_t hw = (in.width + 1) / 2, hh = (in.height + 1) / 2;  // (traced at half resolution)
+  if (g.tex_w != hw || g.tex_h != hh) {
+    g.raw = MakeTexture(MTLPixelFormatRGBA32Float, hw, hh);
+    g.history[0] = MakeTexture(MTLPixelFormatRGBA32Float, hw, hh);
+    g.history[1] = MakeTexture(MTLPixelFormatRGBA32Float, hw, hh);
+    g.filtered = MakeTexture(MTLPixelFormatRGBA16Float, hw, hh);
+    g.tex_w = hw, g.tex_h = hh;
   }
+  g.depth = depth;
   p = {};
   // Inverse of the view-projection (row vectors), by cofactors.
   {
@@ -706,7 +1010,9 @@ id<MTLCommandBuffer> Trace(plume::RenderCommandList* list, const ShadowInputs& i
   if (!(len > 1e-6f)) return nil;
   p.sun[0] = in.sun_dir[0] / len, p.sun[1] = in.sun_dir[1] / len, p.sun[2] = in.sun_dir[2] / len;
   p.sun[3] = float(std::tan(REXCVAR_GET(gtav_rt_sun_radius) * M_PI / 180.0));
-  p.size[0] = in.width, p.size[1] = in.height;
+  p.size[0] = hw, p.size[1] = hh;
+  p.full[0] = in.width, p.full[1] = in.height;
+  p.phase = (const uint32_t[]){0, 3, 1, 2}[in.frame % 4];
   p.frame = uint32_t(in.frame);
   p.rays = uint32_t(std::clamp(REXCVAR_GET(gtav_rt_shadow_rays), 1, 16));
   p.history = in.history ? 1 : 0;
@@ -724,12 +1030,18 @@ id<MTLCommandBuffer> Trace(plume::RenderCommandList* list, const ShadowInputs& i
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDescriptor:cd];
     [enc setComputePipelineState:g.visibility];
     [enc setTexture:depth atIndex:0];
-    [enc setTexture:prev atIndex:1];
-    [enc setTexture:next atIndex:2];
+    [enc setTexture:g.raw atIndex:2];
     [enc setAccelerationStructure:g.scenes[slot] atBufferIndex:0];
     [enc setBytes:&p length:sizeof(p) atIndex:1];
     for (id<MTLAccelerationStructure> s in structures) [enc useResource:s usage:MTLResourceUsageRead];
-    MTLSize tg = MTLSizeMake(8, 8, 1), grid = MTLSizeMake(in.width, in.height, 1);
+    [enc setBuffer:g.material_buffers[slot] offset:0 atIndex:2];
+    UseSceneResources(enc);
+    MTLSize tg = MTLSizeMake(8, 8, 1), grid = MTLSizeMake(hw, hh, 1);
+    [enc dispatchThreads:grid threadsPerThreadgroup:tg];
+    [enc setComputePipelineState:g.temporal];
+    [enc setTexture:g.raw atIndex:1];
+    [enc setTexture:prev atIndex:2];
+    [enc setTexture:next atIndex:3];
     [enc dispatchThreads:grid threadsPerThreadgroup:tg];
     [enc setComputePipelineState:g.filter];
     [enc setTexture:next atIndex:0];
@@ -861,16 +1173,17 @@ void FinishSunShadows(plume::RenderCommandList* list) {
   static const char* dump_dir = std::getenv("GTAV_RT_DUMP");
   if (dump_dir && std::filesystem::exists(std::string(dump_dir) + "/rt_dump_request")) {
     std::filesystem::remove(std::string(dump_dir) + "/rt_dump_request");
-    const uint32_t w = p->size[0], h = p->size[1];
+    const uint32_t w = p->full[0], h = p->full[1];
     const NSUInteger bpp = target.pixelFormat == MTLPixelFormatRGBA8Unorm || target.pixelFormat == MTLPixelFormatBGRA8Unorm ? 4 : 0;
     REXLOG_INFO("[rt] dump {}x{} target format {} sun ({:.3f},{:.3f},{:.3f}) eye ({:.1f},{:.1f},{:.1f})", w, h,
                 uint32_t(target.pixelFormat), p->sun[0], p->sun[1], p->sun[2], p->eye[0], p->eye[1], p->eye[2]);
-    id<MTLBuffer> vis = [g.device newBufferWithLength:size_t(w) * h * 4 options:MTLResourceStorageModeShared];
+    const uint32_t vw = uint32_t(g.filtered.width), vh = uint32_t(g.filtered.height);
+    id<MTLBuffer> vis = [g.device newBufferWithLength:size_t(vw) * vh * 8 options:MTLResourceStorageModeShared];
     id<MTLBuffer> bb = bpp ? [g.device newBufferWithLength:size_t(w) * h * 4 options:MTLResourceStorageModeShared] : nil;
     id<MTLBuffer> ab = bpp ? [g.device newBufferWithLength:size_t(w) * h * 4 options:MTLResourceStorageModeShared] : nil;
     id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
-    [b copyFromTexture:g.filtered sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
-              toBuffer:vis destinationOffset:0 destinationBytesPerRow:w * 4 destinationBytesPerImage:size_t(w) * h * 4];
+    [b copyFromTexture:g.filtered sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(vw, vh, 1)
+              toBuffer:vis destinationOffset:0 destinationBytesPerRow:vw * 8 destinationBytesPerImage:size_t(vw) * vh * 8];
     if (bpp) {
       [b copyFromTexture:g.before sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
                 toBuffer:bb destinationOffset:0 destinationBytesPerRow:w * 4 destinationBytesPerImage:size_t(w) * h * 4];
@@ -892,8 +1205,9 @@ void FinishSunShadows(plume::RenderCommandList* list) {
         std::fclose(f);
       };
       const auto* v = static_cast<const __fp16*>(vis.contents);
-      write("rt_vis.pgm", [&](size_t i) { return float(v[i * 2]); });
-      write("rt_near.pgm", [&](size_t i) { return float(v[i * 2 + 1]); });
+      auto at = [&](size_t i) { return (size_t(i / w / 2) * vw + std::min<size_t>(i % w / 2, vw - 1)) * 4; };
+      write("rt_vis.pgm", [&](size_t i) { return float(v[at(i)]); });
+      write("rt_near.pgm", [&](size_t i) { return float(v[at(i) + 1]); });
       if (bb) {
         const auto* x = static_cast<const uint8_t*>(bb.contents);
         const auto* y = static_cast<const uint8_t*>(ab.contents);
@@ -902,7 +1216,7 @@ void FinishSunShadows(plume::RenderCommandList* list) {
       }
     }];
   }
-  DrawToTarget(cb, target, TargetPipeline(Pass::kCombine, target.pixelFormat, g.pending_mask), p->size[0], p->size[1],
+  DrawToTarget(cb, target, TargetPipeline(Pass::kCombine, target.pixelFormat, g.pending_mask), p->full[0], p->full[1],
                p, sizeof(Params), true);
 }
 
@@ -962,6 +1276,7 @@ bool ShadowLight(plume::RenderCommandList* list, const LightInputs& in) {
   } p{};
   if (!InverseViewProj(in.view_proj, p.inv_vp, p.eye)) return false;
   id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)list->beginExternalEncoding();
+  if (g.scene_frame != in.frame) std::memcpy(g.cam_vp, in.view_proj, sizeof(g.cam_vp));
   if (!cb || !BuildScene(cb, in.frame)) return false;
   if (!g.light_vis || g.light_vis.width != in.width || g.light_vis.height != in.height)
     g.light_vis = MakeTexture(MTLPixelFormatRG16Float, in.width, in.height);
@@ -1029,6 +1344,8 @@ bool ShadowLight(plume::RenderCommandList* list, const LightInputs& in) {
     [enc setAccelerationStructure:g.scenes[g.scene_slot] atBufferIndex:0];
     [enc setBytes:&p length:sizeof(p) atIndex:1];
     for (id<MTLAccelerationStructure> s in g.scene_structures) [enc useResource:s usage:MTLResourceUsageRead];
+    [enc setBuffer:g.material_buffers[g.scene_slot] offset:0 atIndex:2];
+    UseSceneResources(enc);
     [enc dispatchThreads:MTLSizeMake(ex, ey, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
     [enc endEncoding];
   }
@@ -1067,8 +1384,7 @@ void EndLights(plume::RenderCommandList* list) {
 void EndFrame() {
   if (!g.ok) return;
   std::lock_guard lock(g.mutex);
-  g.instances.clear();
-  g.instance_keys.clear();
+  g.dynamic_frame.clear();
   g.pending_target = nil;
   g.light_saved_from = nil;
   g.lights_frame = 0;
@@ -1107,10 +1423,20 @@ void EndFrame() {
   }
   g.frame++;
   std::erase_if(g.graveyard, [](const auto& e) { return g.frame - e.first > kSlots + 2; });
+  if (g.frame % 60 == 0)  // moving meshes unused for 2 seconds
+    for (auto it = g.dynamic.begin(); it != g.dynamic.end();)
+      if (g.frame - it->second.frame > 60 && it->second.frame != ~0ull) {
+        if (it->second.mesh.blas) g.graveyard.push_back({g.frame, it->second.mesh.blas});
+        it = g.dynamic.erase(it);
+      } else {
+        ++it;
+      }
   // Meshes unused for 20 seconds go (streamed out).
   if (g.frame % 300 == 0)
     for (auto it = g.meshes.begin(); it != g.meshes.end();)
       if (g.frame - it->second.last_frame > 600) {
+        Mesh* gone = &it->second;
+        std::erase_if(g.instances, [&](const auto& e) { return e.second.mesh == gone; });
         g.pending_set.erase(it->first);
         if (it->second.blas) g.graveyard.push_back({g.frame, it->second.blas});
         it = g.meshes.erase(it);
