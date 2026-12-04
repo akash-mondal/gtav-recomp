@@ -38,10 +38,14 @@ REXCVAR_DEFINE_BOOL(gtav_rt_light_shadows, true, "GTAV",
 REXCVAR_DEFINE_INT32(gtav_rt_light_rays, 8, "GTAV", "Ray-traced local light shadows: rays per pixel (1-32)");
 REXCVAR_DEFINE_INT32(gtav_rt_max_lights, 32, "GTAV",
                      "Ray-traced local light shadows: at most this many lights a frame get them (first come)");
+REXCVAR_DEFINE_DOUBLE(gtav_rt_light_min_strength, 2.0, "GTAV",
+                      "Ray-traced local light shadows: the faintest light (colour brightness x intensity) shadowed");
+REXCVAR_DEFINE_DOUBLE(gtav_rt_light_area_budget, 2.0, "GTAV",
+                      "Ray-traced local light shadows: the shadowed lights' screen areas together, in screens");
 REXCVAR_DEFINE_DOUBLE(gtav_rt_lamp_size, 0.15, "GTAV",
                       "Ray-traced local light shadows: the lamp's radius in metres (at least; larger lights larger), "
                       "bigger is softer");
-REXCVAR_DEFINE_BOOL(gtav_rt_ao, true, "GTAV", "Ray-traced ambient occlusion in place of GTA's SSAO");
+REXCVAR_DEFINE_BOOL(gtav_rt_ao, false, "GTAV", "Ray-traced ambient occlusion in place of GTA's SSAO");
 REXCVAR_DEFINE_INT32(gtav_rt_ao_rays, 2, "GTAV", "Ray-traced ambient occlusion: rays per pixel and frame (1-16)");
 REXCVAR_DEFINE_DOUBLE(gtav_rt_ao_radius, 1.5, "GTAV", "Ray-traced ambient occlusion: the rays' reach (metres)");
 REXCVAR_DEFINE_DOUBLE(gtav_rt_ao_strength, 1.0, "GTAV", "Ray-traced ambient occlusion: strength (0-1)");
@@ -165,7 +169,8 @@ bool OccludedSolid(ray r, instance_acceleration_structure scene) {
 
 // The light a shadow ray carries: 0 at an opaque hit, else the product of the glass it passes
 // (its texture's alpha dims it, its colour tints it: tint, luminance kept at 1).
-float Transmit(ray r, instance_acceleration_structure scene, device const Material* mats, thread float3& tint) {
+float Transmit(ray r, instance_acceleration_structure scene, device const Material* mats, thread float3& tint,
+               thread float& blocker) {
   intersection_params params;
   params.accept_any_intersection(true);
   params.assume_geometry_type(geometry_type::triangle);
@@ -195,6 +200,7 @@ float Transmit(ray r, instance_acceleration_structure scene, device const Materi
       continue;
     }
     if ((m.flags & 1) && texel.a < m.ref) continue;
+    blocker = q.get_candidate_triangle_distance();
     q.commit_triangle_intersection();
     q.abort();
   }
@@ -202,6 +208,11 @@ float Transmit(ray r, instance_acceleration_structure scene, device const Materi
   float l = dot(tint, float3(0.2126, 0.7152, 0.0722));
   tint = l > 1e-4 ? tint / l : float3(1.0);
   return trans;
+}
+
+float Transmit(ray r, instance_acceleration_structure scene, device const Material* mats, thread float3& tint) {
+  float blocker;
+  return Transmit(r, scene, mats, tint, blocker);
 }
 
 // The nearest hit along the ray with what is needed to shade it; false: none.
@@ -454,7 +465,7 @@ kernel void LightVisibility(depth2d<float> depth [[texture(0)]],
   // (stable per pixel: no frame-to-frame shimmer)
   float noise = fract(52.9829189 * fract(dot(float2(gid), float2(0.06711056, 0.00583715))));
   float lamp = p.eye.w;
-  float open = 0.0;
+  float open = 0.0, blocked = 0.0, nblocked = 0.0;
   for (uint i = 0; i < p.rays; i++) {
     float3 u = fract(float3(0.8191725, 0.6710436, 0.5497005) * float(i + 1) + noise);
     float z = u.x * 2.0 - 1.0, a = 6.2831853 * u.y, r = sqrt(max(1.0 - z * z, 0.0));
@@ -465,10 +476,22 @@ kernel void LightVisibility(depth2d<float> depth [[texture(0)]],
     float tmax = l - p.stop;
     if (tmax <= 0.0) continue;
     float3 tint;
-    open += Transmit(ray(origin, v / l, 0.0, tmax), scene, mats, tint);
+    float blocker = -1.0;
+    const float tr = Transmit(ray(origin, v / l, 0.0, tmax), scene, mats, tint, blocker);
+    open += tr;
+    if (blocker > 0.0) blocked += blocker, nblocked += 1.0;
   }
   float v = open / float(p.rays);
-  out.write(float4(isfinite(v) ? v : 1.0, isfinite(dist) ? dist : 1e6, 0.0, 0.0), wq);
+  // The penumbra's width here, in the depth's pixels: the lamp's size seen past the blocker
+  // (receiver-blocker distance over blocker-lamp distance), over a pixel's size on this surface.
+  float penumbra = 0.0;
+  if (nblocked > 0.0) {
+    const float t = blocked / nblocked;
+    const float world = 2.0 * lamp * t / max(len - t, 0.05);
+    penumbra = clamp(world / max(length(dx), 1e-4), 0.0, 64.0);
+  }
+  out.write(float4(isfinite(v) ? v : 1.0, isfinite(dist) ? dist : 1e6, isfinite(penumbra) ? penumbra : 0.0,
+                   nblocked > 0.0 ? 1.0 : 0.0), wq);
 }
 
 // Ambient occlusion (in place of GTA's SSAO): cosine-weighted rays over the hemisphere, up to a
@@ -1018,18 +1041,31 @@ fragment float4 MultiplyPS(VOut i [[stage_in]], texture2d<float> vis [[texture(0
 fragment float4 LightAlphaPS(VOut i [[stage_in]], texture2d<float> vis [[texture(0)]],
                              constant uint& debug [[buffer(1)]]) {
   if (debug == 8 || debug == 9) return float4(0.0);  // (diagnostic: the shadowed lights off)
-  int2 q = int2(i.pos.xy) / 2;  // (the visibility is at half resolution)
-  int2 size = int2(vis.get_width(), vis.get_height());
-  float2 c = vis.read(uint2(clamp(q, int2(0), size - 1))).xy;
-  float sum = 0.0, wsum = 0.0;
-  for (int y = -2; y <= 2; y++)
+  // The visibility is at half resolution, with each texel's penumbra width (full-resolution pixels).
+  // The filter follows it: tight where the blocker touches the surface, as wide as the penumbra
+  // further out (contact-hardening soft shadows), across the same surface only (view distance).
+  const int2 size = int2(vis.get_width(), vis.get_height());
+  const float2 hp = i.pos.xy * 0.5;
+  const int2 q = clamp(int2(hp), int2(0), size - 1);
+  const float4 c = vis.read(uint2(q));
+  float pen = c.z;
+  for (int y = -2; y <= 2; y++)  // (lit texels next to a shadow take its penumbra)
     for (int x = -2; x <= 2; x++) {
-      float2 s = vis.read(uint2(clamp(q + int2(x, y), int2(0), size - 1))).xy;
-      float w = exp(-abs(s.y - c.y) / (0.02 * c.y + 0.05)) * exp(-float(x * x + y * y) / 4.5);
-      sum += s.x * w;
-      wsum += w;
+      const float4 s = vis.read(uint2(clamp(q + int2(x, y) * 2, int2(0), size - 1)));
+      if (abs(s.y - c.y) < 0.05 * c.y + 0.2) pen = max(pen, s.z * 0.8);
     }
-  float a = sum / max(wsum, 1e-5);
+  const float radius = clamp(pen * 0.25, 0.75, 10.0);  // (half-res texels: a penumbra's half width)
+  float sum = 0.0, wsum = 0.0;
+  for (int k = 0; k < 24; k++) {  // a spiral disc (golden angle), radius-scaled
+    const float rr = radius * sqrt((float(k) + 0.5) / 24.0), a = float(k) * 2.39996323;
+    const float2 o = float2(cos(a), sin(a)) * rr;
+    const int2 sq = clamp(int2(hp + o), int2(0), size - 1);
+    const float4 s = vis.read(uint2(sq));
+    const float w = exp(-abs(s.y - c.y) / (0.02 * c.y + 0.05));
+    sum += s.x * w;
+    wsum += w;
+  }
+  const float a = (sum + c.x) / (wsum + 1.0);
   return float4(0.0, 0.0, 0.0, isfinite(a) ? saturate(a) : 1.0);  // (a NaN would blow up the light: a bloom blob)
 }
 // The scene with the bounce light (on the surface's albedo) and reflections (on its specular
@@ -1234,6 +1270,7 @@ struct State {
   uint32_t lights_frame = 0, lights_total = 0, lights_shadowed = 0;
   std::vector<float> light_coverage;  // this frame's lights' screen areas (the next frame's threshold)
   float light_threshold = 0;
+  float light_area = 0;  // the screen area shadowed this frame
   uint64_t light_skips[6] = {};  // (diagnostic) cap, range, off screen, small, under the threshold; whole screen
   // This frame's scene (BuildScene).
   uint64_t scene_frame = ~0ull;
@@ -2416,6 +2453,8 @@ bool ShadowLight(plume::RenderCommandList* list, const LightInputs& in) {
   const uint32_t max_lights = uint32_t(std::max(REXCVAR_GET(gtav_rt_max_lights), 0));
   const float range = in.light[3];
   if (!(range > 0.1f && range < 200.0f)) return g.light_skips[1]++, false;
+  // (a faint fill light's shadow would not show: none)
+  if (!(in.strength >= float(REXCVAR_GET(gtav_rt_light_min_strength)))) return g.light_skips[1]++, false;
   // The light's sphere on screen (its box's corners; one behind the camera: the whole screen).
   const float* m = in.view_proj;
   float x0 = 1, y0 = 1, x1 = -1, y1 = -1;
@@ -2449,6 +2488,10 @@ bool ShadowLight(plume::RenderCommandList* list, const LightInputs& in) {
   g.light_coverage.push_back(coverage);
   if (coverage < g.light_threshold) return g.light_skips[4]++, false;
   if (g.lights_frame >= max_lights) return g.light_skips[0]++, false;
+  // (the frame's budget: the shadowed lights' screen areas together at most a few screens)
+  const float screen = float(in.width) * float(in.height);
+  if (g.light_area + coverage > screen * float(REXCVAR_GET(gtav_rt_light_area_budget))) return g.light_skips[0]++, false;
+  g.light_area += coverage;
   if (whole) g.light_skips[5]++;
   id<MTLTexture> target = (__bridge id<MTLTexture>)in.target->getNativeHandle();
   id<MTLTexture> depth = (__bridge id<MTLTexture>)in.depth->getNativeHandle();
@@ -2468,7 +2511,7 @@ bool ShadowLight(plume::RenderCommandList* list, const LightInputs& in) {
   if (g.scene_frame != in.frame) std::memcpy(g.cam_vp, in.view_proj, sizeof(g.cam_vp)), SetCamEye();
   if (!cb || !BuildScene(cb, in.frame)) return false;
   if (!g.light_vis || g.light_vis.width != (in.width + 1) / 2 || g.light_vis.height != (in.height + 1) / 2)
-    g.light_vis = MakeTexture(MTLPixelFormatRG16Float, (in.width + 1) / 2, (in.height + 1) / 2);
+    g.light_vis = MakeTexture(MTLPixelFormatRGBA16Float, (in.width + 1) / 2, (in.height + 1) / 2);
   // The target's alpha before the first light, for EndLights.
   if (g.light_saved_from != target) {
     if (g.light_saved_from) EndLightsLocked(cb);
@@ -2508,6 +2551,7 @@ bool ShadowLight(plume::RenderCommandList* list, const LightInputs& in) {
   p.size[0] = in.width, p.size[1] = in.height;
   p.origin[0] = ox, p.origin[1] = oy, p.extent[0] = ex, p.extent[1] = ey;
   p.rays = uint32_t(std::clamp(REXCVAR_GET(gtav_rt_light_rays), 1, 32));
+  if (coverage > 0.3f * screen) p.rays = std::max(4u, p.rays / 2);  // (a light over much of the screen)
   {
     const uint32_t slot = uint32_t(in.frame % kSlots);
     id<MTLCounterSampleBuffer> timer = g.light_timers[slot];
@@ -2589,6 +2633,7 @@ void EndFrame() {
   g.pending_target = nil;
   g.light_saved_from = nil;
   g.lights_frame = 0;
+  g.light_area = 0;
   {
     const size_t k = size_t(std::max(REXCVAR_GET(gtav_rt_max_lights), 1));
     auto& c = g.light_coverage;

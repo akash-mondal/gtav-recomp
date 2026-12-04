@@ -3388,9 +3388,26 @@ struct Backend::Impl {
   // alpha): the draw's colour blends src * dst alpha + dst in place of its own src + dst.
   uint32_t blend0_override = 0;
   uint64_t rt_light_draws = 0;  // (diagnostic)
-  bool rt_lights_active = false;  // the light target's alpha holds visibility: EndLights restores it
+  bool rt_lights_active = false;
+  bool rt_light_ok = false;  // (diagnostic) this draw's light was shadowed  // the light target's alpha holds visibility: EndLights restores it
   uint32_t Blend0(const uint8_t* r) const {
     return blend0_override ? blend0_override : regs::Read(r, regs::RB_BLENDCONTROL0);
+  }
+  // Any deferred light volume, whatever its shader variant (projected, textured, with or without the
+  // game's own shadow: headlights among them): drawn additively into the light target, as a strip or
+  // fan, by a pixel shader reading the light's constants c137-c142, with a light kind (c141.x: 1, 2
+  // spot, 4 point) and range.
+  bool LightVolumeDraw(const FramePacket& f, const DrawCommand& d, const uint8_t* r) const {
+    if (d.primitive != 4 && d.primitive != 5 && d.primitive != 6) return false;
+    if (!d.ps_consts || !d.ps_use || regs::Read(r, regs::RB_BLENDCONTROL0) != 0x00010101u ||
+        (regs::Read(r, regs::RB_COLOR_MASK) & 0xF) != 0x7 || regs::Surface(r).pitch != 1280)
+      return false;
+    bool covered = false;
+    for (const auto& run : d.ps_use->runs) covered = covered || (run.first <= 137 && run.first + run.count >= 143);
+    if (!covered) return false;
+    const uint8_t* pc = f.At(d.ps_consts);
+    const float type = std::bit_cast<float>(be32(pc + 141 * 16)), range = std::bit_cast<float>(be32(pc + 141 * 16 + 4));
+    return (type == 1.0f || type == 2.0f || type == 4.0f) && range > 0.1f && range < 200.0f;
   }
   static bool LightVolume(uint64_t ps) {  // GTA's deferred point and spot light volumes
     return ps == 0x373E2B4959D61B9Aull || ps == 0xE5F5A7D9E2202C4Aull || ps == 0x09DEF2EE1D09470Full ||
@@ -3412,6 +3429,11 @@ struct Backend::Impl {
     in.light[3] = std::bit_cast<float>(be32(pc + 141 * 16 + 4));
     for (int k = 0; k < 3; k++) in.dir[k] = std::bit_cast<float>(be32(pc + 138 * 16 + 4 * k));  // (its direction, c138)
     in.type = int(std::bit_cast<float>(be32(pc + 141 * 16)));                                    // (its kind, c141.x)
+    {
+      float col[4];
+      for (int k = 0; k < 4; k++) col[k] = std::bit_cast<float>(be32(pc + 140 * 16 + 4 * k));
+      in.strength = (0.2126f * col[0] + 0.7152f * col[1] + 0.0722f * col[2]) * col[3];
+    }
     if (!std::isfinite(in.light[0]) || !std::isfinite(in.light[1]) || !std::isfinite(in.light[2])) return false;
     in.frame = frame;
     FlushClears(list, target);
@@ -7167,8 +7189,9 @@ struct Backend::Impl {
     // blend then uses); the alpha is put back at the first other draw that writes colour.
     blend0_override = 0;
     if (rt_on && !stream) {
-      const bool light = LightVolume(d.ps_hash);
+      const bool light = LightVolume(d.ps_hash) || LightVolumeDraw(f, d, r);
       if (light) rt_light_draws++;
+      rt_light_ok = false;
       if (light && d.ps_consts) {  // (every light: the rays' hits off screen are lit by them)
         const uint8_t* pc = f.At(d.ps_consts);
         auto cf = [&](int reg, int k) { return std::bit_cast<float>(be32(pc + reg * 16 + 4 * k)); };
@@ -7183,8 +7206,30 @@ struct Backend::Impl {
           RtLight(list, f, d, r, color[0])) {
         rt_lights_active = true;
         blend0_override = 0x0001010Au;  // colour: src * dst alpha + dst
+        rt_light_ok = true;
       } else if (!light && count && rt_lights_active) {
         RtEndLights(list);
+      }
+      // GTAV_LIGHT_LIST=1 (diagnostic): every light of one frame in 300: shader, kind, range,
+      // direction, colour x intensity, whether it was shadowed.
+      static const bool light_list = std::getenv("GTAV_LIGHT_LIST") != nullptr;
+      if (light_list && !light && count && frame % 300 == 150 && regs::Read(r, regs::RB_BLENDCONTROL0) == 0x00010101u) {
+        const uint8_t* pc = d.ps_consts ? f.At(d.ps_consts) : nullptr;
+        auto cf = [&](int reg, int k) { return pc ? std::bit_cast<float>(be32(pc + reg * 16 + 4 * k)) : 0.f; };
+        REXLOG_INFO("[light] other additive: ps {:016X} vs {:016X} prim {} count {} mask {:X} pitch {} c137 ({:.1f},{:.1f},{:.1f}) "
+                    "c138 ({:.2f},{:.2f},{:.2f}) c140 ({:.2f},{:.2f},{:.2f},{:.1f}) c141 ({:.1f},{:.1f}) c142 {:.3f} reads c{}..",
+                    d.ps_hash, d.vs_hash, d.primitive, d.count, regs::Read(r, regs::RB_COLOR_MASK) & 0xF, regs::Surface(r).pitch,
+                    cf(137, 0), cf(137, 1), cf(137, 2), cf(138, 0), cf(138, 1), cf(138, 2), cf(140, 0), cf(140, 1), cf(140, 2),
+                    cf(140, 3), cf(141, 0), cf(141, 1), cf(142, 1), d.ps_use && !d.ps_use->runs.empty() ? d.ps_use->runs[0].first : 0);
+      }
+      if (light_list && light && d.ps_consts && frame % 300 == 150) {
+        const uint8_t* pc = f.At(d.ps_consts);
+        auto cf = [&](int reg, int k) { return std::bit_cast<float>(be32(pc + reg * 16 + 4 * k)); };
+        REXLOG_INFO("[light] ps {:08X} type {:.0f} pos ({:.1f},{:.1f},{:.1f}) range {:.1f} dir ({:.2f},{:.2f},{:.2f}) cone {:.3f} "
+                    "col ({:.2f},{:.2f},{:.2f})x{:.1f} mask {:X} blend {:08X} shadowed {}",
+                    uint32_t(d.ps_hash >> 32), cf(141, 0), cf(137, 0), cf(137, 1), cf(137, 2), cf(141, 1), cf(138, 0),
+                    cf(138, 1), cf(138, 2), cf(142, 1), cf(140, 0), cf(140, 1), cf(140, 2), cf(140, 3),
+                    regs::Read(r, regs::RB_COLOR_MASK) & 0xF, regs::Read(r, regs::RB_BLENDCONTROL0), rt_light_ok);
       }
     }
     // Hybrid (with the cascades): the game's pass draws between BeginSunShadows and

@@ -86,6 +86,7 @@ struct LightInputs {
   float light[4] = {};  // xyz the light, w its range
   float dir[3] = {0, 0, -1};  // where a spot light points
   int type = 0;               // GTA's (c141.x): 2 spot, 4 point
+  float strength = 1.0f;      // its colour's brightness x intensity (c140): faint fill lights cast none
   uint64_t frame = 0;
 };
 bool ShadowLight(plume::RenderCommandList* list, const LightInputs& in);
