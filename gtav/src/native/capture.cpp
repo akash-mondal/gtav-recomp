@@ -983,7 +983,13 @@ void FenceCopiesRecorded(uint64_t frame) {
     }
 #endif
 #if defined(__APPLE__)
+    // (a Mac logs it every 100 s: TASK_VM_INFO walks the whole VM map, the guest's 4 GB of mappings
+    // among it, and cost a frame's worth of time every 120 frames: a hitch every 1.7 s at 72 fps)
+#if TARGET_OS_IPHONE
     if (frame % 120 == 0) {
+#else
+    if (frame % 7200 == 0) {
+#endif
       // phys_footprint is what jetsam counts; os_proc_available_memory is the headroom left (iOS).
       task_vm_info_data_t vm{};
       mach_msg_type_number_t n = TASK_VM_INFO_COUNT;

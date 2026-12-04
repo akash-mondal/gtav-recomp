@@ -169,7 +169,14 @@ REXCVAR_DEFINE_INT32(gtav_native_dump_rt_count, 150, "GTAV",
 // area's first props, ~150 ms each on an iPhone 17): waiting 40 ms for them only dropped a frame.
 #define GTAV_PIPELINE_WAIT_DEFAULT 8.0
 #else
-#define GTAV_PIPELINE_WAIT_DEFAULT 40.0
+// (Mac at a 72 fps lock: a frame has ~3 ms to spare; a longer wait was the worst frame of a drive,
+// 20-40 ms. A frame that loses draws is held, the last complete one shown again at the same pace.)
+#define GTAV_PIPELINE_WAIT_DEFAULT 3.0
+#endif
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
+#define GTAV_HOLD_WAIT_DEFAULT 6.0
+#else
+#define GTAV_HOLD_WAIT_DEFAULT 150.0
 #endif
 REXCVAR_DEFINE_DOUBLE(gtav_native_pipeline_wait_ms, GTAV_PIPELINE_WAIT_DEFAULT, "GTAV",
                       "Background pipeline compiles: a frame waits up to this long in total for its draws' "
@@ -201,9 +208,9 @@ REXCVAR_DEFINE_INT32(gtav_native_texture_budget_mb, 1024, "GTAV",
 #define GTAV_BUFFER_BUDGET_DEFAULT 96
 #define GTAV_LOW_MEMORY_DEFAULT 600
 #else
-// Desktop: 169,000 cached buffers after an hour of driving (most of them stale); 512 MB keeps the map
+// Desktop: 169,000 cached buffers after an hour of driving (most of them stale); 1 GB keeps the map
 // bounded. Idle buffers (2 s unused) are re-converted on their next use.
-#define GTAV_BUFFER_BUDGET_DEFAULT 512
+#define GTAV_BUFFER_BUDGET_DEFAULT 1024
 #define GTAV_LOW_MEMORY_DEFAULT 0
 #endif
 REXCVAR_DEFINE_INT32(gtav_native_buffer_budget_mb, GTAV_BUFFER_BUDGET_DEFAULT, "GTAV",
@@ -386,7 +393,7 @@ REXCVAR_DEFINE_INT32(gtav_native_hold_max_ms, GTAV_HOLD_MAX_MS_DEFAULT, "GTAV",
                      "Native renderer (live): --gtav_native_hold_lost_frames repeats the last complete frame for "
                      "at least this long (and --gtav_native_hold_max_frames frames) before frames with draws "
                      "missing are shown");
-REXCVAR_DEFINE_DOUBLE(gtav_native_hold_wait_ms, 150.0, "GTAV",
+REXCVAR_DEFINE_DOUBLE(gtav_native_hold_wait_ms, GTAV_HOLD_WAIT_DEFAULT, "GTAV",
                       "Native renderer (live): while the last complete frame is being repeated, a frame waits up "
                       "to this long in total for its pipelines (--gtav_native_pipeline_wait_ms otherwise)");
 REXCVAR_DEFINE_INT32(gtav_native_warm_gate_s, GTAV_WARM_GATE_DEFAULT, "GTAV",
@@ -2000,70 +2007,76 @@ class HashPool {
   void Start(std::vector<PreHashItem>& items) {
     Finish();
     if (items.empty()) return;
-    if (ready_cap_ < items.size()) {
-      ready_cap_ = items.size() * 2;
-      ready_ = std::make_unique<std::atomic<uint8_t>[]>(ready_cap_);
-    }
-    for (size_t i = 0; i < items.size(); i++) ready_[i].store(0, std::memory_order_relaxed);
+    auto batch = std::make_shared<Batch>();
+    batch->items = &items;
+    batch->data = items.data();
+    batch->size = items.size();
+    batch->ready = std::make_unique<std::atomic<uint8_t>[]>(items.size());
+    for (size_t i = 0; i < items.size(); i++) batch->ready[i].store(0, std::memory_order_relaxed);
     {
       std::lock_guard lock(mutex_);
-      items_ = &items;
-      next_ = 0;
-      done_ = 0;
+      batch_ = batch;
       generation_++;
     }
+    current_ = batch.get();
     cv_.notify_all();
   }
-  bool Ready(size_t i) const { return ready_[i].load(std::memory_order_acquire) != 0; }
-  // Waits until no worker holds the item vector.
+  bool Ready(size_t i) const { return current_ && i < current_->size && current_->ready[i].load(std::memory_order_acquire) != 0; }
+  // Ends the batch without waiting: what is left of it is the frame that was just recorded, which
+  // hashed anything it needed and was not ready itself. No worker takes another chunk; an item a
+  // worker is still hashing finishes into the batch's own copy of the vector (a burst of new
+  // textures made waiting for those the frame's worst 8-15 ms).
   void Finish() {
-    for (;;) {
-      std::lock_guard lock(mutex_);
-      if (!items_) return;
-      if (active_ == 0 && done_.load(std::memory_order_acquire) >= items_->size()) {
-        items_ = nullptr;
-        return;
-      }
-      if (active_ == 0) {  // workers not woken yet: finish the rest here
-        mutex_.unlock();
-        Work();
-        mutex_.lock();
-      }
+    std::lock_guard lock(mutex_);
+    current_ = nullptr;
+    if (!batch_) return;
+    batch_->next.store(batch_->size, std::memory_order_relaxed);
+    if (batch_->active.load(std::memory_order_acquire) > 0) {
+      std::lock_guard own(batch_->mutex);
+      batch_->owned = std::move(*batch_->items);  // (the same buffer: the workers' pointers stay good)
     }
+    batch_.reset();
   }
 
  private:
+  struct Batch {
+    std::vector<PreHashItem>* items = nullptr;
+    std::vector<PreHashItem> owned;
+    std::mutex mutex;
+    PreHashItem* data = nullptr;
+    size_t size = 0;
+    std::unique_ptr<std::atomic<uint8_t>[]> ready;
+    std::atomic<size_t> next{0};
+    std::atomic<int> active{0};
+  };
   void Work() {
-    std::vector<PreHashItem>* items;
+    std::shared_ptr<Batch> batch;
     {
       std::lock_guard lock(mutex_);
-      items = items_;
-      if (!items) return;
-      active_++;
+      batch = batch_;
+      if (!batch) return;
+      batch->active.fetch_add(1, std::memory_order_acq_rel);
     }
     struct Leave {
-      HashPool* pool;
-      ~Leave() {
-        std::lock_guard lock(pool->mutex_);
-        pool->active_--;
-      }
-    } leave{this};
+      Batch* b;
+      ~Leave() { b->active.fetch_sub(1, std::memory_order_acq_rel); }
+    } leave{batch.get()};
     constexpr size_t kChunk = 8;
     for (;;) {
-      size_t begin = next_.fetch_add(kChunk, std::memory_order_relaxed);
-      if (begin >= items->size()) return;
-      size_t end = std::min(begin + kChunk, items->size());
+      size_t begin = batch->next.fetch_add(kChunk, std::memory_order_relaxed);
+      if (begin >= batch->size) return;
+      size_t end = std::min(begin + kChunk, batch->size);
       for (size_t i = begin; i < end; i++) {
-        auto& it = (*items)[i];
+        if (batch->next.load(std::memory_order_relaxed) >= batch->size && i > begin) return;  // (ended)
+        auto& it = batch->data[i];
         if (it.guest) {
           it.raw = XXH3_64bits_withSeed(it.guest, size_t(it.size), 0);
         } else {
           it.raw = HashGuestTexture(it.words);
           it.sampled = HashGuestTexture(it.words, true);
         }
-        ready_[i].store(1, std::memory_order_release);
+        batch->ready[i].store(1, std::memory_order_release);
       }
-      done_.fetch_add(end - begin, std::memory_order_acq_rel);
     }
   }
   std::vector<std::thread> workers_;
@@ -2071,11 +2084,8 @@ class HashPool {
   std::condition_variable cv_;
   bool stop_ = false;
   uint64_t generation_ = 0;
-  int active_ = 0;  // threads inside Work (under mutex_)
-  std::vector<PreHashItem>* items_ = nullptr;
-  std::atomic<size_t> next_{0}, done_{0};
-  std::unique_ptr<std::atomic<uint8_t>[]> ready_;
-  size_t ready_cap_ = 0;
+  std::shared_ptr<Batch> batch_;  // under mutex_
+  Batch* current_ = nullptr;      // the render thread's view of it (Ready)
 };
 
 // 16 runs of 256 bytes spread over a buffer: catches rewrites of large guest buffers at ~4 KB per
@@ -2244,9 +2254,24 @@ struct Backend::Impl {
   bool prehash_on = false;
 
   void PreHash() {
+    const auto t0 = std::chrono::steady_clock::now();
     if (hash_pool) hash_pool->Finish();
+    const auto t1 = std::chrono::steady_clock::now();
     prehash_now.swap(prehash_next);
     prehash_next.clear();
+    struct Report {
+      std::chrono::steady_clock::time_point t0, t1;
+      size_t* n;
+      ~Report() {
+        const auto t2 = std::chrono::steady_clock::now();
+        const double total = std::chrono::duration<double, std::milli>(t2 - t0).count();
+        if (total > 3.0)
+          REXLOG_INFO("[native] slow prehash: finish {:.1f} ms, start {:.1f} ms, {} items",
+                      std::chrono::duration<double, std::milli>(t1 - t0).count(),
+                      std::chrono::duration<double, std::milli>(t2 - t1).count(), *n);
+      }
+    } report{t0, t1, &prehash_items_logged};
+    prehash_items_logged = prehash_now.size();
     int threads = REXCVAR_GET(gtav_native_hash_threads);
     prehash_on = threads > 0 && !write_watch::Enabled() && !REXCVAR_GET(gtav_native_exact_cache);
     if (!prehash_on) return;
@@ -2264,6 +2289,7 @@ struct Backend::Impl {
       }
     }
   }
+  size_t prehash_items_logged = 0;
   // The hashed-ahead result for item i, if a worker finished it.
   const PreHashItem* PreHashed(uint64_t i) {
     if (i < prehash_now.size() && hash_pool->Ready(i)) {
@@ -4581,6 +4607,13 @@ struct Backend::Impl {
   // GB) before that: on a unified-memory Mac with 8 GB the whole system swapped.
   void EvictTexturesOverBudget() {
     if (frame % 60) return;
+    struct Timed {
+      std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+      ~Timed() {
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (ms > 2.0) REXLOG_INFO("[native] budget eviction took {:.1f} ms", ms);
+      }
+    } timed;
     // Low memory (iOS jetsam headroom): half the budgets, and anything idle for 30 frames may go.
     bool low_memory = false;
 #if GTAV_MOBILE && defined(__APPLE__)
@@ -4618,15 +4651,18 @@ struct Backend::Impl {
       for (auto& [used, key] : idle_buffers) {
         auto it = buffers.find(key);
         if (it->second.buffer) {
-          if (buffer_bytes - freed <= bbudget * 4 / 5) break;
+          // (down to 90%: small trims, ~50 MB, rather than 4,000 buffers at a time every few seconds)
+          if (buffer_bytes - freed <= bbudget * 9 / 10) break;
           freed += it->second.size;
           dead_buffers.push_back(std::move(it->second.buffer));  // an in-flight frame may read it
           released++;
         }
         buffer_bytes_total -= it->second.size;
+        // (only its own memo slot: clearing the whole memo sent the next frame's ~4,000 lookups
+        // to the map, a 12 ms frame after every trim)
+        if (auto& m = buffer_memo[(key ^ (key >> 29)) & (buffer_memo.size() - 1)]; m.first == key) m = {};
         buffers.erase(it);
       }
-      buffer_memo.fill({});
       if (released && (buffer_budget_logs++ < 20 || buffer_budget_logs % 100 == 0))
         REXLOG_INFO("[native] buffer budget: released {} buffers ({:.0f} MB), {:.0f} MB cached", released,
                     freed / 1048576.0, (buffer_bytes - freed) / 1048576.0);
@@ -4663,10 +4699,10 @@ struct Backend::Impl {
       if (t.descriptor >= kFirstTextureDescriptor) pending_free_descriptors.push_back(t.descriptor);
       if (t.texture) freed_bytes += t.bytes;
       RetireCachedTexture(t);
+      if (auto& m = texture_memo[(key ^ (key >> 29)) & (texture_memo.size() - 1)]; m.first == key) m = {};
       textures.erase(it);
       released++;
     }
-    if (released) texture_memo.fill({});
     textures_evicted += released;
     if (budget_logs++ < 20 || budget_logs % 100 == 0)
       REXLOG_INFO("[native] texture budget: released {} textures ({:.0f} MB), {} cached ({:.0f} MB)", released,
@@ -4713,9 +4749,9 @@ struct Backend::Impl {
       CachedTexture& t = it->second;
       pending_free_descriptors.push_back(t.descriptor);
       RetireCachedTexture(t);
+      if (auto& m = texture_memo[(key ^ (key >> 29)) & (texture_memo.size() - 1)]; m.first == key) m = {};
       textures.erase(it);
     }
-    texture_memo.fill({});
     textures_evicted += uint32_t(count);
     if (++descriptor_eviction_batches <= 20 || descriptor_eviction_batches % 100 == 0)
       REXLOG_INFO("[native] texture cache: {} free descriptors left, queued {} idle textures for retirement "
@@ -9739,10 +9775,20 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
   using SlowClock = std::chrono::steady_clock;
   const auto exec_start = SlowClock::now();
   auto ms_since = [](SlowClock::time_point t) { return std::chrono::duration<double, std::milli>(SlowClock::now() - t).count(); };
+  // (where a slow setup goes: logged when it is over 4 ms)
+  std::string setup_parts;
+  auto setup_last = exec_start;
+  auto setup_mark = [&](const char* name) {
+    const auto now = SlowClock::now();
+    const double part = std::chrono::duration<double, std::milli>(now - setup_last).count();
+    if (part > 1.0) setup_parts += fmt::format(" {} {:.1f}", name, part);
+    setup_last = now;
+  };
   s.null_lookups = 0;
   s.frame++;
   s.guest_frame = f.index;
   s.PreHash();
+  setup_mark("prehash");
   if (int threads = REXCVAR_GET(gtav_native_convert_threads); threads > 0 && !s.converter_pool)
     s.converter_pool = std::make_unique<StreamConverter>(std::min(threads, 6));
   s.converter = REXCVAR_GET(gtav_native_convert_threads) > 0 ? s.converter_pool.get() : nullptr;
@@ -9764,12 +9810,16 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
   s.tile_resolves.clear();
   s.tile_alias_done.clear();
   write_watch::Harvest();  // before this frame's texture and buffer lookups
+  setup_mark("harvest");
   s.fetch_cache.valid = false;
   s.slot_generation++;
   s.frame_generation++;
   s.EvictTextures();
+  setup_mark("evict textures");
   s.EvictRectCache();
+  setup_mark("evict rects");
   s.EvictSnapCache();
+  setup_mark("evict snaps");
   s.rect_gs = s.rect_gs_capable && REXCVAR_GET(gtav_native_rect_gs);
   s.InvalidateDrawState();
   s.prof = {};
@@ -9811,6 +9861,7 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
     s.snapshot_budget = 3;
   }
   s.main_ctx.BeginFrame(s.prof.on);
+  setup_mark("begin frame");
   s.slot_blocks_used = 0;
   // Dump frames and the flicker inspector log per draw, in order, and the vertex conversion
   // threads take their work from one thread: those frames are recorded on this thread alone.
@@ -9938,6 +9989,8 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
           break;
         }
   }
+  setup_mark("rest");
+  if (ms_since(exec_start) > 4.0) REXLOG_INFO("[native] slow setup at guest frame {}:{}", f.index, setup_parts);
   const double setup_ms = ms_since(exec_start);
   // GTAV_SLOW_EVERY=N (+ GTAV_SLOW_MS, default 25; testing): every Nth frame stalls before its
   // commands are read, as the phone's slow records did when the sun's shadows broke for a frame.

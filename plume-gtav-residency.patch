@@ -1,0 +1,164 @@
+--- plume_metal.h.orig-20261204	2026-12-04 22:02:44
++++ plume_metal.h	2026-12-04 22:02:44
+@@ -753,8 +753,15 @@
+ 
+         // Resource residency management
+         std::vector<MTL::Resource*> gpuAddressableResources;
++        std::unordered_map<MTL::Resource*, size_t> gpuAddressableIndex;  // position in gpuAddressableResources
+         MTL::ResidencySet* residencySet = nullptr;
+         std::mutex resourcesMutex;
++        // Destroyed resources: out of the residency set at once, but committed (and released) in one
++        // go at the next addResource or submit instead of one commit each (hundreds a frame when the
++        // texture cache trims itself: a 10-20 ms stall).
++        std::vector<MTL::Resource*> retiredResources;
++        void retireResource(MTL::Resource *resource, bool addressable = false);
++        void flushRetiredResources();  // resourcesMutex held
+ 
+         // Counter sets for query pools
+         MTL::CounterSet* timestampCounterSet = nullptr;
+--- plume_metal.cpp.orig-20261204	2026-12-04 22:02:44
++++ plume_metal.cpp	2026-12-04 22:44:26
+@@ -9,6 +9,7 @@
+ #define CA_PRIVATE_IMPLEMENTATION
+ #define MTL_PRIVATE_IMPLEMENTATION
+ 
++#include <time.h>
+ #include <Foundation/Foundation.hpp>
+ #include <Metal/Metal.hpp>
+ #include <QuartzCore/QuartzCore.hpp>
+@@ -28,6 +29,12 @@
+ namespace plume {
+     // gtav: texture views Metal could not make as asked (see MetalTextureView), for the backend's log.
+     std::atomic<uint32_t> g_refusedTextureViews{0};
++    // gtav: when each presented frame reached the screen (CACurrentMediaTime seconds; 0: dropped),
++    // drained by the renderer's frame log: the true on-screen frame times.
++    std::mutex g_presentedMutex;
++    std::vector<double> g_presentedTimes;
++    std::vector<double> g_readyTimes;
++    std::atomic<bool> g_presentedLog{false};
+     // gtav: render pipelines Metal refused on this thread (the draws using them are skipped), for the
+     // backend's log (per thread: pipelines are made on several threads at once).
+     thread_local uint32_t g_failedRenderPipelines = 0;
+@@ -1156,8 +1163,7 @@
+ 
+     MetalBuffer::~MetalBuffer() {
+         MetalAutoreleasePool releasePool;
+-        device->removeResource(mtl, addressable);
+-        mtl->release();
++        device->retireResource(mtl, addressable);
+     }
+ 
+     void* MetalBuffer::map(uint32_t subresource, const RenderRange* readRange) {
+@@ -1260,8 +1266,7 @@
+ 
+     MetalTexture::~MetalTexture() {
+         MetalAutoreleasePool releasePool;
+-        device->removeResource(mtl);
+-        mtl->release();
++        device->retireResource(mtl);
+     }
+ 
+     std::unique_ptr<RenderTextureView> MetalTexture::createTextureView(const RenderTextureViewDesc &desc) const {
+@@ -2075,6 +2080,12 @@
+         // We grab the underlying drawable because we might've acquired a new one by now and the old one would have been released.
+         CA::MetalDrawable *drawableMtl = drawable.mtl->retain();
+         const double minimumDuration = presentMinimumDuration;
++        if (g_presentedLog.load(std::memory_order_relaxed)) {
++            drawableMtl->addPresentedHandler([](MTL::Drawable *d) {
++                std::lock_guard lock(g_presentedMutex);
++                if (g_presentedTimes.size() < 100000) g_presentedTimes.push_back(d->presentedTime());
++            });
++        }
+         presentBuffer->addScheduledHandler([drawableMtl, minimumDuration](MTL::CommandBuffer* cmdBuffer) {
+             if (minimumDuration > 0) {
+                 drawableMtl->presentAfterMinimumDuration(minimumDuration); // gtav: paced on the refresh grid
+@@ -2084,6 +2095,11 @@
+         });
+ 
+         presentBuffer->addCompletedHandler([drawableMtl, presentId, this](MTL::CommandBuffer* cmdBuffer) {
++            if (g_presentedLog.load(std::memory_order_relaxed)) {  // (when the frame could first be shown)
++                const double ready = double(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) / 1e9;
++                std::lock_guard lock(g_presentedMutex);
++                if (g_readyTimes.size() < 100000) g_readyTimes.push_back(ready);
++            }
+             currentAvailableDrawableIndex = (currentAvailableDrawableIndex + 1) % MAX_DRAWABLES;
+             drawableMtl->release();
+ 
+@@ -3950,6 +3966,10 @@
+ 
+         // Create a new command buffer to encode the wait semaphores into
+         MetalAutoreleasePool releasePool;
++        {
++            std::lock_guard lock(device->resourcesMutex);
++            device->flushRetiredResources();
++        }
+         MTL::CommandBuffer* cmdBuffer = mtl->commandBufferWithUnretainedReferences();
+         cmdBuffer->setLabel(MTLSTR("Wait Command Buffer"));
+         cmdBuffer->enqueue();
+@@ -4447,8 +4467,11 @@
+             if (residencySet != nullptr) {
+                 residencySet->addAllocation(resource);
+                 residencySet->commit();
++                for (MTL::Resource *retired : retiredResources) retired->release();  // (that commit covered them)
++                retiredResources.clear();
+             }
+             if (addressable) {
++                gpuAddressableIndex[resource] = gpuAddressableResources.size();
+                 gpuAddressableResources.push_back(resource);
+             }
+         }
+@@ -4462,14 +4485,51 @@
+                 residencySet->commit();
+             }
+             if (addressable) {
+-                const auto it = std::find(gpuAddressableResources.begin(), gpuAddressableResources.end(), resource);
+-                if (it != gpuAddressableResources.end()) {
+-                    gpuAddressableResources.erase(it);
++                const auto it = gpuAddressableIndex.find(resource);
++                if (it != gpuAddressableIndex.end()) {  // (swap with the last: O(1))
++                    const size_t at = it->second;
++                    gpuAddressableIndex.erase(it);
++                    if (at + 1 != gpuAddressableResources.size()) {
++                        gpuAddressableResources[at] = gpuAddressableResources.back();
++                        gpuAddressableIndex[gpuAddressableResources[at]] = at;
++                    }
++                    gpuAddressableResources.pop_back();
+                 }
+             }
+         }
+     }
+ 
++    // Takes over the caller's reference: released once the set without it is committed.
++    void MetalDevice::retireResource(MTL::Resource *resource, bool addressable) {
++        if (residencySet == nullptr) {
++            removeResource(resource, addressable);
++            resource->release();
++            return;
++        }
++        std::lock_guard lock(resourcesMutex);
++        residencySet->removeAllocation(resource);
++        retiredResources.push_back(resource);
++        if (addressable) {
++            const auto it = gpuAddressableIndex.find(resource);
++            if (it != gpuAddressableIndex.end()) {
++                const size_t at = it->second;
++                gpuAddressableIndex.erase(it);
++                if (at + 1 != gpuAddressableResources.size()) {
++                    gpuAddressableResources[at] = gpuAddressableResources.back();
++                    gpuAddressableIndex[gpuAddressableResources[at]] = at;
++                }
++                gpuAddressableResources.pop_back();
++            }
++        }
++    }
++
++    void MetalDevice::flushRetiredResources() {
++        if (retiredResources.empty() || residencySet == nullptr) return;
++        residencySet->commit();
++        for (MTL::Resource *retired : retiredResources) retired->release();
++        retiredResources.clear();
++    }
++
+     // MetalInterface
+ 
+     MetalInterface::MetalInterface() {

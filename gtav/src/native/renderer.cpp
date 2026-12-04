@@ -84,6 +84,14 @@ REXCVAR_DEFINE_BOOL(gtav_native_record_thread, false, "GTAV",
                     "Native renderer: a second thread turns the frame's commands into the Vulkan command buffer "
                     "while the render thread prepares the next draws (deferred_list.h)");
 REXCVAR_DECLARE(int32_t, gtav_native_record_workers);
+#if defined(__APPLE__)
+namespace plume {  // plume-gtav.patch (Metal): each frame's on-screen time
+extern std::mutex g_presentedMutex;
+extern std::vector<double> g_presentedTimes;
+extern std::vector<double> g_readyTimes;
+extern std::atomic<bool> g_presentedLog;
+}  // namespace plume
+#endif
 REXCVAR_DECLARE(int32_t, gtav_fps_limit);
 REXCVAR_DECLARE(bool, gtav_native_metalfx_framegen);
 REXCVAR_DECLARE(bool, gtav_native_tv_look);
@@ -2024,6 +2032,26 @@ class Renderer {
                      generated_descriptor_ ? 1 : 0);
         if (frame.index % 30 == 0) std::fflush(frame_log);
       }
+#if defined(__APPLE__)
+      // (when each frame actually reached the screen: logs/presented.csv, one time a line)
+      plume::g_presentedLog.store(true, std::memory_order_relaxed);
+      static FILE* presented_log = [] { return std::fopen(LogPath("presented.csv").c_str(), "w"); }();
+      if (presented_log) {
+        std::vector<double> times, ready;
+        {
+          std::lock_guard lock(plume::g_presentedMutex);
+          times.swap(plume::g_presentedTimes);
+          ready.swap(plume::g_readyTimes);
+        }
+        for (double t : times) std::fprintf(presented_log, "%.6f\n", t);
+        static FILE* ready_log = [] { return std::fopen(LogPath("ready.csv").c_str(), "w"); }();
+        if (ready_log) {
+          for (double t : ready) std::fprintf(ready_log, "%.6f\n", t);
+          if (frame.index % 30 == 0) std::fflush(ready_log);
+        }
+        if (frame.index % 30 == 0) std::fflush(presented_log);
+      }
+#endif
     }
     // (the warm-up's compiles count too: after an install the cache was otherwise saved only once
     // the frame itself had compiled something)
