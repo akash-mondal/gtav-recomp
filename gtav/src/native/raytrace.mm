@@ -620,7 +620,9 @@ float3 ShadeHit(thread const Hit& h, float3 X, float3 dir, instance_acceleration
   float3 ambient = mix(p.amb_down.rgb, p.amb_up.rgb, saturate(N.z * 0.5 + 0.5));
   // The frame's lights (streetlights, neon, headlights): GTA's falloff (1 - d^2/r^2)^2, a spot's
   // cone; unshadowed (one ray each would cost too much here).
-  float3 local = 0.0;
+  float3 local = 0.0, top = 0.0;
+  float top_l = 0.0;
+  float3 top_pos = 0.0;
   for (uint i = 0; i < p.lights; i++) {
     device const GpuLight& l = lights[i];
     float3 v = l.pos.xyz - X;
@@ -633,7 +635,16 @@ float3 ShadeHit(thread const Hit& h, float3 X, float3 dir, instance_acceleration
       float c = dot(-Ld, l.dir.xyz);
       a *= saturate((c - l.cone.x) / max(1.0 - l.cone.x, 1e-3) * 3.0);
     }
-    local += l.color.rgb * a;
+    float3 c = l.color.rgb * a;
+    local += c;
+    float lc = dot(c, float3(0.2126, 0.7152, 0.0722));
+    if (lc > top_l) top_l = lc, top = c, top_pos = l.pos.xyz;
+  }
+  // The strongest one shadowed (one ray: a neon behind a wall lights nothing here)
+  if (top_l > 0.0) {
+    float3 v = top_pos - (X + N * 0.03);
+    float len = length(v);
+    if (len > 0.35 && Occluded(ray(X + N * 0.03, v / len, 0.0, len - 0.3), accel, mats)) local -= top;
   }
   return albedo * (p.sun_color.rgb * sun + ambient + local);
 }
@@ -656,6 +667,12 @@ kernel void Calibrate(device atomic_float* c [[buffer(3)]], uint id [[thread_pos
     atomic_store_explicit(&c[6], 0.0, memory_order_relaxed);
   }
   float seen = atomic_load_explicit(&c[1], memory_order_relaxed);
+  float count = atomic_load_explicit(&c[11], memory_order_relaxed);
+  if (count > 0.0) {  // (the seen hits' average brightness: c[12])
+    float avg = seen / count, old_avg = atomic_load_explicit(&c[12], memory_order_relaxed);
+    atomic_store_explicit(&c[12], old_avg > 0.0 ? mix(old_avg, avg, 0.1) : avg, memory_order_relaxed);
+  }
+  atomic_store_explicit(&c[11], 0.0, memory_order_relaxed);
   float shaded = atomic_load_explicit(&c[2], memory_order_relaxed);
   float old = atomic_load_explicit(&c[0], memory_order_relaxed);
   if (shaded > 1e-3 && seen > 0.0) {
@@ -717,11 +734,21 @@ float3 Radiance(thread const Hit& h, float3 X, float3 dir, texture2d<float> scen
   if (seen.w > 0.0 && !sample_calib && p.debug != 13) return seen.rgb;
   float3 shaded = ShadeHit(h, X, dir, accel, mats, p, lights);
   if (seen.w > 0.0 && sample_calib) {
+    atomic_fetch_add_explicit(&calib[11], 1.0, memory_order_relaxed);
     atomic_fetch_add_explicit(&calib[1], min(Luma(seen.rgb), 4.0), memory_order_relaxed);
     atomic_fetch_add_explicit(&calib[2], min(Luma(shaded), 4.0 / max(scale, 1e-4)), memory_order_relaxed);
   }
   // (diagnostic 13: always shaded here, to compare with what the frame shows)
-  return seen.w > 0.0 && p.debug != 13 ? seen.rgb : shaded * scale;
+  // (the scene's range: its pixels never pass 1; a hit shaded next to a bright lamp can, and one such
+  // sample spreads into a glow through the upsampling)
+  // (held to a few times the brightness the frame's own hits show: a hit shaded beside a bright
+  // neon or lamp is one sample, and one too-bright sample blooms into a coloured glow)
+  float3 lit = shaded * scale;
+  float cap = max(atomic_load_explicit(&calib[12], memory_order_relaxed) * 6.0, 0.004);
+  float lm = max(max(lit.r, lit.g), lit.b);
+  if (!(lm < 1e6)) lit = 0.0;
+  else if (lm > cap) lit *= cap / lm;
+  return seen.w > 0.0 && p.debug != 13 ? seen.rgb : lit;
 }
 
 kernel void IndirectTrace(depth2d<float> depth [[texture(0)]],
@@ -837,7 +864,36 @@ kernel void IndirectTemporal(depth2d<float> depth [[texture(0)]],
   if (any(gid >= p.size)) return;
   float4 g = gi_raw.read(gid), r = refl_raw.read(gid);
   if (g.w > 1e5) { gi_next.write(g, gid); refl_next.write(float4(0.0), gid); return; }
+  if (!all(isfinite(g.rgb))) g.rgb = 0.0;  // (a NaN kept in the history spreads for good)
+  if (!all(isfinite(r))) r = 0.0;
+  {  // (an outlier, a hit beside a bright lamp: held to a few times its neighbours' brightness)
+    float sl = 0.0, sn = 0.0, gl = 0.0;
+    for (int y = -1; y <= 1; y++)
+      for (int x = -1; x <= 1; x++) {
+        if (x == 0 && y == 0) continue;
+        uint2 q = uint2(clamp(int2(gid) + int2(x, y), int2(0), int2(p.size) - 1));
+        float4 n = refl_raw.read(q);
+        if (n.w > 0.0) sl += Luma(n.rgb), sn += 1.0;
+        gl += Luma(gi_raw.read(q).rgb);
+      }
+    float lim = (sn > 0.0 ? sl / sn : 0.0) * 4.0 + 0.02;
+    float rl = Luma(r.rgb);
+    if (r.w > 0.0 && rl > lim) r.rgb *= lim / rl;
+    float glim = gl / 8.0 * 4.0 + 0.02, gll = Luma(g.rgb);
+    if (gll > glim) g.rgb *= glim / gll;
+  }
   float4 go = g, ro = r;
+  // This frame's reflections around (3x3): the history is held within their mean +- 1.25 sigma
+  // (a moved reflection leaves no trail; noise is not mistaken for change).
+  float3 m1 = 0.0, m2 = 0.0;
+  float mn = 0.0;
+  for (int y = -1; y <= 1; y++)
+    for (int x = -1; x <= 1; x++) {
+      float4 n = refl_raw.read(uint2(clamp(int2(gid) + int2(x, y), int2(0), int2(p.size) - 1)));
+      if (n.w > 0.0) m1 += n.rgb, m2 += n.rgb * n.rgb, mn += 1.0;
+    }
+  float3 mean = mn > 0.0 ? m1 / mn : 0.0;
+  float3 sigma = mn > 0.0 ? sqrt(max(m2 / mn - mean * mean, 0.0)) : 0.0;
   if (p.history != 0) {
     int2 q = min(int2(gid) * 2 + int2(p.frame & 1, (p.frame >> 1) & 1), int2(p.full) - 1);
     float4 pc = float4(IndWorld(depth, p, q), 1.0) * p.prev_vp;
@@ -845,16 +901,19 @@ kernel void IndirectTemporal(depth2d<float> depth [[texture(0)]],
       int2 pq = int2(float2(pc.x / pc.w * 0.5 + 0.5, 0.5 - pc.y / pc.w * 0.5) * float2(p.size));
       if (all(pq >= int2(0)) && all(pq < int2(p.size))) {
         float4 hg = gi_prev.read(uint2(pq)), hr = refl_prev.read(uint2(pq));
+        if (!all(isfinite(hg.rgb))) hg.rgb = g.rgb;
+        if (!all(isfinite(hr))) hr = r;
         float hd = abs(hg.w) , n = floor(hd / 1e5);  // (w: distance + 1e5 x history length)
         float hdist = hd - n * 1e5;
         if (abs(hdist - g.w) < 0.03 * g.w + 0.05) {
           float count = min(n + 1.0, 16.0);
           go.rgb = mix(hg.rgb, g.rgb, 1.0 / count);
-          // reflections: the history only where it had one, fewer frames (they move with the view)
-          float rc = min(count, 6.0);
-          ro = hr.w > 0.0 || r.w > 0.0 ? float4(mix(hr.rgb * step(0.001, hr.w) + r.rgb * step(hr.w, 0.001),
-                                                    r.w > 0.0 ? r.rgb : hr.rgb, 1.0 / rc),
-                                                mix(hr.w, r.w, 1.0 / rc)) : float4(0.0);
+          // reflections: the history held to this frame's neighbourhood
+          float rc = min(count, 16.0);
+          float3 hc = mn > 0.0 ? clamp(hr.rgb, mean - 1.25 * sigma - 0.01, mean + 1.25 * sigma + 0.01) : hr.rgb;
+          if (hr.w <= 0.001) hc = r.rgb;
+          ro.rgb = r.w > 0.0 ? mix(hc, r.rgb, 1.0 / rc) : hc;
+          ro.w = mix(hr.w, r.w, 1.0 / rc);
           go.w = g.w + count * 1e5;
           gi_next.write(go, gid);
           refl_next.write(ro, gid);
@@ -866,6 +925,41 @@ kernel void IndirectTemporal(depth2d<float> depth [[texture(0)]],
   go.w = g.w + 1e5;
   gi_next.write(go, gid);
   refl_next.write(ro, gid);
+}
+
+// Edge-aware blur of the accumulated bounce light and reflections (5x5 at a step: run at 1 then 2):
+// neighbours at a similar view distance; the reflections' kernel narrow on smooth surfaces (sharp
+// mirror images on wet roads, glass) and wider on rough ones.
+kernel void IndirectFilter(texture2d<float, access::read> gi_in [[texture(0)]],
+                           texture2d<float, access::read> refl_in [[texture(1)]],
+                           texture2d<float> spec [[texture(2)]],
+                           texture2d<float, access::write> gi_out [[texture(3)]],
+                           texture2d<float, access::write> refl_out [[texture(4)]],
+                           constant IndirectParams& p [[buffer(1)]],
+                           constant int& step [[buffer(5)]],
+                           uint2 gid [[thread_position_in_grid]]) {
+  if (any(gid >= p.size)) return;
+  float4 cg = gi_in.read(gid), cr = refl_in.read(gid);
+  float cd = cg.w - floor(cg.w / 1e5) * 1e5;
+  if (cg.w > 9e5) { gi_out.write(cg, gid); refl_out.write(cr, gid); return; }
+  float rough = clamp(1.0 - AtDepthPixel(spec, p, float2(gid) * 2.0 + 1.0).g, 0.0, 1.0);
+  float rs = 0.35 + 1.65 * rough;  // (the reflections' kernel width, in steps)
+  float3 g = 0.0, r = 0.0;
+  float gw = 0.0, rw = 0.0, rv = 0.0;
+  for (int y = -2; y <= 2; y++)
+    for (int x = -2; x <= 2; x++) {
+      int2 q = clamp(int2(gid) + int2(x, y) * step, int2(0), int2(p.size) - 1);
+      float4 sg = gi_in.read(uint2(q)), sr = refl_in.read(uint2(q));
+      float sd = sg.w - floor(sg.w / 1e5) * 1e5;
+      float wd = exp(-abs(sd - cd) / (0.015 * cd + 0.04));
+      float d2 = float(x * x + y * y);
+      float wg = exp(-d2 / 4.5) * wd;
+      g += sg.rgb * wg, gw += wg;
+      float wr = exp(-d2 / (2.0 * rs * rs)) * wd;
+      r += sr.rgb * wr * sr.w, rw += wr * sr.w, rv += wr;
+    }
+  gi_out.write(float4(g / max(gw, 1e-6), cg.w), gid);
+  refl_out.write(rw > 1e-5 ? float4(r / rw, rw / max(rv, 1e-6)) : float4(0.0), gid);
 }
 
 struct VOut { float4 pos [[position]]; float2 uv; };
@@ -931,7 +1025,9 @@ fragment float4 IndirectPS(VOut i [[stage_in]], texture2d<float> scene [[texture
   float4 c = scene.read(uint2(i.pos.xy));
   if (p.tinted != 0) {  // sunlight through glass takes its colour (the sun pass dimmed it already)
     int2 tq = min(int2(i.pos.xy * float2(p.full) / float2(p.out) * 0.5), int2(tint.get_width(), tint.get_height()) - 1);
-    c.rgb *= clamp(tint.read(uint2(tq)).rgb, 0.0, 3.0);
+    // (a gentle tint: glass colours what passes, it does not multiply a lamp's light threefold)
+    float3 t = tint.read(uint2(tq)).rgb;
+    if (all(isfinite(t))) c.rgb *= clamp(mix(float3(1.0), t, 0.5), 0.6, 1.25);
   }
   {  // water and glass: the sun's ray-traced shadow (3x3 average of the stable per-pixel rays)
     int2 fq = min(int2(i.pos.xy * float2(p.full) / float2(p.out)), int2(p.full) - 1);
@@ -965,6 +1061,7 @@ fragment float4 IndirectPS(VOut i [[stage_in]], texture2d<float> scene [[texture
   float3 a = albedo.read(uint2(clamp(int2(dpos * float2(albedo.get_width(), albedo.get_height()) / float2(p.full)),
                                      int2(0), int2(albedo.get_width(), albedo.get_height()) - 1))).rgb;
   a *= a;  // (stored gamma encoded)
+  if (!all(isfinite(g))) g = 0.0;
   float3 outc = c.rgb + a * g * p.gi;
   if (p.debug == 10) return float4(a * g * p.gi * 4.0, c.a);
   if (p.debug == 11 || p.debug == 13) return float4(rw > 1e-4 ? r / rw : float3(1, 0, 1) * 0.0, c.a);
@@ -984,7 +1081,7 @@ fragment float4 IndirectPS(VOut i [[stage_in]], texture2d<float> scene [[texture
     float3 add = r / rw;
     if (all(isfinite(add)) && isfinite(k)) outc = mix(outc, outc + add, k);
   }
-  return float4(outc, c.a);
+  return float4(all(isfinite(outc)) ? outc : c.rgb, c.a);
 }
 // The occlusion into the SSAO target (its red channel, 1: open).
 fragment float4 AoWritePS(VOut i [[stage_in]], texture2d<float> ao [[texture(0)]]) {
@@ -1059,7 +1156,8 @@ struct State {
   id<MTLComputePipelineState> ao_trace = nil, ao_temporal = nil, ao_filter = nil;
   id<MTLComputePipelineState> ind_trace = nil, ind_temporal = nil, forward_shadow = nil;
   id<MTLTexture> forward_vis = nil;
-  id<MTLComputePipelineState> calibrate = nil;
+  id<MTLComputePipelineState> calibrate = nil, ind_filter = nil;
+  id<MTLTexture> gi_f[2] = {}, refl_f[2] = {};  // the blur's ping-pong
   id<MTLTexture> spec_keep = nil;  // the G-buffer's specular this frame (KeepSpecular)
   std::vector<float> frame_lights;  // AddLight: 16 floats each (GpuLight)
   id<MTLBuffer> light_buffers[3] = {};
@@ -1154,10 +1252,12 @@ void Init() {
   g.forward_shadow = [g.device newComputePipelineStateWithFunction:[g.library newFunctionWithName:@"ForwardShadow"]
                                                              error:&error];
   g.calibrate = [g.device newComputePipelineStateWithFunction:[g.library newFunctionWithName:@"Calibrate"] error:&error];
+  g.ind_filter = [g.device newComputePipelineStateWithFunction:[g.library newFunctionWithName:@"IndirectFilter"]
+                                                         error:&error];
   g.light_visibility = [g.device newComputePipelineStateWithFunction:[g.library newFunctionWithName:@"LightVisibility"]
                                                                error:&error];
   if (!g.visibility || !g.filter || !g.temporal || !g.light_visibility || !g.ao_trace || !g.ao_temporal || !g.ao_filter ||
-      !g.ind_trace || !g.ind_temporal || !g.forward_shadow || !g.calibrate) {
+      !g.ind_trace || !g.ind_temporal || !g.forward_shadow || !g.calibrate || !g.ind_filter) {
     REXLOG_ERROR("[rt] compute pipelines failed: {}", error ? error.localizedDescription.UTF8String : "?");
     return;
   }
@@ -2094,6 +2194,8 @@ bool Indirect(plume::RenderCommandList* list, const IndirectInputs& in) {
     for (int i = 0; i < 2; i++) {
       g.gi_hist[i] = MakeTexture(MTLPixelFormatRGBA32Float, hw, hh);
       g.refl_hist[i] = MakeTexture(MTLPixelFormatRGBA16Float, hw, hh);
+      g.gi_f[i] = MakeTexture(MTLPixelFormatRGBA32Float, hw, hh);
+      g.refl_f[i] = MakeTexture(MTLPixelFormatRGBA16Float, hw, hh);
     }
   }
   if (!g.no_spec) g.no_spec = MakeTexture(MTLPixelFormatRGBA8Unorm, 1, 1);  // (zero: no reflections)
@@ -2186,6 +2288,17 @@ bool Indirect(plume::RenderCommandList* list, const IndirectInputs& in) {
     [enc setTexture:gnext atIndex:5];
     [enc setTexture:rnext atIndex:6];
     [enc dispatchThreads:grid threadsPerThreadgroup:tg];
+    [enc setComputePipelineState:g.ind_filter];
+    [enc setTexture:spec atIndex:2];
+    for (int pass = 0; pass < 2; pass++) {
+      const int step = pass ? 2 : 1;
+      [enc setTexture:pass ? g.gi_f[0] : gnext atIndex:0];
+      [enc setTexture:pass ? g.refl_f[0] : rnext atIndex:1];
+      [enc setTexture:g.gi_f[pass] atIndex:3];
+      [enc setTexture:g.refl_f[pass] atIndex:4];
+      [enc setBytes:&step length:sizeof(step) atIndex:5];
+      [enc dispatchThreads:grid threadsPerThreadgroup:tg];
+    }
     [enc endEncoding];
   }
   {
@@ -2200,8 +2313,8 @@ bool Indirect(plume::RenderCommandList* list, const IndirectInputs& in) {
     [re setFragmentTexture:g.ind_copy atIndex:0];
     [re setFragmentTexture:albedo atIndex:1];
     [re setFragmentTexture:spec atIndex:2];
-    [re setFragmentTexture:gnext atIndex:3];
-    [re setFragmentTexture:rnext atIndex:4];
+    [re setFragmentTexture:g.gi_f[1] atIndex:3];
+    [re setFragmentTexture:g.refl_f[1] atIndex:4];
     [re setFragmentTexture:depth atIndex:5];
     [re setFragmentTexture:g.forward_vis atIndex:6];
     [re setFragmentTexture:g.sun_tint && g.depth_keep_frame == in.frame && g.before_frame == in.frame ? g.sun_tint : g.no_spec
