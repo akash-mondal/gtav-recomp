@@ -483,6 +483,12 @@ float3 IndWorld(depth2d<float> depth, constant IndirectParams& p, int2 q) {
   return w.xyz / w.w;
 }
 
+// A texture of another resolution (the specular, the albedo) at a pixel of the depth.
+float4 AtDepthPixel(texture2d<float> t, constant IndirectParams& p, float2 dpos) {
+  int2 size = int2(t.get_width(), t.get_height());
+  return t.read(uint2(clamp(int2(dpos * float2(size) / float2(p.full)), int2(0), size - 1)));
+}
+
 // The scene's colour where a hit point is seen, or w = 0.
 float4 SeenAt(float3 X, texture2d<float> scene, depth2d<float> depth, constant IndirectParams& p) {
   float4 c = float4(X, 1.0) * p.vp;
@@ -536,7 +542,7 @@ kernel void IndirectTrace(depth2d<float> depth [[texture(0)]],
   }
   gi_out.write(float4(gi * 0.5, dist), gid);
   // Reflection: the mirror direction spread by the surface's roughness (specular gloss, G).
-  float4 sp = spec.read(uint2(q));
+  float4 sp = AtDepthPixel(spec, p, float2(q) + 0.5);
   float rough = clamp(1.0 - sp.g, 0.02, 1.0);
   float3 R = reflect(-V, N);
   float2 u = fract(float2(0.7548777, 0.5698403) * float(p.frame % 64) + float2(noise) * float2(1.0, 1.618));
@@ -723,14 +729,20 @@ fragment float4 IndirectPS(VOut i [[stage_in]], texture2d<float> scene [[texture
   if (p.debug == 10) return float4(a * g * p.gi * 4.0, c.a);
   if (p.debug == 11) return float4(rw > 1e-4 ? r / rw : float3(1, 0, 1) * 0.0, c.a);
   if (rw > 1e-4) {
-    float4 sp = spec.read(uint2(q));
+    float4 sp = AtDepthPixel(spec, p, dpos);
     float3 V = normalize(p.eye.xyz - P);
-    float3 dxp = dfdx(P), dyp = dfdy(P);
-    float3 N = normalize(cross(dyp, dxp));
+    // (the normal from the depth's neighbours: screen derivatives repeat across a depth pixel)
+    float3 px1 = IndWorld(depth, p, q + int2(1, 0)), px0 = IndWorld(depth, p, q - int2(1, 0));
+    float3 py1 = IndWorld(depth, p, q + int2(0, 1)), py0 = IndWorld(depth, p, q - int2(0, 1));
+    float3 ex = length(px1 - P) < length(P - px0) ? px1 - P : P - px0;
+    float3 ey = length(py1 - P) < length(P - py0) ? py1 - P : P - py0;
+    float3 N = normalize(cross(ey, ex));
     if (dot(N, V) < 0.0) N = -N;
+    if (any(isnan(N))) N = V;
     float f = 0.04 + 0.96 * pow(1.0 - saturate(dot(N, V)), 5.0);
     float k = saturate(sp.r) * f * (rw / rv) * p.reflections;
-    outc = mix(outc, outc + r / rw, k);
+    float3 add = r / rw;
+    if (all(isfinite(add)) && isfinite(k)) outc = mix(outc, outc + add, k);
   }
   return float4(outc, c.a);
 }
