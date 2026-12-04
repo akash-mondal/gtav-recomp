@@ -32,15 +32,15 @@ REXCVAR_DEFINE_DOUBLE(gtav_rt_sun_radius, 0.5, "GTAV",
 REXCVAR_DEFINE_BOOL(gtav_rt_hybrid, false, "GTAV",
                     "Ray-traced sun shadows: keep the game's shadow cascades for what the ray tracing does not hold "
                     "(peds, vehicles, foliage). Live");
-REXCVAR_DEFINE_BOOL(gtav_rt_light_shadows, true, "GTAV",
+REXCVAR_DEFINE_BOOL(gtav_rt_light_shadows, false, "GTAV",
                     "Ray-traced shadows from local lights (street lights, lamps, neon, headlights): soft, from the "
                     "size of the lamp. Live");
 REXCVAR_DEFINE_INT32(gtav_rt_light_rays, 8, "GTAV", "Ray-traced local light shadows: rays per pixel (1-32)");
-REXCVAR_DEFINE_INT32(gtav_rt_max_lights, 32, "GTAV",
+REXCVAR_DEFINE_INT32(gtav_rt_max_lights, 8, "GTAV",
                      "Ray-traced local light shadows: at most this many lights a frame get them (first come)");
 REXCVAR_DEFINE_DOUBLE(gtav_rt_light_min_strength, 2.0, "GTAV",
                       "Ray-traced local light shadows: the faintest light (colour brightness x intensity) shadowed");
-REXCVAR_DEFINE_DOUBLE(gtav_rt_light_area_budget, 2.0, "GTAV",
+REXCVAR_DEFINE_DOUBLE(gtav_rt_light_area_budget, 1.0, "GTAV",
                       "Ray-traced local light shadows: the shadowed lights' screen areas together, in screens");
 REXCVAR_DEFINE_DOUBLE(gtav_rt_lamp_size, 0.15, "GTAV",
                       "Ray-traced local light shadows: the lamp's radius in metres (at least; larger lights larger), "
