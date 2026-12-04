@@ -38,6 +38,10 @@ REXCVAR_DEFINE_INT32(gtav_rt_max_lights, 32, "GTAV",
 REXCVAR_DEFINE_DOUBLE(gtav_rt_lamp_size, 0.2, "GTAV",
                       "Ray-traced local light shadows: the lamp's radius in metres (at least; larger lights larger), "
                       "bigger is softer");
+REXCVAR_DEFINE_BOOL(gtav_rt_ao, true, "GTAV", "Ray-traced ambient occlusion in place of GTA's SSAO");
+REXCVAR_DEFINE_INT32(gtav_rt_ao_rays, 4, "GTAV", "Ray-traced ambient occlusion: rays per pixel and frame (1-16)");
+REXCVAR_DEFINE_DOUBLE(gtav_rt_ao_radius, 1.5, "GTAV", "Ray-traced ambient occlusion: the rays' reach (metres)");
+REXCVAR_DEFINE_DOUBLE(gtav_rt_ao_strength, 1.0, "GTAV", "Ray-traced ambient occlusion: strength (0-1)");
 REXCVAR_DEFINE_INT32(gtav_rt_debug, 0, "GTAV",
                      "Ray-traced sun shadows (diagnostic): 2 all shadowed, 3 a world-space checker, 4 the cascades "
                      "alone, 5 the ray-traced visibility alone (hybrid), 6 the distance to the sun's occluder, "
@@ -318,6 +322,112 @@ kernel void LightVisibility(depth2d<float> depth [[texture(0)]],
   out.write(float4(1.0 - float(hit) / float(p.rays), dist, 0.0, 0.0), gid);
 }
 
+// Ambient occlusion (in place of GTA's SSAO): cosine-weighted rays over the hemisphere, up to a
+// radius, at the SSAO target's resolution; accumulated over frames and filtered like the sun's.
+struct AoParams {
+  float4x4 inv_vp;
+  float4x4 prev_vp;
+  float4 eye;     // xyz the camera, w the rays' reach
+  uint2 size;     // the occlusion's (the SSAO target's)
+  uint2 full;     // the scene depth's
+  uint frame;
+  uint rays;
+  uint history;
+  float strength;
+};
+
+float3 AoWorld(depth2d<float> depth, constant AoParams& p, int2 q) {
+  q = clamp(q, int2(0), int2(p.full) - 1);
+  float2 uv = (float2(q) + 0.5) / float2(p.full);
+  float4 w = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth.read(uint2(q)), 1.0) * p.inv_vp;
+  return w.xyz / w.w;
+}
+int2 AoPixel(constant AoParams& p, uint2 gid) {
+  return min(int2((float2(gid) + 0.5) * float2(p.full) / float2(p.size)), int2(p.full) - 1);
+}
+
+kernel void AoTrace(depth2d<float> depth [[texture(0)]],
+                    texture2d<float, access::write> out [[texture(1)]],
+                    instance_acceleration_structure scene [[buffer(0)]],
+                    constant AoParams& p [[buffer(1)]],
+                    device const Material* mats [[buffer(2)]],
+                    uint2 gid [[thread_position_in_grid]]) {
+  if (any(gid >= p.size)) return;
+  int2 q = AoPixel(p, gid);
+  if (depth.read(uint2(q)) <= 0.0) { out.write(float4(1.0, 1e6, 0.0, 0.0), gid); return; }
+  float3 P = AoWorld(depth, p, q);
+  float dist = length(P - p.eye.xyz);
+  float3 px1 = AoWorld(depth, p, q + int2(1, 0)), px0 = AoWorld(depth, p, q - int2(1, 0));
+  float3 py1 = AoWorld(depth, p, q + int2(0, 1)), py0 = AoWorld(depth, p, q - int2(0, 1));
+  float3 dx = length(px1 - P) < length(P - px0) ? px1 - P : P - px0;
+  float3 dy = length(py1 - P) < length(P - py0) ? py1 - P : P - py0;
+  float3 N = normalize(cross(dy, dx));
+  if (dot(N, p.eye.xyz - P) < 0.0) N = -N;
+  float3 t = normalize(abs(N.z) < 0.99 ? cross(N, float3(0, 0, 1)) : cross(N, float3(1, 0, 0)));
+  float3 b = cross(N, t);
+  float3 origin = P + N * (0.02 + 0.002 * dist);
+  float noise = Ign(float2(gid) + float(p.frame % 64) * 5.588238);
+  float open = 0.0;
+  for (uint i = 0; i < p.rays; i++) {
+    float2 u = fract(float2(0.7548777, 0.5698403) * float(i + (p.frame % 64) * p.rays) + noise);
+    float r = sqrt(u.x), a = 6.2831853 * u.y;
+    float3 dir = t * (r * cos(a)) + b * (r * sin(a)) + N * sqrt(max(1.0 - u.x, 0.0));
+    open += Occluded(ray(origin, dir, 0.0, p.eye.w), scene, mats) ? 0.0 : 1.0;
+  }
+  out.write(float4(open / float(p.rays), dist, 0.0, 0.0), gid);
+}
+
+kernel void AoTemporal(depth2d<float> depth [[texture(0)]],
+                       texture2d<float, access::read> raw [[texture(1)]],
+                       texture2d<float, access::read> history [[texture(2)]],
+                       texture2d<float, access::write> out [[texture(3)]],
+                       constant AoParams& p [[buffer(1)]],
+                       uint2 gid [[thread_position_in_grid]]) {
+  if (any(gid >= p.size)) return;
+  float4 c = raw.read(gid);
+  if (c.y > 1e5) { out.write(c, gid); return; }
+  float lo = c.x, hi = c.x;
+  for (int y = -1; y <= 1; y++)
+    for (int x = -1; x <= 1; x++) {
+      float4 n = raw.read(uint2(clamp(int2(gid) + int2(x, y), int2(0), int2(p.size) - 1)));
+      if (abs(n.y - c.y) < 0.05 * c.y + 0.1) lo = min(lo, n.x), hi = max(hi, n.x);
+    }
+  float result = c.x, count = 1.0;
+  if (p.history != 0) {
+    float4 pc = float4(AoWorld(depth, p, AoPixel(p, gid)), 1.0) * p.prev_vp;
+    if (pc.w > 1e-4) {
+      int2 pq = int2(float2(pc.x / pc.w * 0.5 + 0.5, 0.5 - pc.y / pc.w * 0.5) * float2(p.size));
+      if (all(pq >= int2(0)) && all(pq < int2(p.size))) {
+        float4 h = history.read(uint2(pq));
+        if (abs(h.y - c.y) < 0.03 * c.y + 0.05) {
+          count = min(h.z + 1.0, 24.0);
+          result = mix(clamp(h.x, lo - 0.15, hi + 0.15), c.x, 1.0 / count);
+        }
+      }
+    }
+  }
+  out.write(float4(result, c.y, count, 0.0), gid);
+}
+
+kernel void AoFilter(texture2d<float, access::read> in [[texture(0)]],
+                     texture2d<float, access::write> out [[texture(1)]],
+                     constant AoParams& p [[buffer(1)]],
+                     uint2 gid [[thread_position_in_grid]]) {
+  if (any(gid >= p.size)) return;
+  float4 c = in.read(gid);
+  if (c.y > 1e5) { out.write(float4(1.0), gid); return; }
+  float sum = 0.0, wsum = 0.0;
+  for (int y = -2; y <= 2; y++)
+    for (int x = -2; x <= 2; x++) {
+      float4 s = in.read(uint2(clamp(int2(gid) + int2(x, y), int2(0), int2(p.size) - 1)));
+      float w = exp(-abs(s.y - c.y) / (0.02 * c.y + 0.05)) * exp(-float(x * x + y * y) / 4.5);
+      sum += s.x * w;
+      wsum += w;
+    }
+  float ao = sum / max(wsum, 1e-5);
+  out.write(float4(mix(1.0, ao, p.strength)), gid);
+}
+
 struct VOut { float4 pos [[position]]; float2 uv; };
 vertex VOut FullscreenVS(uint id [[vertex_id]]) {
   VOut o;
@@ -370,6 +480,10 @@ fragment float4 LightAlphaPS(VOut i [[stage_in]], texture2d<float> vis [[texture
       wsum += w;
     }
   return float4(0.0, 0.0, 0.0, sum / max(wsum, 1e-5));
+}
+// The occlusion into the SSAO target (its red channel, 1: open).
+fragment float4 AoWritePS(VOut i [[stage_in]], texture2d<float> ao [[texture(0)]]) {
+  return float4(ao.read(uint2(i.pos.xy)).x);
 }
 // The target's alpha as it was before the lights (restored after them).
 fragment float4 RestoreAlphaPS(VOut i [[stage_in]], texture2d<float> saved [[texture(0)]]) {
@@ -435,6 +549,10 @@ struct State {
   bool ok = false;
   id<MTLDevice> device = nil;
   id<MTLComputePipelineState> visibility = nil, temporal = nil, filter = nil;
+  id<MTLComputePipelineState> ao_trace = nil, ao_temporal = nil, ao_filter = nil;
+  id<MTLTexture> ao_raw = nil, ao_history[2] = {}, ao_out = nil;
+  uint32_t ao_index = 0;
+  uint64_t ao_frame = ~0ull;
   id<MTLTexture> depth = nil;  // this frame's scene depth (the upsampling's)
   id<MTLLibrary> library = nil;
   std::unordered_map<uint64_t, id<MTLRenderPipelineState>> pipelines;  // by function, pixel format, mask
@@ -502,9 +620,12 @@ void Init() {
   g.visibility = [g.device newComputePipelineStateWithFunction:[g.library newFunctionWithName:@"SunVisibility"] error:&error];
   g.filter = [g.device newComputePipelineStateWithFunction:[g.library newFunctionWithName:@"SunFilter"] error:&error];
   g.temporal = [g.device newComputePipelineStateWithFunction:[g.library newFunctionWithName:@"SunTemporal"] error:&error];
+  g.ao_trace = [g.device newComputePipelineStateWithFunction:[g.library newFunctionWithName:@"AoTrace"] error:&error];
+  g.ao_temporal = [g.device newComputePipelineStateWithFunction:[g.library newFunctionWithName:@"AoTemporal"] error:&error];
+  g.ao_filter = [g.device newComputePipelineStateWithFunction:[g.library newFunctionWithName:@"AoFilter"] error:&error];
   g.light_visibility = [g.device newComputePipelineStateWithFunction:[g.library newFunctionWithName:@"LightVisibility"]
                                                                error:&error];
-  if (!g.visibility || !g.filter || !g.temporal || !g.light_visibility) {
+  if (!g.visibility || !g.filter || !g.temporal || !g.light_visibility || !g.ao_trace || !g.ao_temporal || !g.ao_filter) {
     REXLOG_ERROR("[rt] compute pipelines failed: {}", error ? error.localizedDescription.UTF8String : "?");
     return;
   }
@@ -533,7 +654,7 @@ void Init() {
 
 // Full-screen pass into the target: MultiplyPS blended dst * src (as the game's shadow pass,
 // 06000400), or CombinePS written as is; only the game pass's channels (plume mask bits).
-enum class Pass : uint32_t { kMultiply, kCombine, kLightAlpha, kRestoreAlpha };
+enum class Pass : uint32_t { kMultiply, kCombine, kLightAlpha, kRestoreAlpha, kAoWrite };
 id<MTLRenderPipelineState> TargetPipeline(Pass pass, MTLPixelFormat format, uint32_t mask) {
   const bool combine = pass != Pass::kMultiply;  // (written as is, no blending)
   auto& p = g.pipelines[uint64_t(pass) << 40 | uint64_t(mask) << 32 | uint32_t(format)];
@@ -541,7 +662,8 @@ id<MTLRenderPipelineState> TargetPipeline(Pass pass, MTLPixelFormat format, uint
   MTLRenderPipelineDescriptor* d = [MTLRenderPipelineDescriptor new];
   d.vertexFunction = [g.library newFunctionWithName:@"FullscreenVS"];
   NSString* fragment = pass == Pass::kMultiply ? @"MultiplyPS" : pass == Pass::kCombine ? @"CombinePS"
-                       : pass == Pass::kLightAlpha ? @"LightAlphaPS" : @"RestoreAlphaPS";
+                       : pass == Pass::kLightAlpha ? @"LightAlphaPS" : pass == Pass::kAoWrite ? @"AoWritePS"
+                                                                                               : @"RestoreAlphaPS";
   d.fragmentFunction = [g.library newFunctionWithName:fragment];
   d.colorAttachments[0].pixelFormat = format;
   d.colorAttachments[0].writeMask = (mask & 1 ? MTLColorWriteMaskRed : 0) | (mask & 2 ? MTLColorWriteMaskGreen : 0) |
@@ -1213,11 +1335,93 @@ void FinishSunShadows(plume::RenderCommandList* list) {
         const auto* y = static_cast<const uint8_t*>(ab.contents);
         write("rt_cascades.pgm", [&](size_t i) { return x[i * 4 + 3] ? float(y[i * 4 + 3]) / float(x[i * 4 + 3]) : 1.0f; });
         write("rt_before.pgm", [&](size_t i) { return float(x[i * 4 + 3]) / 255.0f; });
+        write("rt_before_r.pgm", [&](size_t i) { return float(x[i * 4 + 0]) / 255.0f; });
+        write("rt_before_g.pgm", [&](size_t i) { return float(x[i * 4 + 1]) / 255.0f; });
+        write("rt_before_b.pgm", [&](size_t i) { return float(x[i * 4 + 2]) / 255.0f; });
       }
     }];
   }
   DrawToTarget(cb, target, TargetPipeline(Pass::kCombine, target.pixelFormat, g.pending_mask), p->full[0], p->full[1],
                p, sizeof(Params), true);
+}
+
+bool AmbientOcclusion(plume::RenderCommandList* list, const AoInputs& in) {
+  if (!Available() || !REXCVAR_GET(gtav_rt_ao) || !in.target || !in.depth || !in.width || !in.height) return false;
+  std::lock_guard lock(g.mutex);
+  if (g.ao_frame == in.frame) return false;
+  id<MTLTexture> target = (__bridge id<MTLTexture>)in.target->getNativeHandle();
+  id<MTLTexture> depth = (__bridge id<MTLTexture>)in.depth->getNativeHandle();
+  if (!target || !depth || target.sampleCount != 1) return false;
+  id<MTLRenderPipelineState> write = TargetPipeline(Pass::kAoWrite, target.pixelFormat, 1);
+  if (!write) return false;
+  id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)list->beginExternalEncoding();
+  if (!cb) return false;
+  if (g.scene_frame != in.frame) std::memcpy(g.cam_vp, in.view_proj, sizeof(g.cam_vp));
+  if (!BuildScene(cb, in.frame)) return false;
+  g.ao_frame = in.frame;
+  const uint32_t w = in.width, h = in.height;
+  if (!g.ao_out || g.ao_out.width != w || g.ao_out.height != h) {
+    g.ao_raw = MakeTexture(MTLPixelFormatRG32Float, w, h);
+    g.ao_history[0] = MakeTexture(MTLPixelFormatRGBA32Float, w, h);
+    g.ao_history[1] = MakeTexture(MTLPixelFormatRGBA32Float, w, h);
+    g.ao_out = MakeTexture(MTLPixelFormatR16Float, w, h);
+  }
+  struct {
+    float inv_vp[16], prev_vp[16];
+    float eye[4];
+    uint32_t size[2], full[2], frame, rays, history;
+    float strength;
+  } p = {};
+  float eye[3];
+  if (!InverseViewProj(in.view_proj, p.inv_vp, eye)) return false;
+  for (int r = 0; r < 4; r++)
+    for (int c = 0; c < 4; c++) p.prev_vp[c * 4 + r] = in.prev_view_proj[r * 4 + c];
+  p.eye[0] = eye[0], p.eye[1] = eye[1], p.eye[2] = eye[2];
+  p.eye[3] = float(std::clamp(REXCVAR_GET(gtav_rt_ao_radius), 0.1, 20.0));
+  p.size[0] = w, p.size[1] = h;
+  p.full[0] = uint32_t(depth.width), p.full[1] = uint32_t(depth.height);
+  if (in.depth_width && in.depth_height) p.full[0] = in.depth_width, p.full[1] = in.depth_height;
+  p.frame = uint32_t(in.frame);
+  p.rays = uint32_t(std::clamp(REXCVAR_GET(gtav_rt_ao_rays), 1, 16));
+  p.history = in.history ? 1 : 0;
+  p.strength = float(std::clamp(REXCVAR_GET(gtav_rt_ao_strength), 0.0, 1.0));
+  id<MTLTexture> prev = g.ao_history[g.ao_index], next = g.ao_history[g.ao_index ^ 1];
+  g.ao_index ^= 1;
+  {
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    MTLSize tg = MTLSizeMake(8, 8, 1), grid = MTLSizeMake(w, h, 1);
+    [enc setComputePipelineState:g.ao_trace];
+    [enc setTexture:depth atIndex:0];
+    [enc setTexture:g.ao_raw atIndex:1];
+    [enc setAccelerationStructure:g.scenes[g.scene_slot] atBufferIndex:0];
+    [enc setBytes:&p length:sizeof(p) atIndex:1];
+    for (id<MTLAccelerationStructure> s in g.scene_structures) [enc useResource:s usage:MTLResourceUsageRead];
+    [enc setBuffer:g.material_buffers[g.scene_slot] offset:0 atIndex:2];
+    UseSceneResources(enc);
+    [enc dispatchThreads:grid threadsPerThreadgroup:tg];
+    [enc setComputePipelineState:g.ao_temporal];
+    [enc setTexture:g.ao_raw atIndex:1];
+    [enc setTexture:prev atIndex:2];
+    [enc setTexture:next atIndex:3];
+    [enc dispatchThreads:grid threadsPerThreadgroup:tg];
+    [enc setComputePipelineState:g.ao_filter];
+    [enc setTexture:next atIndex:0];
+    [enc setTexture:g.ao_out atIndex:1];
+    [enc dispatchThreads:grid threadsPerThreadgroup:tg];
+    [enc endEncoding];
+  }
+  MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+  rp.colorAttachments[0].texture = target;
+  rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
+  rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+  id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
+  [re setRenderPipelineState:write];
+  MTLViewport vp = {0, 0, double(w), double(h), 0, 1};
+  [re setViewport:vp];
+  [re setFragmentTexture:g.ao_out atIndex:0];
+  [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+  [re endEncoding];
+  return true;
 }
 
 bool ShadowLight(plume::RenderCommandList* list, const LightInputs& in) {

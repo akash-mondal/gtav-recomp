@@ -84,6 +84,19 @@ struct LightInputs {
 bool ShadowLight(plume::RenderCommandList* list, const LightInputs& in);
 void EndLights(plume::RenderCommandList* list);
 
+// Ray-traced ambient occlusion written over GTA's SSAO result (its 640x360 target's red channel,
+// after the game's last SSAO draw). False: nothing done.
+struct AoInputs {
+  plume::RenderTexture* target = nullptr;  // the SSAO target
+  plume::RenderTexture* depth = nullptr;   // the scene's depth
+  uint32_t width = 0, height = 0;          // the target's pixels used
+  uint32_t depth_width = 0, depth_height = 0;  // the depth's pixels used (the scene's size)
+  float view_proj[16] = {}, prev_view_proj[16] = {};
+  bool history = false;
+  uint64_t frame = 0;
+};
+bool AmbientOcclusion(plume::RenderCommandList* list, const AoInputs& in);
+
 // Ends the frame's instance list (after ApplySunShadows or when it did not run).
 void EndFrame();
 #else

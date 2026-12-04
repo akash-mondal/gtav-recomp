@@ -3355,6 +3355,8 @@ struct Backend::Impl {
   bool rt_sun_valid = false;
   uint64_t rt_shadow_frame = ~0ull;  // the frame the shadow pass was ray traced (once a frame)
   bool rt_finish = false;            // the hybrid: FinishSunShadows after this draw
+  RenderTarget* rt_ao_target = nullptr;  // GTA's SSAO result drew into it: ray-traced AO over it after the draw
+  bool rt_ao_float24 = false;
   // A ray-traced local light (raytrace::ShadowLight wrote its visibility into the light target's
   // alpha): the draw's colour blends src * dst alpha + dst in place of its own src + dst.
   uint32_t blend0_override = 0;
@@ -3550,7 +3552,8 @@ struct Backend::Impl {
                   "position type {}, no world {}, stream {}, world {}, no view-projection {}; derived {}, cut-outs {}", rt_skip[9], rt_skip[0],
                   rt_skip[1], rt_skip[2], rt_skip[3], rt_skip[4], rt_skip[5], rt_skip[6], rt_skip[7], rt_skip[8],
                   rt_skip[10], rt_derived, rt_cutouts);
-      REXLOG_INFO("[rt] skinned in 300 frames: {}", rt_skinned);
+      REXLOG_INFO("[rt] skinned in 300 frames: {}; light volume draws {}", rt_skinned, rt_light_draws);
+      rt_light_draws = 0;
       rt_cutouts = 0, rt_skinned = 0;
       REXLOG_INFO("[rt] shadow pass draws {}: no target {}, no camera {}, no sun {}, again {}; traced {}", rt_pass[0],
                   rt_pass[1], rt_pass[2], rt_pass[3], rt_pass[4], rt_pass[5]);
@@ -3904,6 +3907,27 @@ struct Backend::Impl {
       for (size_t i = 1; i + 1 < seq.size(); i++) tri(seq[0], seq[i], seq[i + 1]);
     }
     return !indices.empty();
+  }
+  void RtAmbientOcclusion(RenderCommandList* list, RenderTarget* target) {
+    RenderTarget* depth = Target(0, rt_ao_float24, true, 1280, 0, 720);
+    if (!depth || !depth->texture || depth->msaa) return;
+    raytrace::AoInputs in;
+    in.target = target->texture.get();
+    in.depth = depth->texture.get();
+    in.width = Sz(640, target->scale), in.height = Sz(360, target->scale);
+    in.depth_width = Sz(1280, depth->scale), in.depth_height = Sz(720, depth->scale);
+    std::memcpy(in.view_proj, taa.vp, sizeof(in.view_proj));
+    std::memcpy(in.prev_view_proj, taa.previous_vp, sizeof(in.prev_view_proj));
+    in.history = taa.previous;
+    in.frame = frame;
+    FlushClears(list, target);
+    Transition(list, target->texture.get(), RenderTextureLayout::COLOR_WRITE);
+    Transition(list, depth->texture.get(), RenderTextureLayout::DEPTH_READ);
+    InvalidateDrawState();
+    bound_fb = nullptr;
+    raytrace::AmbientOcclusion(list, in);
+    InvalidateDrawState();
+    bound_fb = nullptr;
   }
   bool RtSunShadows(RenderCommandList* list, const uint8_t* r, RenderTarget* target, bool hybrid) {
     RenderTarget* depth = Target(0, regs::Depth(r).float24, true, 1280, 0, 720);
@@ -6019,6 +6043,7 @@ struct Backend::Impl {
     }
     DrawRecord rec;
     rt_finish = false;
+    rt_ao_target = nullptr;
     if (DrawFront(list, f, d, rec)) {
       if (stream) {  // a worker finishes it
         std::memcpy(stream->AppendUser(kUserDraw, sizeof(rec)), &rec, sizeof(rec));
@@ -6029,6 +6054,10 @@ struct Backend::Impl {
         DrawBack(list, main_ctx, f, rec);
         if (dumping && main_ctx.draws != drawn) DumpAfterDraw(list, f.At(d.regs));
       }
+    }
+    if (rt_ao_target) {
+      RtAmbientOcclusion(list, rt_ao_target);
+      rt_ao_target = nullptr;
     }
     if (rt_finish) {  // the game's shadow pass drew: the hybrid's combine
       rt_finish = false;
@@ -6810,6 +6839,12 @@ struct Backend::Impl {
       else if (!taa.camera) rt_pass[2]++;
       else if (!rt_sun_valid) rt_pass[3]++;
       else if (rt_shadow_frame == frame) rt_pass[4]++;
+    }
+    // GTA's SSAO: its last pass (ps 9B9F1503, 640x360) holds the occlusion the lighting reads.
+    if (rt_on && !stream && d.ps_hash == 0x9B9F150344443E3Eull && count && color[0] && color[0]->texture && taa.camera &&
+        !color[0]->msaa) {
+      rt_ao_target = color[0];
+      rt_ao_float24 = regs::Depth(r).float24;
     }
     // (its variants: the same full-screen vertex shader, alpha only, multiplied in)
     const bool shadow_pass = d.ps_hash == 0x5416149FB75EBA3Bull ||
