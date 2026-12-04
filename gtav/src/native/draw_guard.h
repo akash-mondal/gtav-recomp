@@ -23,6 +23,9 @@ namespace gtav::native::draw_guard {
 
 // --gtav_native_draw_guard (macOS/iOS by default).
 bool Enabled();
+// A fingerprint of the write faults seen on [physical, physical + size)'s pages: unchanged means
+// no write reached a protected page of it since (the game thread's buffer samples are reused).
+uint64_t WriteEpochs(uint32_t physical, uint32_t size);
 
 // Game thread, at each draw: [physical, physical + size) is read by a draw of `frame` (the frame
 // being built).

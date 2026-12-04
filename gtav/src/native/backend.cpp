@@ -243,7 +243,7 @@ REXCVAR_DEFINE_DOUBLE(gtav_native_hdr_peak, 6.0, "GTAV",
 REXCVAR_DEFINE_BOOL(gtav_native_cmaa2, true, "GTAV",
                     "Metal: CMAA2 anti-aliasing of the scene before the MetalFX spatial upscaler "
                     "(gtav_native_metalfx_aa 5-7), which keeps jagged edges as they are. Live");
-REXCVAR_DEFINE_BOOL(gtav_native_metalfx_framegen, true, "GTAV",
+REXCVAR_DEFINE_BOOL(gtav_native_metalfx_framegen, false, "GTAV",
                     "Metal (macOS/iOS 26): MetalFX frame generation, a frame interpolated between each two of "
                     "the game's (30 fps shown as 60), the HUD and menus laid over it unmoved. Needs MetalFX "
                     "anti-aliasing (its depth and motion). Live");
@@ -3123,6 +3123,9 @@ struct Backend::Impl {
     // A cut (the camera jumped): no history.
     if (!reset && (std::fabs(reproject[12]) > 0.5f || std::fabs(reproject[13]) > 0.5f)) reset = true;
     taa.reset = reset;
+    static const bool frame_log = std::getenv("GTAV_RT_FRAMELOG") != nullptr;
+    if (frame_log)
+      REXLOG_INFO("[taa] frame {}: reset {} reproject ({:.2f},{:.2f})", frame, reset, reproject[12], reproject[13]);
     if (taa.camera) CameraProjection();
 
     // GTAV_TAA_DEBUG (bring-up): 1 history reset every frame, 2 no MetalFX (output = the scene),
@@ -3874,6 +3877,13 @@ struct Backend::Impl {
     RtAdd(d, pos, tkey, world, textured ? &material : nullptr);
   }
   uint64_t rt_cutouts = 0, rt_skinned = 0, rt_glass = 0;
+  struct SkinTopo {
+    std::vector<uint32_t> indices;
+    std::vector<float> uvs;
+    uint32_t first = 0, vertices = 0;
+    uint64_t frame = 0;
+  };
+  std::unordered_map<uint64_t, SkinTopo> rt_skin_topo;  // skinned meshes' triangles (RtSkin)
   std::unordered_map<uint64_t, uint32_t> rt_skin_seen;  // this frame's skinned draws of each mesh
   uint64_t rt_skin_frame = ~0ull;
   // A skinned draw's vertices as its vertex shader places them (GTA's: bones at c64 + 3 x index,
@@ -3890,10 +3900,35 @@ struct Backend::Impl {
     if (std::fabs(ew) < 1e-12) return;
     const double dx = world[12] - rt_inv_vp[8] / ew, dy = world[13] - rt_inv_vp[9] / ew, dz = world[14] - rt_inv_vp[10] / ew;
     if (dx * dx + dy * dy + dz * dz > 120.0 * 120.0) return;
-    std::vector<float> positions, uvs;
-    std::vector<uint32_t> indices;
-    uint32_t first = 0;
-    if (!RtReadMesh(d, pos, material, positions, indices, material ? &uvs : nullptr, &first)) return;
+    // The mesh's triangles and texture coordinates once (they do not move); its positions each frame.
+    auto& topo = rt_skin_topo[key];
+    std::vector<float> positions;
+    if (topo.indices.empty() || topo.frame + 600 < frame) {
+      topo = {};
+      if (!RtReadMesh(d, pos, material, positions, topo.indices, material ? &topo.uvs : nullptr, &topo.first)) {
+        rt_skin_topo.erase(key);
+        return;
+      }
+      topo.vertices = uint32_t(positions.size() / 3);
+    } else {
+      const auto& e = d.elements[pos];
+      const StreamBinding sb = d.streams[e.stream];
+      const uint64_t avail = sb.stride && sb.size > sb.offset ? (sb.size - sb.offset) / sb.stride : 0;
+      const uint8_t* vp = sb.address ? REX_KERNEL_MEMORY()->TranslatePhysical(sb.address + sb.offset) : nullptr;
+      if (!vp || uint64_t(topo.first) + topo.vertices > avail) return;
+      positions.resize(size_t(topo.vertices) * 3);
+      for (uint32_t v = 0; v < topo.vertices; v++)
+        for (int k = 0; k < 3; k++) {
+          uint32_t w;
+          std::memcpy(&w, vp + size_t(topo.first + v) * sb.stride + e.offset + 4 * k, 4);
+          const float fv = std::bit_cast<float>(SwapWord(w, sb.endian));
+          positions[size_t(v) * 3 + k] = std::isfinite(fv) ? fv : 0.0f;
+        }
+    }
+    topo.frame = frame;
+    const uint32_t first = topo.first;
+    const std::vector<uint32_t>& indices = topo.indices;
+    const std::vector<float>& uvs = topo.uvs;
     const uint8_t* c = f.At(d.vs_consts);
     float reg[192][4];
     for (int i = 0; i < 192; i++)
@@ -4148,6 +4183,10 @@ struct Backend::Impl {
     in.frame = frame;
     in.write_mask = regs::Read(r, regs::RB_COLOR_MASK) & 0xF;
     rt_scene_w = in.width, rt_scene_h = in.height;
+    static const bool frame_log = std::getenv("GTAV_RT_FRAMELOG") != nullptr;
+    if (frame_log)
+      REXLOG_INFO("[rt] shadow frame {}: sun ({:.3f},{:.3f},{:.3f}) size {}x{} depth scale {} target scale {} history {}", frame,
+                  in.sun_dir[0], in.sun_dir[1], in.sun_dir[2], in.width, in.height, depth->scale, target->scale, in.history);
     rt_depth_float24 = regs::Depth(r).float24;
     std::memcpy(rt_sun_dir, in.sun_dir, sizeof(rt_sun_dir));
     FlushClears(list, target);
@@ -4314,6 +4353,58 @@ struct Backend::Impl {
   }
 
   // The scene's view-projection from a scene draw's world and world-view-projection matrices.
+  // The camera from more of the frame's first scene draws: a first draw whose gWorld and
+  // gWorldViewProj disagree (seen in vehicles) gave the whole frame a wrong camera (every ray-traced
+  // shadow from the wrong place, the anti-aliasing history reset). The view-projection most of them
+  // agree on wins.
+  static constexpr int kCamVotes = 8;
+  float cam_votes[kCamVotes][16];
+  int cam_votes_n = 0;
+  uint64_t cam_fixes = 0;
+  static bool SameVp(const float* a, const float* b) {
+    float scale = 1e-6f, diff = 0;
+    for (int i = 0; i < 16; i++) scale = std::max(scale, std::fabs(a[i])), diff = std::max(diff, std::fabs(a[i] - b[i]));
+    return diff < scale * 1e-3f;
+  }
+  bool CameraFrom(const FramePacket& f, const DrawCommand& d, float* vp) {
+    if (!d.vs_consts) return false;
+    if (d.vs_use) {
+      auto covered = [&](uint16_t first, uint16_t count) {
+        for (const auto& run : d.vs_use->runs)
+          if (run.first <= first && run.first + run.count >= first + count) return true;
+        return false;
+      };
+      if (!covered(0, 4) || !covered(8, 4)) return false;
+    }
+    const uint8_t* c = f.At(d.vs_consts);
+    float w[16], wvp[16], iw[16];
+    for (int i = 0; i < 16; i++) {
+      uint32_t a = be32(c + 4 * i), b = be32(c + 128 + 4 * i);
+      std::memcpy(&w[i], &a, 4);
+      std::memcpy(&wvp[i], &b, 4);
+    }
+    if (std::fabs(w[3]) > 1e-3f || std::fabs(w[7]) > 1e-3f || std::fabs(w[11]) > 1e-3f || std::fabs(w[15] - 1.0f) > 1e-3f)
+      return false;
+    for (float v : wvp)
+      if (!std::isfinite(v)) return false;
+    if (!MatInvert(w, iw)) return false;
+    MatMul(iw, wvp, vp);
+    return true;
+  }
+  void VoteCamera(const FramePacket& f, const DrawCommand& d) {
+    float vp[16];
+    if (!CameraFrom(f, d, vp)) return;
+    std::memcpy(cam_votes[cam_votes_n++], vp, sizeof(vp));
+    int agree_current = SameVp(vp, taa.vp) ? 1 : 0, agree_new = 0;
+    for (int i = 0; i < cam_votes_n; i++) {
+      agree_current += SameVp(cam_votes[i], taa.vp);
+      agree_new += SameVp(cam_votes[i], vp);
+    }
+    if (!SameVp(vp, taa.vp) && agree_new >= 3 && agree_new > agree_current) {
+      std::memcpy(taa.vp, vp, sizeof(vp));
+      if (cam_fixes++ < 20) REXLOG_INFO("[native] camera from the frame's first draw replaced (most draws disagree), frame {}", frame);
+    }
+  }
   void CaptureCamera(const FramePacket& f, const DrawCommand& d) {
     if (!d.vs_consts) return;
     if (d.vs_use) {  // only the registers the shader reads were copied: it must read c0-c3 and c8-c11
@@ -6986,6 +7077,7 @@ struct Backend::Impl {
     }
     const bool scene_draw = !taa.camera || taa.active ? SceneDraw(r, dc, depth) : false;
     if (scene_draw && !taa.camera) CaptureCamera(f, d);  // (also without anti-aliasing: captures, track log)
+    else if (scene_draw && cam_votes_n < kCamVotes) VoteCamera(f, d);
     if (scene_draw && taa.active && !taa.spatial && (dc & 1)) CaptureObject(f, d, regs::Read(r, regs::RB_STENCILREFMASK));
     if (scene_draw && (dc & 4) && rt_survey) RtSurvey(f, d);  // (depth writes: the G-buffer and shadows' casters)
     // Ray-traced shadows: the world's opaque geometry, from the G-buffer and the shadow cascades
@@ -7034,13 +7126,34 @@ struct Backend::Impl {
       REXLOG_INFO("[sunlog]{}", line);
     }
     // The sun's direction (towards it) from the deferred sun lighting (ps 2BEC04EC: -c224).
-    if (rt_on && d.ps_hash == 0x2BEC04ECC14C6938ull && d.ps_consts) {
-      const uint8_t* pc = f.At(d.ps_consts);
-      for (int k = 0; k < 3; k++) {
-        const uint32_t v = be32(pc + 224 * 16 + 4 * k);
-        rt_sun[k] = -std::bit_cast<float>(v);
+    if (rt_on && d.ps_hash == 0x2BEC04ECC14C6938ull && std::getenv("GTAV_RT_SKIPS") &&
+        !(regs::Surface(r).pitch == 1280 && color[0] && color[0]->width >= 1280)) {
+      static int n = 0;
+      if (n++ < 10) {
+        const uint8_t* pc = d.ps_consts ? f.At(d.ps_consts) : nullptr;
+        REXLOG_INFO("[rt] sun lighting draw elsewhere: pitch {} target {}x{} c224 ({:.3f},{:.3f},{:.3f})", regs::Surface(r).pitch,
+                    color[0] ? color[0]->width : 0, color[0] ? color[0]->height : 0,
+                    pc ? std::bit_cast<float>(be32(pc + 224 * 16)) : 0.0f, pc ? std::bit_cast<float>(be32(pc + 224 * 16 + 4)) : 0.0f,
+                    pc ? std::bit_cast<float>(be32(pc + 224 * 16 + 8)) : 0.0f);
       }
-      rt_sun_valid = std::isfinite(rt_sun[0]) && (rt_sun[0] != 0 || rt_sun[1] != 0 || rt_sun[2] != 0);
+    }
+    // (only the main scene's: the same shader also lights the vehicles' reflection maps, with
+    // other constants, and a frame that took those traced every shadow towards a wrong sun)
+    if (rt_on && d.ps_hash == 0x2BEC04ECC14C6938ull && d.ps_consts && regs::Surface(r).pitch == 1280 &&
+        color[0] && color[0]->width >= 1280) {
+      const uint8_t* pc = f.At(d.ps_consts);
+      float sun[3];
+      for (int k = 0; k < 3; k++) sun[k] = -std::bit_cast<float>(be32(pc + 224 * 16 + 4 * k));
+      const float len = std::sqrt(sun[0] * sun[0] + sun[1] * sun[1] + sun[2] * sun[2]);
+      if (std::isfinite(len) && len > 0.5f && len < 2.0f) {
+        static const bool sun_jumps = std::getenv("GTAV_RT_SKIPS") != nullptr;
+        const float dot = (sun[0] * rt_sun[0] + sun[1] * rt_sun[1] + sun[2] * rt_sun[2]) / len;
+        if (sun_jumps && rt_sun_valid && dot < 0.99f)
+          REXLOG_INFO("[rt] sun direction jumped at frame {}: ({:.3f},{:.3f},{:.3f}) -> ({:.3f},{:.3f},{:.3f})", frame,
+                      rt_sun[0], rt_sun[1], rt_sun[2], sun[0], sun[1], sun[2]);
+        std::memcpy(rt_sun, sun, sizeof(sun));
+        rt_sun_valid = true;
+      }
       // its colour (c226) and the natural ambient above and below (c37, c38): what a ray's hit is lit by
       for (int k = 0; k < 3; k++) {
         rt_light_consts[k] = std::bit_cast<float>(be32(pc + 226 * 16 + 4 * k));
@@ -9664,6 +9777,7 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
                       : taa_preset == 9 ? std::min(1.0f, s.rs)
                                         : std::max(1.0f, std::round(kTaaScale[taa_preset] * s.rs * 16.0f)) / 16.0f;
   s.taa.camera = false;
+  s.cam_votes_n = 0;
   s.taa.has_view_inverse = false;
   s.taa.resolve_command = ~size_t(0);
   if (s.taa.active) {
@@ -9731,10 +9845,13 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
     s.current_command = ci;
     if (slow_step && ci % slow_step == slow_step / 2)
       std::this_thread::sleep_for(std::chrono::microseconds(slow_ms * 1000 / 16));
-    const auto command_start = SlowClock::now();
+    // (timed on the profiled frames only, every 8th: two clock reads a command were ~10% of recording)
+    const bool timed = s.prof.on;
+    const auto command_start = timed ? SlowClock::now() : SlowClock::time_point{};
     struct CommandTimer {  // charges the command's time on every path out of this iteration
       double* kind_ms; double* slowest_ms; size_t* slowest; size_t ci; uint32_t kind; SlowClock::time_point t;
       ~CommandTimer() {
+        if (t == SlowClock::time_point{}) return;
         const double ms = std::chrono::duration<double, std::milli>(SlowClock::now() - t).count();
         kind_ms[kind & 3] += ms;
         if (ms > *slowest_ms) *slowest_ms = ms, *slowest = ci;
@@ -9795,6 +9912,7 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
   s.RtEndLights(list);  // (lights were the last colour draws)
   s.rt_deferred.clear();
   if (s.rt_view_meshes.size() > 200000) s.rt_view_meshes.clear();
+  if (s.rt_skin_topo.size() > 20000) s.rt_skin_topo.clear();
   if (s.rt_mesh_world.size() > 200000) s.rt_mesh_world.clear();
   raytrace::EndFrame();
   s.taa.previous_objects.swap(s.taa.objects);

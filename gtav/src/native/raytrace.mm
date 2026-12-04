@@ -9,6 +9,7 @@
 #include <rex/logging.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -22,9 +23,9 @@
 REXCVAR_DEFINE_BOOL(gtav_rt_shadows, true, "GTAV",
                     "Ray-traced sun shadows (Metal, devices with hardware ray tracing): soft shadows that sharpen "
                     "towards the contact, from the world's geometry in place of the shadow cascades. Live");
-REXCVAR_DEFINE_BOOL(gtav_rt_shadow_half, false, "GTAV",
+REXCVAR_DEFINE_BOOL(gtav_rt_shadow_half, true, "GTAV",
                     "Ray-traced sun shadows at half resolution (faster, softer edges)");
-REXCVAR_DEFINE_INT32(gtav_rt_shadow_rays, 8, "GTAV", "Ray-traced sun shadows: rays per pixel and frame (1-16)");
+REXCVAR_DEFINE_INT32(gtav_rt_shadow_rays, 6, "GTAV", "Ray-traced sun shadows: rays per pixel and frame (1-16)");
 REXCVAR_DEFINE_DOUBLE(gtav_rt_sun_radius, 0.5, "GTAV",
                       "Ray-traced sun shadows: the sun disc's angular radius in degrees (the real sun: 0.27); larger "
                       "makes the shadows softer away from the contact");
@@ -40,8 +41,8 @@ REXCVAR_DEFINE_INT32(gtav_rt_max_lights, 32, "GTAV",
 REXCVAR_DEFINE_DOUBLE(gtav_rt_lamp_size, 0.15, "GTAV",
                       "Ray-traced local light shadows: the lamp's radius in metres (at least; larger lights larger), "
                       "bigger is softer");
-REXCVAR_DEFINE_BOOL(gtav_rt_ao, false, "GTAV", "Ray-traced ambient occlusion in place of GTA's SSAO");
-REXCVAR_DEFINE_INT32(gtav_rt_ao_rays, 4, "GTAV", "Ray-traced ambient occlusion: rays per pixel and frame (1-16)");
+REXCVAR_DEFINE_BOOL(gtav_rt_ao, true, "GTAV", "Ray-traced ambient occlusion in place of GTA's SSAO");
+REXCVAR_DEFINE_INT32(gtav_rt_ao_rays, 2, "GTAV", "Ray-traced ambient occlusion: rays per pixel and frame (1-16)");
 REXCVAR_DEFINE_DOUBLE(gtav_rt_ao_radius, 1.5, "GTAV", "Ray-traced ambient occlusion: the rays' reach (metres)");
 REXCVAR_DEFINE_DOUBLE(gtav_rt_ao_strength, 1.0, "GTAV", "Ray-traced ambient occlusion: strength (0-1)");
 REXCVAR_DEFINE_BOOL(gtav_rt_gi, false, "GTAV", "Ray-traced indirect light (one diffuse bounce)");
@@ -150,6 +151,16 @@ bool Occluded(ray r, instance_acceleration_structure scene, device const Materia
     }
   }
   return q.get_committed_intersection_type() != intersection_type::none;
+}
+
+// Any solid hit (cut-outs and glass left out): the hardware's opaque traversal, no shader calls
+// per candidate (ambient occlusion: a leaf card's holes do not matter there).
+bool OccludedSolid(ray r, instance_acceleration_structure scene) {
+  intersector<triangle_data, instancing> isect;
+  isect.accept_any_intersection(true);
+  isect.assume_geometry_type(geometry_type::triangle);
+  isect.force_opacity(forced_opacity::opaque);
+  return isect.intersect(r, scene, 0x02).type != intersection_type::none;
 }
 
 // The light a shadow ray carries: 0 at an opaque hit, else the product of the glass it passes
@@ -510,7 +521,7 @@ kernel void AoTrace(depth2d<float> depth [[texture(0)]],
     float2 u = fract(float2(0.7548777, 0.5698403) * float(i + (p.frame % 64) * p.rays) + noise);
     float r = sqrt(u.x), a = 6.2831853 * u.y;
     float3 dir = t * (r * cos(a)) + b * (r * sin(a)) + N * sqrt(max(1.0 - u.x, 0.0));
-    open += Occluded(ray(origin, dir, 0.0, p.eye.w), scene, mats) ? 0.0 : 1.0;
+    open += OccludedSolid(ray(origin, dir, 0.0, p.eye.w), scene) ? 0.0 : 1.0;
   }
   out.write(float4(open / float(p.rays), dist, 0.0, 0.0), gid);
 }
@@ -1698,7 +1709,8 @@ bool BuildScene(id<MTLCommandBuffer> cb, uint64_t frame) {
     std::memcpy(&d.transformationMatrix, inst.m, sizeof(inst.m));
     d.options = mesh->cutout || mesh->glass ? MTLAccelerationStructureInstanceOptionNonOpaque
                                             : MTLAccelerationStructureInstanceOptionOpaque;
-    d.mask = inst.caster ? 0xFF : 0xFE;  // (bit 0: casts shadows)
+    // (bit 0: casts shadows; bit 1: solid, not a cut-out or glass: the hardware's opaque fast path)
+    d.mask = (inst.caster ? 0xFF : 0xFE) & (mesh->cutout || mesh->glass ? 0xFD : 0xFF);
     d.accelerationStructureIndex = slot_it->second;
   }
   for (DynMesh* dm : g.dynamic_frame) {
@@ -1723,7 +1735,7 @@ bool BuildScene(id<MTLCommandBuffer> cb, uint64_t frame) {
     mat.flags |= 2;
     std::memcpy(&d.transformationMatrix, dm->m, sizeof(dm->m));
     d.options = MTLAccelerationStructureInstanceOptionNonOpaque;
-    d.mask = dm->caster ? 0xFF : 0xFE;
+    d.mask = (dm->caster ? 0xFF : 0xFE) & (mesh->cutout || mesh->glass ? 0xFD : 0xFF);
     d.accelerationStructureIndex = slot_it->second;
   }
   if (!count) return false;
@@ -1747,6 +1759,10 @@ bool BuildScene(id<MTLCommandBuffer> cb, uint64_t frame) {
 
   g.scene_structures = structures;
   g.scene_resources = resources;
+  static const bool frame_log = std::getenv("GTAV_RT_FRAMELOG") != nullptr;
+  if (frame_log)
+    REXLOG_INFO("[rt] frame {}: scene {} instances ({} static kept, {} moving), {} structures, slot {}, size {} KB", frame, count,
+                g.instances.size(), g.dynamic_frame.size(), structures.count, slot, ss.accelerationStructureSize >> 10);
   g.scene_count = count;
   g.scene_ok = true;
   return true;
@@ -1761,6 +1777,17 @@ id<MTLCommandBuffer> Trace(plume::RenderCommandList* list, const ShadowInputs& i
   const uint32_t slot = uint32_t(in.frame % kSlots);
   std::memcpy(g.cam_vp, in.view_proj, sizeof(g.cam_vp));
   SetCamEye();
+  {  // a failed command buffer drops the frame's work, shadows and all: logged
+    const uint64_t f = in.frame;
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+      if (done.status == MTLCommandBufferStatusError) {
+        static std::atomic<int> n{0};
+        if (n++ < 30)
+          REXLOG_ERROR("[rt] frame {}: command buffer failed: {}", f,
+                       done.error ? done.error.localizedDescription.UTF8String : "?");
+      }
+    }];
+  }
   if (!BuildScene(cb, in.frame)) return nil;
   NSArray<id<MTLAccelerationStructure>>* structures = g.scene_structures;
   const uint32_t count = g.scene_count;

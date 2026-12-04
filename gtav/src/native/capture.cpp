@@ -84,6 +84,9 @@ extern std::atomic<int> gtav_android_render_tid;  // android_threads.cpp
 #endif
 
 REXCVAR_DECLARE(std::string, gtav_native);
+REXCVAR_DEFINE_BOOL(gtav_native_sample_memo, true, "GTAV",
+                    "Native renderer: a buffer's change fingerprint taken once a frame (reused while no write "
+                    "reached it)");
 REXCVAR_DEFINE_BOOL(gtav_native_snapshot_draws, false, "GTAV",
                     "Copy every draw's vertex and index data at the D3D call instead of reading guest "
                     "memory when the frame is recorded");
@@ -1032,6 +1035,26 @@ void FenceCopiesRecorded(uint64_t frame) {
 // Constant bytes per kind (fetch, vs, ps): {compared, copied}, logged every 300 frames.
 static uint64_t g_copy_bytes[3][2];
 
+// CaptureSample of a buffer, once a frame per buffer (draws reuse the meshes': 3-5 draws of each
+// across the G-buffer and the shadow cascades): reused while no write fault reached its pages
+// (draw_guard protects them from its first draw on). Its 16 cache misses were ~20% of the game's
+// render thread.
+static uint32_t SampleOnce(uint32_t physical, uint32_t size) {
+  const uint8_t* p = REX_KERNEL_MEMORY()->TranslatePhysical(physical);
+  if (!REXCVAR_GET(gtav_native_sample_memo) || !draw_guard::Enabled() || size > (2u << 20)) return CaptureSample(p, size);
+  struct Entry {
+    uint32_t physical = 0, size = 0, sample = 0;
+    uint64_t frame = ~0ull, epochs = 0;
+  };
+  static thread_local std::vector<Entry> memo(4096);
+  const uint64_t frame = g_frame.load(std::memory_order_relaxed);
+  Entry& e = memo[((physical >> 4) ^ (size * 2654435761u)) & 4095];
+  const uint64_t epochs = draw_guard::WriteEpochs(physical, size);
+  if (e.physical == physical && e.size == size && e.frame == frame && e.epochs == epochs) return e.sample;
+  e = {physical, size, CaptureSample(p, size), frame, epochs};
+  return e.sample;
+}
+
 static DrawCommand* RecordDraw(uint32_t device, bool indexed, uint32_t primitive, int32_t base_vertex,
                                uint32_t start, uint32_t count, bool is_inline = false) {
 #if defined(__ANDROID__)
@@ -1168,12 +1191,10 @@ static DrawCommand* RecordDraw(uint32_t device, bool indexed, uint32_t primitive
       d.streams[s].endian = word1 & 3;
       d.streams[s].offset = g_bound.streams[s][1];
       d.streams[s].stride = g_bound.streams[s][2];
-      d.streams[s].sample =
-          CaptureSample(REX_KERNEL_MEMORY()->TranslatePhysical(d.streams[s].address), d.streams[s].size);
+      d.streams[s].sample = SampleOnce(d.streams[s].address, d.streams[s].size);
     }
   }
-  if (d.indexed && d.index_address && !d.inline_index_size)
-    d.index_sample = CaptureSample(REX_KERNEL_MEMORY()->TranslatePhysical(d.index_address), d.index_size);
+  if (d.indexed && d.index_address && !d.inline_index_size) d.index_sample = SampleOnce(d.index_address, d.index_size);
   if (draw_guard::Enabled()) {  // write-protected until the renderer has read them
     const uint64_t frame = g_frame.load(std::memory_order_relaxed);
     for (const auto& sb : d.streams)

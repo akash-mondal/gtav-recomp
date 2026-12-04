@@ -89,10 +89,16 @@ struct SpinLock {
 };
 
 std::atomic<uint64_t> g_faults{0}, g_saves{0}, g_drops{0}, g_views{0}, g_runs{0};
+constexpr uint32_t kEpochCells = 1u << 16;  // 4 KB pages, folded
+std::atomic<uint32_t> g_epochs[kEpochCells];
 
 std::pair<uint32_t, uint32_t> OnWrite(void*, uint32_t physical, uint32_t length, bool) {
   if (physical >= kPhysicalSize || !length) return {physical, length};
   g_faults.fetch_add(1, std::memory_order_relaxed);
+  {  // (the written pages' epochs: WriteEpochs)
+    const uint32_t a = physical >> 12, b = uint32_t((uint64_t(physical) + length - 1) >> 12);
+    for (uint32_t pg = a; pg <= b; pg++) g_epochs[pg & (kEpochCells - 1)].fetch_add(1, std::memory_order_relaxed);
+  }
   const uint64_t building = g_building.load(std::memory_order_acquire);
   const uint64_t floor = g_floor.load(std::memory_order_acquire);
   const uint32_t first = physical >> kPageShift;
@@ -162,6 +168,15 @@ void Init() {
 }
 
 }  // namespace
+
+uint64_t WriteEpochs(uint32_t physical, uint32_t size) {
+  if (!size) return 0;
+  const uint32_t a = physical >> 12, b = uint32_t((uint64_t(physical) + size - 1) >> 12);
+  uint64_t h = 1469598103934665603ull;
+  for (uint32_t pg = a; pg <= b; pg++)
+    h = (h ^ g_epochs[pg & (kEpochCells - 1)].load(std::memory_order_relaxed)) * 1099511628211ull;
+  return h;
+}
 
 bool Enabled() {
   std::call_once(g_init, Init);
