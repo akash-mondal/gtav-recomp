@@ -81,6 +81,9 @@ constexpr const char* kSettings[] = {
     "gtav_rt_shadows",  // (hardware ray tracing: every ray-traced effect; off by default)
     "gtav_rt_light_shadows",
     "gtav_rt_headlight_shadows",
+    "gtav_lod_scale",
+    "gtav_shadow_cascade_scale",
+    "gtav_shadow_split_weight",
     "gtav_rt_hybrid",
     "gtav_rt_ao",
     "gtav_rt_gi",

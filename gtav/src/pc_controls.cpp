@@ -96,6 +96,14 @@ REX_EXTERN(sub_83527850);         // START_NEW_SCRIPT(name, stack size) (registe
 REXCVAR_DEFINE_BOOL(gtav_trace_cutscene_audio, false, "GTAV",
                     "Diagnostic: log the cutscene audio entity (0x83A320F8) state, its two stream slots and "
                     "their positions whenever they change (cutscene_audio_fix.cpp)");
+REXCVAR_DEFINE_DOUBLE(gtav_lod_scale, 1.0, "GTAV",
+                      "Level-of-detail distance scale: detailed models and props kept this many times further "
+                      "out (1: the Xbox's)");
+REXCVAR_DEFINE_DOUBLE(gtav_shadow_cascade_scale, 1.0, "GTAV",
+                      "Sun shadow cascades: their reach around the player scaled (1: the Xbox's)");
+REXCVAR_DEFINE_DOUBLE(gtav_shadow_split_weight, -1.0, "GTAV",
+                      "Sun shadow cascades: how their distances are spread, 0 even .. 1 bunched near the camera "
+                      "(-1: the game's)");
 REXCVAR_DEFINE_BOOL(gtav_debug_commands, false, "GTAV",
                     "Test hook: <exe>/logs/native_cmd is run on the script thread once per second "
                     "('kill' = SET_ENTITY_HEALTH(player, 0)) and deleted");
@@ -341,6 +349,25 @@ void Select(PPCContext& ctx, uint8_t* base, uint32_t ped, int request) {
 }
 
 }  // namespace
+
+// Draw distances (live): the level-of-detail scale and the sun's shadow cascades, applied every frame
+// from the frame limiter's hook (the LOD override lasts a frame; scripts and cutscenes reset the
+// cascades).
+void ApplyDrawDistances(PPCContext& ctx, uint8_t* base) {
+  const auto F = [](double v) { return std::bit_cast<uint32_t>(float(v)); };
+  if (const double lod = REXCVAR_GET(gtav_lod_scale); lod != 1.0 && lod > 0.0) {
+    static const uint32_t fn = NativeByName(base, "override_lodscale_this_frame");
+    if (fn) Call(ctx, base, At(base, fn), {F(lod)});
+  }
+  if (const double bounds = REXCVAR_GET(gtav_shadow_cascade_scale); bounds != 1.0 && bounds > 0.0) {
+    static const uint32_t fn = NativeByName(base, "cascade_shadows_set_cascade_bounds_scale");
+    if (fn) Call(ctx, base, At(base, fn), {F(bounds)});
+  }
+  if (const double weight = REXCVAR_GET(gtav_shadow_split_weight); weight >= 0.0) {
+    static const uint32_t fn = NativeByName(base, "cascade_shadows_set_split_z_exp_weight");
+    if (fn) Call(ctx, base, At(base, fn), {F(weight)});
+  }
+}
 
 REX_HOOK_RAW(sub_82CE9CA8) {
   const uint32_t call = ctx.r3.u32;

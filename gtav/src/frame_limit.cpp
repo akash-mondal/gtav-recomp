@@ -308,9 +308,12 @@ MainPriority* g_main_priority = nullptr;
 #endif
 }  // namespace
 
+void ApplyDrawDistances(PPCContext& ctx, uint8_t* base);  // pc_controls.cpp
+
 REX_EXTERN(__imp__sub_827B5878);
 REX_HOOK_RAW(sub_827B5878) {
   gtav::linux_threads::Note(gtav::linux_threads::kMain);
+  ApplyDrawDistances(ctx, base);
 #if defined(__APPLE__) && defined(__aarch64__)
   if (g_hitch_watch) g_hitch_watch->FrameStart();
 #endif
