@@ -3434,6 +3434,28 @@ struct Backend::Impl {
       for (int k = 0; k < 4; k++) col[k] = std::bit_cast<float>(be32(pc + 140 * 16 + 4 * k));
       in.strength = (0.2126f * col[0] + 0.7152f * col[1] + 0.0722f * col[2]) * col[3];
     }
+    // A vehicle's headlights: one light for both lamps, at c146 and c147 (within a metre or two of
+    // the light's centre and apart from each other), when the shader reads them.
+    if (d.ps_use) {
+      bool reads = false;
+      for (const auto& run : d.ps_use->runs) reads = reads || (run.first <= 146 && run.first + run.count >= 148);
+      if (reads) {
+        float a[3], b[3];
+        for (int k = 0; k < 3; k++) {
+          a[k] = std::bit_cast<float>(be32(pc + 146 * 16 + 4 * k));
+          b[k] = std::bit_cast<float>(be32(pc + 147 * 16 + 4 * k));
+        }
+        auto dist = [](const float* u, const float* v) {
+          return std::sqrt((u[0] - v[0]) * (u[0] - v[0]) + (u[1] - v[1]) * (u[1] - v[1]) + (u[2] - v[2]) * (u[2] - v[2]));
+        };
+        const float ab = dist(a, b), ac = dist(a, in.light), bc = dist(b, in.light);
+        if (std::isfinite(ab) && ab > 0.3f && ab < 3.0f && ac < 3.0f && bc < 3.0f) {
+          in.dual = true;
+          std::memcpy(in.lamp_a, a, sizeof(a));
+          std::memcpy(in.lamp_b, b, sizeof(b));
+        }
+      }
+    }
     if (!std::isfinite(in.light[0]) || !std::isfinite(in.light[1]) || !std::isfinite(in.light[2])) return false;
     in.frame = frame;
     FlushClears(list, target);
@@ -7213,6 +7235,29 @@ struct Backend::Impl {
       // GTAV_LIGHT_LIST=1 (diagnostic): every light of one frame in 300: shader, kind, range,
       // direction, colour x intensity, whether it was shadowed.
       static const bool light_list = std::getenv("GTAV_LIGHT_LIST") != nullptr;
+      // (diagnostic) draws that do not write depth whose pixel constants hold a point near the camera
+      // (not the camera itself): where the player's headlights are drawn.
+      if (light_list && count && frame % 300 == 150 && !(regs::Read(r, regs::RB_DEPTHCONTROL) & 4) && d.ps_consts &&
+          d.ps_use && taa.camera && (rt_inv_frame == frame || (MatInvertD(taa.vp, rt_inv_vp) && (rt_inv_frame = frame, true)))) {
+        const double ew = rt_inv_vp[11];
+        if (std::fabs(ew) > 1e-12) {
+          const double ex = rt_inv_vp[8] / ew, ey = rt_inv_vp[9] / ew, ez = rt_inv_vp[10] / ew;
+          const uint8_t* pc = f.At(d.ps_consts);
+          std::string hits;
+          for (const auto& run : d.ps_use->runs)
+            for (uint32_t reg = run.first; reg < uint32_t(run.first + run.count) && reg < 256; reg++) {
+              float v[3];
+              for (int k = 0; k < 3; k++) v[k] = std::bit_cast<float>(be32(pc + reg * 16 + 4 * k));
+              const double dx = v[0] - ex, dy = v[1] - ey, dz = v[2] - ez, d2 = dx * dx + dy * dy + dz * dz;
+              if (d2 < 15.0 * 15.0 && d2 > 0.5 * 0.5) hits += fmt::format(" c{}=({:.1f},{:.1f},{:.1f})", reg, v[0], v[1], v[2]);
+            }
+          static std::unordered_map<uint64_t, int> seen;
+          if (!hits.empty() && seen[d.ps_hash ^ (frame / 300) << 40]++ < 2)
+            REXLOG_INFO("[light] near camera: ps {:016X} vs {:016X} prim {} count {} blend {:08X} mask {:X} pitch {} base {:03X}{}",
+                        d.ps_hash, d.vs_hash, d.primitive, d.count, regs::Read(r, regs::RB_BLENDCONTROL0),
+                        regs::Read(r, regs::RB_COLOR_MASK) & 0xF, regs::Surface(r).pitch, regs::Color(r, 0).base, hits);
+        }
+      }
       if (light_list && !light && count && frame % 300 == 150 && regs::Read(r, regs::RB_BLENDCONTROL0) == 0x00010101u) {
         const uint8_t* pc = d.ps_consts ? f.At(d.ps_consts) : nullptr;
         auto cf = [&](int reg, int k) { return pc ? std::bit_cast<float>(be32(pc + reg * 16 + 4 * k)) : 0.f; };

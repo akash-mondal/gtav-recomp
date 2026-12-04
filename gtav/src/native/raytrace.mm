@@ -427,6 +427,8 @@ struct LightParams {
   uint2 size, origin, extent;
   uint rays;
   float stop;     // the rays stop this far short of the lamp (its fitting; an uplight's ground)
+  float4 lamp_a;  // a vehicle's pair of headlamps (w: 1 when set): the rays go to each in turn
+  float4 lamp_b;
 };
 
 float3 LightWorldAt(depth2d<float> depth, constant LightParams& p, int2 q) {
@@ -469,12 +471,16 @@ kernel void LightVisibility(depth2d<float> depth [[texture(0)]],
   for (uint i = 0; i < p.rays; i++) {
     float3 u = fract(float3(0.8191725, 0.6710436, 0.5497005) * float(i + 1) + noise);
     float z = u.x * 2.0 - 1.0, a = 6.2831853 * u.y, r = sqrt(max(1.0 - z * z, 0.0));
-    float3 target = p.light.xyz + float3(r * cos(a), r * sin(a), z) * lamp * sqrt(u.z);
+    const float3 centre = p.lamp_a.w > 0.0 ? ((i & 1) ? p.lamp_b.xyz : p.lamp_a.xyz) : p.light.xyz;
+    float3 target = centre + float3(r * cos(a), r * sin(a), z) * lamp * sqrt(u.z);
     float3 v = target - origin;
     float l = length(v);
     // (stops short of the lamp: its own fitting, or the ground an uplight is set in, holds it)
     float tmax = l - p.stop;
-    if (tmax <= 0.0) continue;
+    if (tmax <= 0.0) {  // (the surface is right at the lamp: lit)
+      open += 1.0;
+      continue;
+    }
     float3 tint;
     float blocker = -1.0;
     const float tr = Transmit(ray(origin, v / l, 0.0, tmax), scene, mats, tint, blocker);
@@ -1271,6 +1277,7 @@ struct State {
   std::vector<float> light_coverage;  // this frame's lights' screen areas (the next frame's threshold)
   float light_threshold = 0;
   float light_area = 0;  // the screen area shadowed this frame
+  uint32_t headlights_frame = 0;
   uint64_t light_skips[6] = {};  // (diagnostic) cap, range, off screen, small, under the threshold; whole screen
   // This frame's scene (BuildScene).
   uint64_t scene_frame = ~0ull;
@@ -2485,13 +2492,17 @@ bool ShadowLight(plume::RenderCommandList* list, const LightInputs& in) {
   // The lights covering the most of the screen get them: this frame's at least as large as the
   // previous frame's max_lights-th largest (the draws come in no useful order).
   const float coverage = float(ex) * float(ey);
-  g.light_coverage.push_back(coverage);
-  if (coverage < g.light_threshold) return g.light_skips[4]++, false;
-  if (g.lights_frame >= max_lights) return g.light_skips[0]++, false;
+  // (vehicles' headlights first: always shadowed, a few pairs a frame, outside the budget below)
+  const bool priority = in.dual && g.headlights_frame < 4;
+  if (priority) g.headlights_frame++;
+  if (!priority) g.light_coverage.push_back(coverage);
+  if (!priority && coverage < g.light_threshold) return g.light_skips[4]++, false;
+  if (!priority && g.lights_frame >= max_lights) return g.light_skips[0]++, false;
   // (the frame's budget: the shadowed lights' screen areas together at most a few screens)
   const float screen = float(in.width) * float(in.height);
-  if (g.light_area + coverage > screen * float(REXCVAR_GET(gtav_rt_light_area_budget))) return g.light_skips[0]++, false;
-  g.light_area += coverage;
+  if (!priority && g.light_area + coverage > screen * float(REXCVAR_GET(gtav_rt_light_area_budget)))
+    return g.light_skips[0]++, false;
+  if (!priority) g.light_area += coverage;
   if (whole) g.light_skips[5]++;
   id<MTLTexture> target = (__bridge id<MTLTexture>)in.target->getNativeHandle();
   id<MTLTexture> depth = (__bridge id<MTLTexture>)in.depth->getNativeHandle();
@@ -2505,6 +2516,7 @@ bool ShadowLight(plume::RenderCommandList* list, const LightInputs& in) {
     uint32_t size[2], origin[2], extent[2];
     uint32_t rays;
     float stop;
+    float lamp_a[4], lamp_b[4];
   } p{};
   if (!InverseViewProj(in.view_proj, p.inv_vp, p.eye)) return false;
   id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)list->beginExternalEncoding();
@@ -2542,16 +2554,21 @@ bool ShadowLight(plume::RenderCommandList* list, const LightInputs& in) {
   // a streetlight or any other lamp (small: hard shadows).
   const float lamp = float(std::max(REXCVAR_GET(gtav_rt_lamp_size), 0.0));
   const bool spot = in.type == 2;
-  const bool headlight = spot && std::fabs(in.dir[2]) < 0.5f && range > 12.0f;
+  const bool headlight = in.dual || (spot && std::fabs(in.dir[2]) < 0.5f && range > 12.0f);
   const bool uplight = spot && in.dir[2] > 0.5f;
   p.eye[3] = headlight ? lamp * 0.4f : lamp;
-  p.stop = headlight ? std::max(p.eye[3] * 1.5f, 0.25f)
+  if (in.dual) {
+    for (int k = 0; k < 3; k++) p.lamp_a[k] = in.lamp_a[k], p.lamp_b[k] = in.lamp_b[k];
+    p.lamp_a[3] = p.lamp_b[3] = 1.0f;
+  }
+  // (a headlamp sits in the car's own bumper and lens: the rays stop clear of them)
+  p.stop = in.dual ? 0.5f : headlight ? std::max(p.eye[3] * 1.5f, 0.25f)
            : uplight ? std::max({p.eye[3] * 1.5f, 0.3f, 0.08f * range})
                      : std::max(p.eye[3] * 1.5f, 0.3f);
   p.size[0] = in.width, p.size[1] = in.height;
   p.origin[0] = ox, p.origin[1] = oy, p.extent[0] = ex, p.extent[1] = ey;
   p.rays = uint32_t(std::clamp(REXCVAR_GET(gtav_rt_light_rays), 1, 32));
-  if (coverage > 0.3f * screen) p.rays = std::max(4u, p.rays / 2);  // (a light over much of the screen)
+  if (coverage > 0.3f * screen && !in.dual) p.rays = std::max(4u, p.rays / 2);  // (a light over much of the screen)
   {
     const uint32_t slot = uint32_t(in.frame % kSlots);
     id<MTLCounterSampleBuffer> timer = g.light_timers[slot];
@@ -2634,6 +2651,7 @@ void EndFrame() {
   g.light_saved_from = nil;
   g.lights_frame = 0;
   g.light_area = 0;
+  g.headlights_frame = 0;
   {
     const size_t k = size_t(std::max(REXCVAR_GET(gtav_rt_max_lights), 1));
     auto& c = g.light_coverage;
