@@ -113,6 +113,15 @@ REXCVAR_DEFINE_INT32(gtav_native_flicker_min_blocks, 6, "GTAV",
 REXCVAR_DEFINE_BOOL(gtav_native_replay, false, "GTAV",
                     "Native renderer: keep the last 90 presented frames; F8 writes them to logs/replay");
 REXCVAR_DEFINE_BOOL(gtav_native_fps, false, "GTAV", "Native renderer: on-screen frames-per-second counter");
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
+// Fullscreen covers the whole screen, the camera housing's band at the top too: SDL's fullscreen
+// without a Space of its own (a native full-screen Space keeps the band beside the notch black).
+// Before SDL starts (it reads the hint when its video starts).
+static const bool g_mac_fullscreen_hint = [] {
+  SDL_SetHint(SDL_HINT_VIDEO_MAC_FULLSCREEN_SPACES, "0");
+  return true;
+}();
+#endif
 REXCVAR_DEFINE_BOOL(gtav_fullscreen, false, "GTAV",
                     "Native renderer: borderless fullscreen window (F11 or Alt+Enter toggles; saved by the Esc menu)");
 REXCVAR_DEFINE_BOOL(gtav_native_ambient_bars, true, "GTAV",
@@ -1472,6 +1481,7 @@ class Renderer {
 #endif
       }
       CreateFramebuffers();
+      REXLOG_INFO("[native] swap chain {}x{}", swapchain_->getWidth(), swapchain_->getHeight());
     }
     return !swapchain_->isEmpty();  // minimized
   }

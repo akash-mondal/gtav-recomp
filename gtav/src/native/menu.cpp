@@ -396,9 +396,10 @@ void Build(uint32_t fps, double frame_ms) {
   auto display_settings = [&] {
     check("Fullscreen", "gtav_fullscreen", "Fullscreen at the desktop resolution. Ctrl+Cmd+F, Cmd+Enter, Fn+F11 or Alt+Enter also\n"
           "toggle it. The picture fills a screen of any shape (widescreen, Picture menu).");
-    static const double kScales[] = {0.75, 1.0, 1.25, 1.5, 2.0};
-    static const char* kNames[] = {"960x540 (faster)", "1280x720 (Xbox)", "1600x900", "1920x1080", "2560x1440"};
-    render_scale("Resolution / anti-aliasing", kScales, kNames, 5, 260.0f);
+    static const double kScales[] = {0.75, 1.0, 1.25, 1.5, 2.0, 0.0};
+    static const char* kNames[] = {"960x540 (faster)", "1280x720 (Xbox)", "1600x900", "1920x1080", "2560x1440",
+                                   "Screen (MetalFX to the display's resolution)"};
+    render_scale("Resolution / anti-aliasing", kScales, kNames, 6, 260.0f);
   };
 #endif
   auto pacing = [&] {

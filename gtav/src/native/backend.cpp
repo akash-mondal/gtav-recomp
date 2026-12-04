@@ -281,9 +281,25 @@ REXCVAR_DEFINE_BOOL(gtav_native_point_float32, GTAV_POINT_FLOAT32_DEFAULT, "GTAV
 #else
 #define GTAV_RENDER_SCALE_DEFAULT 1.0
 #endif
+#ifdef __APPLE__
+#include <CoreGraphics/CoreGraphics.h>
+#endif
+// The main display's height in pixels (0: unknown).
+static double ScreenPixelHeight() {
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
+  CGDisplayModeRef mode = CGDisplayCopyDisplayMode(CGMainDisplayID());
+  if (!mode) return 0;
+  const double h = double(CGDisplayModeGetPixelHeight(mode));
+  CGDisplayModeRelease(mode);
+  return h;
+#else
+  return 0;
+#endif
+}
 REXCVAR_DEFINE_DOUBLE(gtav_native_render_scale, GTAV_RENDER_SCALE_DEFAULT, "GTAV",
                       "Native renderer: render the full-width (1280) targets at this fraction of their size "
-                      "(0.5-2: above 1 renders at a higher resolution than the Xbox 720p; read at start)");
+                      "(0.5-3: above 1 renders at a higher resolution than the Xbox 720p; 0: the screen's own "
+                      "resolution; read at start)");
 REXCVAR_DEFINE_BOOL(gtav_native_zero_new_targets, true, "GTAV",
                     "Native renderer: new render targets and resolve destinations start zeroed (Adreno hands out "
                     "recycled memory: grey blocks where the game never writes)");
@@ -4567,7 +4583,15 @@ struct Backend::Impl {
 
   bool Init(RenderDevice* dev) {
     device = dev;
-    rs = float(std::clamp(REXCVAR_GET(gtav_native_render_scale), 0.5, 2.0));
+    // 0: the screen's (its height in pixels over the Xbox's 720, in sixteenths: MetalFX's temporal
+    // scaler takes the Xbox-sized scene straight to the display's resolution, preset 9).
+    if (REXCVAR_GET(gtav_native_render_scale) <= 0.0) {
+      const double h = ScreenPixelHeight();
+      rs = h > 0 ? float(std::clamp(std::ceil(h / 720.0 * 16.0) / 16.0, 1.0, 3.0)) : 1.5f;
+      REXLOG_INFO("[native] render scale from the screen ({} pixels high): {:.4f}", h, rs);
+    } else {
+      rs = float(std::clamp(REXCVAR_GET(gtav_native_render_scale), 0.5, 3.0));
+    }
     g_pixel_scale_inv = 1.0f / rs;
     if (rs != 1.0f) REXLOG_INFO("[native] render scale {:.3f} (full-width targets)", rs);
     upload.device = dev;
