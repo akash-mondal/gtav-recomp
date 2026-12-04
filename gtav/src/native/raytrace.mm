@@ -38,14 +38,14 @@ REXCVAR_DEFINE_INT32(gtav_rt_max_lights, 32, "GTAV",
 REXCVAR_DEFINE_DOUBLE(gtav_rt_lamp_size, 0.15, "GTAV",
                       "Ray-traced local light shadows: the lamp's radius in metres (at least; larger lights larger), "
                       "bigger is softer");
-REXCVAR_DEFINE_BOOL(gtav_rt_ao, true, "GTAV", "Ray-traced ambient occlusion in place of GTA's SSAO");
+REXCVAR_DEFINE_BOOL(gtav_rt_ao, false, "GTAV", "Ray-traced ambient occlusion in place of GTA's SSAO");
 REXCVAR_DEFINE_INT32(gtav_rt_ao_rays, 4, "GTAV", "Ray-traced ambient occlusion: rays per pixel and frame (1-16)");
 REXCVAR_DEFINE_DOUBLE(gtav_rt_ao_radius, 1.5, "GTAV", "Ray-traced ambient occlusion: the rays' reach (metres)");
 REXCVAR_DEFINE_DOUBLE(gtav_rt_ao_strength, 1.0, "GTAV", "Ray-traced ambient occlusion: strength (0-1)");
-REXCVAR_DEFINE_BOOL(gtav_rt_gi, true, "GTAV", "Ray-traced indirect light (one diffuse bounce)");
+REXCVAR_DEFINE_BOOL(gtav_rt_gi, false, "GTAV", "Ray-traced indirect light (one diffuse bounce)");
 REXCVAR_DEFINE_DOUBLE(gtav_rt_gi_strength, 0.6, "GTAV", "Ray-traced indirect light: strength");
 REXCVAR_DEFINE_DOUBLE(gtav_rt_gi_reach, 25.0, "GTAV", "Ray-traced indirect light: the rays' reach (metres)");
-REXCVAR_DEFINE_BOOL(gtav_rt_reflections, true, "GTAV", "Ray-traced reflections (on the G-buffer's specular)");
+REXCVAR_DEFINE_BOOL(gtav_rt_reflections, false, "GTAV", "Ray-traced reflections (on the G-buffer's specular)");
 REXCVAR_DEFINE_DOUBLE(gtav_rt_reflection_strength, 1.0, "GTAV", "Ray-traced reflections: strength");
 REXCVAR_DEFINE_INT32(gtav_rt_self_skip, 1, "GTAV",
                      "Ray tracing: a ped's or vehicle's own surface near a ray's start is skipped: 0 always, 1 from "

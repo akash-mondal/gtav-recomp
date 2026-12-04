@@ -79,6 +79,10 @@ constexpr const char* kSettings[] = {
     "gtav_touch_scale",
     "gtav_native_render_scale",
     "gtav_rt_shadows",  // (hardware ray tracing: every ray-traced effect; off by default)
+    "gtav_rt_light_shadows",
+    "gtav_rt_ao",
+    "gtav_rt_gi",
+    "gtav_rt_reflections",
 #if GTAV_MENU_PHONE
     "gtav_native_cube_every",
 #endif
