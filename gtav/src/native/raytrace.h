@@ -97,6 +97,20 @@ struct AoInputs {
 };
 bool AmbientOcclusion(plume::RenderCommandList* list, const AoInputs& in);
 
+// Ray-traced indirect light and reflections added to the lit scene (the resolved HDR scene the
+// post-processing is about to read). False: nothing done.
+struct IndirectInputs {
+  plume::RenderTexture* scene = nullptr;   // the lit scene (read and rewritten in place)
+  plume::RenderTexture* albedo = nullptr;  // the G-buffer's diffuse colour
+  plume::RenderTexture* depth = nullptr;
+  uint32_t width = 0, height = 0;          // the scene's pixels used
+  uint32_t depth_width = 0, depth_height = 0;  // the depth's (the sun pass's scene size)
+  float view_proj[16] = {}, prev_view_proj[16] = {};
+  bool history = false;
+  uint64_t frame = 0;
+};
+bool Indirect(plume::RenderCommandList* list, const IndirectInputs& in);
+
 // Ends the frame's instance list (after ApplySunShadows or when it did not run).
 void EndFrame();
 #else

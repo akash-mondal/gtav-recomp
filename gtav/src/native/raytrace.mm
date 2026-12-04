@@ -42,6 +42,11 @@ REXCVAR_DEFINE_BOOL(gtav_rt_ao, true, "GTAV", "Ray-traced ambient occlusion in p
 REXCVAR_DEFINE_INT32(gtav_rt_ao_rays, 4, "GTAV", "Ray-traced ambient occlusion: rays per pixel and frame (1-16)");
 REXCVAR_DEFINE_DOUBLE(gtav_rt_ao_radius, 1.5, "GTAV", "Ray-traced ambient occlusion: the rays' reach (metres)");
 REXCVAR_DEFINE_DOUBLE(gtav_rt_ao_strength, 1.0, "GTAV", "Ray-traced ambient occlusion: strength (0-1)");
+REXCVAR_DEFINE_BOOL(gtav_rt_gi, true, "GTAV", "Ray-traced indirect light (one diffuse bounce)");
+REXCVAR_DEFINE_DOUBLE(gtav_rt_gi_strength, 0.6, "GTAV", "Ray-traced indirect light: strength");
+REXCVAR_DEFINE_DOUBLE(gtav_rt_gi_reach, 25.0, "GTAV", "Ray-traced indirect light: the rays' reach (metres)");
+REXCVAR_DEFINE_BOOL(gtav_rt_reflections, true, "GTAV", "Ray-traced reflections (on the G-buffer's specular)");
+REXCVAR_DEFINE_DOUBLE(gtav_rt_reflection_strength, 1.0, "GTAV", "Ray-traced reflections: strength");
 REXCVAR_DEFINE_INT32(gtav_rt_debug, 0, "GTAV",
                      "Ray-traced sun shadows (diagnostic): 2 all shadowed, 3 a world-space checker, 4 the cascades "
                      "alone, 5 the ray-traced visibility alone (hybrid), 6 the distance to the sun's occluder, "
@@ -126,6 +131,30 @@ bool Occluded(ray r, instance_acceleration_structure scene, device const Materia
     }
   }
   return q.get_committed_intersection_type() != intersection_type::none;
+}
+
+// The nearest hit along the ray (cut-outs alpha tested, a moving mesh's own surface skipped at the
+// start): its distance, or -1.
+float Nearest(ray r, instance_acceleration_structure scene, device const Material* mats) {
+  intersection_params params;
+  params.assume_geometry_type(geometry_type::triangle);
+  intersection_query<triangle_data, instancing> q;
+  q.reset(r, scene, 0xFF, params);
+  constexpr sampler s(address::repeat, filter::linear, mip_filter::linear);
+  while (q.next()) {
+    device const Material& m = mats[q.get_candidate_instance_id()];
+    if ((m.flags & 2) && q.get_candidate_triangle_distance() < 0.3) continue;
+    bool solid = true;
+    if (m.flags & 1) {
+      const uint prim = q.get_candidate_primitive_id();
+      const float2 b = q.get_candidate_triangle_barycentric_coord();
+      const float2 uv = m.uv[m.idx[prim * 3]] * (1.0 - b.x - b.y) + m.uv[m.idx[prim * 3 + 1]] * b.x +
+                        m.uv[m.idx[prim * 3 + 2]] * b.y;
+      solid = m.tex.sample(s, uv, level(1.0)).a >= m.ref;
+    }
+    if (solid) q.commit_triangle_intersection();
+  }
+  return q.get_committed_intersection_type() != intersection_type::none ? q.get_committed_distance() : -1.0;
 }
 
 kernel void SunVisibility(depth2d<float> depth [[texture(0)]],
@@ -428,6 +457,143 @@ kernel void AoFilter(texture2d<float, access::read> in [[texture(0)]],
   out.write(float4(mix(1.0, ao, p.strength)), gid);
 }
 
+// Indirect light (one diffuse bounce) and reflections, after the scene is lit: rays from each
+// half-resolution pixel; what a ray hits is lit as the scene shows it there (the hit projected
+// into the frame; off screen or hidden: nothing, the game's own ambient and reflections stay).
+struct IndirectParams {
+  float4x4 inv_vp;
+  float4x4 vp;        // world -> this frame's clip (row vectors)
+  float4x4 prev_vp;
+  float4 eye;         // xyz the camera, w the diffuse rays' reach
+  uint2 size;         // half the depth's
+  uint2 full;         // the depth's
+  uint2 out;          // the lit scene's (its own resolution)
+  uint frame;
+  uint history;
+  float gi;           // strengths
+  float reflections;
+  uint debug;         // 10: the bounce light alone, 11: the reflections alone (and their weight in alpha)
+};
+
+float3 IndWorld(depth2d<float> depth, constant IndirectParams& p, int2 q) {
+  q = clamp(q, int2(0), int2(p.full) - 1);
+  float2 uv = (float2(q) + 0.5) / float2(p.full);
+  float4 w = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth.read(uint2(q)), 1.0) * p.inv_vp;
+  return w.xyz / w.w;
+}
+
+// The scene's colour where a hit point is seen, or w = 0.
+float4 SeenAt(float3 X, texture2d<float> scene, depth2d<float> depth, constant IndirectParams& p) {
+  float4 c = float4(X, 1.0) * p.vp;
+  if (c.w < 0.05) return float4(0.0);
+  float2 uv = float2(c.x / c.w * 0.5 + 0.5, 0.5 - c.y / c.w * 0.5);
+  if (any(uv < 0.0) || any(uv >= 1.0)) return float4(0.0);
+  int2 q = int2(uv * float2(p.full));
+  float3 S = IndWorld(depth, p, q);
+  float dx = length(X - p.eye.xyz), ds = length(S - p.eye.xyz);
+  if (abs(dx - ds) > 0.04 * dx + 0.3) return float4(0.0);  // (something else in front of it there)
+  return float4(scene.read(uint2(min(int2(uv * float2(p.out)), int2(p.out) - 1))).rgb, 1.0);
+}
+
+kernel void IndirectTrace(depth2d<float> depth [[texture(0)]],
+                          texture2d<float> scene [[texture(1)]],
+                          texture2d<float> spec [[texture(2)]],
+                          texture2d<float, access::write> gi_out [[texture(3)]],
+                          texture2d<float, access::write> refl_out [[texture(4)]],
+                          instance_acceleration_structure accel [[buffer(0)]],
+                          constant IndirectParams& p [[buffer(1)]],
+                          device const Material* mats [[buffer(2)]],
+                          uint2 gid [[thread_position_in_grid]]) {
+  if (any(gid >= p.size)) return;
+  int2 q = min(int2(gid) * 2 + int2(p.frame & 1, (p.frame >> 1) & 1), int2(p.full) - 1);
+  if (depth.read(uint2(q)) <= 0.0) {
+    gi_out.write(float4(0.0, 0.0, 0.0, 1e6), gid);
+    refl_out.write(float4(0.0), gid);
+    return;
+  }
+  float3 P = IndWorld(depth, p, q);
+  float dist = length(P - p.eye.xyz);
+  float3 px1 = IndWorld(depth, p, q + int2(1, 0)), px0 = IndWorld(depth, p, q - int2(1, 0));
+  float3 py1 = IndWorld(depth, p, q + int2(0, 1)), py0 = IndWorld(depth, p, q - int2(0, 1));
+  float3 dx = length(px1 - P) < length(P - px0) ? px1 - P : P - px0;
+  float3 dy = length(py1 - P) < length(P - py0) ? py1 - P : P - py0;
+  float3 N = normalize(cross(dy, dx));
+  float3 V = normalize(p.eye.xyz - P);
+  if (dot(N, V) < 0.0) N = -N;
+  float3 t = normalize(abs(N.z) < 0.99 ? cross(N, float3(0, 0, 1)) : cross(N, float3(1, 0, 0)));
+  float3 b = cross(N, t);
+  float3 origin = P + N * (0.02 + 0.002 * dist);
+  float noise = Ign(float2(gid) + float(p.frame % 64) * 5.588238);
+  // Diffuse: two cosine-weighted rays.
+  float3 gi = 0.0;
+  for (uint i = 0; i < 2; i++) {
+    float2 u = fract(float2(0.7548777, 0.5698403) * float(i + (p.frame % 64) * 2) + noise);
+    float r = sqrt(u.x), a = 6.2831853 * u.y;
+    float3 dir = t * (r * cos(a)) + b * (r * sin(a)) + N * sqrt(max(1.0 - u.x, 0.0));
+    float h = Nearest(ray(origin, dir, 0.0, p.eye.w), accel, mats);
+    if (h > 0.0) gi += SeenAt(origin + dir * h, scene, depth, p).rgb;
+  }
+  gi_out.write(float4(gi * 0.5, dist), gid);
+  // Reflection: the mirror direction spread by the surface's roughness (specular gloss, G).
+  float4 sp = spec.read(uint2(q));
+  float rough = clamp(1.0 - sp.g, 0.02, 1.0);
+  float3 R = reflect(-V, N);
+  float2 u = fract(float2(0.7548777, 0.5698403) * float(p.frame % 64) + float2(noise) * float2(1.0, 1.618));
+  float spread = rough * rough * 0.5;
+  float3 rt = normalize(abs(R.z) < 0.99 ? cross(R, float3(0, 0, 1)) : cross(R, float3(1, 0, 0)));
+  float3 rb = cross(R, rt);
+  float3 rdir = normalize(R + (rt * cos(6.2831853 * u.y) + rb * sin(6.2831853 * u.y)) * sqrt(u.x) * spread);
+  if (dot(rdir, N) < 0.0) rdir = R;
+  float4 refl = 0.0;
+  float h = Nearest(ray(origin, rdir, 0.0, 300.0), accel, mats);
+  if (h > 0.0) refl = SeenAt(origin + rdir * h, scene, depth, p);
+  refl_out.write(refl, gid);
+}
+
+// Accumulated over frames (reprojected, same view distance); w: the history length.
+kernel void IndirectTemporal(depth2d<float> depth [[texture(0)]],
+                             texture2d<float, access::read> gi_raw [[texture(1)]],
+                             texture2d<float, access::read> refl_raw [[texture(2)]],
+                             texture2d<float, access::read> gi_prev [[texture(3)]],
+                             texture2d<float, access::read> refl_prev [[texture(4)]],
+                             texture2d<float, access::write> gi_next [[texture(5)]],
+                             texture2d<float, access::write> refl_next [[texture(6)]],
+                             constant IndirectParams& p [[buffer(1)]],
+                             uint2 gid [[thread_position_in_grid]]) {
+  if (any(gid >= p.size)) return;
+  float4 g = gi_raw.read(gid), r = refl_raw.read(gid);
+  if (g.w > 1e5) { gi_next.write(g, gid); refl_next.write(float4(0.0), gid); return; }
+  float4 go = g, ro = r;
+  if (p.history != 0) {
+    int2 q = min(int2(gid) * 2 + int2(p.frame & 1, (p.frame >> 1) & 1), int2(p.full) - 1);
+    float4 pc = float4(IndWorld(depth, p, q), 1.0) * p.prev_vp;
+    if (pc.w > 1e-4) {
+      int2 pq = int2(float2(pc.x / pc.w * 0.5 + 0.5, 0.5 - pc.y / pc.w * 0.5) * float2(p.size));
+      if (all(pq >= int2(0)) && all(pq < int2(p.size))) {
+        float4 hg = gi_prev.read(uint2(pq)), hr = refl_prev.read(uint2(pq));
+        float hd = abs(hg.w) , n = floor(hd / 1e5);  // (w: distance + 1e5 x history length)
+        float hdist = hd - n * 1e5;
+        if (abs(hdist - g.w) < 0.03 * g.w + 0.05) {
+          float count = min(n + 1.0, 16.0);
+          go.rgb = mix(hg.rgb, g.rgb, 1.0 / count);
+          // reflections: the history only where it had one, fewer frames (they move with the view)
+          float rc = min(count, 6.0);
+          ro = hr.w > 0.0 || r.w > 0.0 ? float4(mix(hr.rgb * step(0.001, hr.w) + r.rgb * step(hr.w, 0.001),
+                                                    r.w > 0.0 ? r.rgb : hr.rgb, 1.0 / rc),
+                                                mix(hr.w, r.w, 1.0 / rc)) : float4(0.0);
+          go.w = g.w + count * 1e5;
+          gi_next.write(go, gid);
+          refl_next.write(ro, gid);
+          return;
+        }
+      }
+    }
+  }
+  go.w = g.w + 1e5;
+  gi_next.write(go, gid);
+  refl_next.write(ro, gid);
+}
+
 struct VOut { float4 pos [[position]]; float2 uv; };
 vertex VOut FullscreenVS(uint id [[vertex_id]]) {
   VOut o;
@@ -480,6 +646,52 @@ fragment float4 LightAlphaPS(VOut i [[stage_in]], texture2d<float> vis [[texture
       wsum += w;
     }
   return float4(0.0, 0.0, 0.0, sum / max(wsum, 1e-5));
+}
+// The scene with the bounce light (on the surface's albedo) and reflections (on its specular
+// intensity, by Fresnel) added: the indirect terms bilateral-upsampled from half resolution.
+fragment float4 IndirectPS(VOut i [[stage_in]], texture2d<float> scene [[texture(0)]], texture2d<float> albedo [[texture(1)]],
+                           texture2d<float> spec [[texture(2)]], texture2d<float> gi [[texture(3)]],
+                           texture2d<float> refl [[texture(4)]], depth2d<float> depth [[texture(5)]],
+                           constant IndirectParams& p [[buffer(1)]]) {
+  float4 c = scene.read(uint2(i.pos.xy));
+  if (p.debug == 12) return float4(1.0, 0.0, 0.0, 1.0);
+  float2 dpos = i.pos.xy * float2(p.full) / float2(p.out);  // (in the depth's pixels)
+  int2 q = min(int2(dpos), int2(p.full) - 1);
+  if (depth.read(uint2(q)) <= 0.0) return c;
+  float3 P = IndWorld(depth, p, q);
+  float dist = length(P - p.eye.xyz);
+  float2 h = dpos * 0.5 - 0.5;
+  int2 b0 = int2(floor(h));
+  float3 g = 0.0, r = 0.0;
+  float gw = 0.0, rw = 0.0, rv = 0.0;
+  for (int y = -1; y <= 2; y++)
+    for (int x = -1; x <= 2; x++) {
+      int2 s = clamp(b0 + int2(x, y), int2(0), int2(p.size) - 1);
+      float4 sg = gi.read(uint2(s)), sr = refl.read(uint2(s));
+      float sd = sg.w - floor(sg.w / 1e5) * 1e5;
+      float2 o = float2(b0 + int2(x, y)) - h;
+      float w = exp(-dot(o, o) / 1.5) * exp(-abs(sd - dist) / (0.02 * dist + 0.05)) + 1e-6;
+      g += sg.rgb * w, gw += w;
+      r += sr.rgb * w * sr.w, rw += w * sr.w, rv += w;
+    }
+  g /= gw;
+  float3 a = albedo.read(uint2(clamp(int2(dpos * float2(albedo.get_width(), albedo.get_height()) / float2(p.full)),
+                                     int2(0), int2(albedo.get_width(), albedo.get_height()) - 1))).rgb;
+  a *= a;  // (stored gamma encoded)
+  float3 outc = c.rgb + a * g * p.gi;
+  if (p.debug == 10) return float4(a * g * p.gi * 4.0, c.a);
+  if (p.debug == 11) return float4(rw > 1e-4 ? r / rw : float3(1, 0, 1) * 0.0, c.a);
+  if (rw > 1e-4) {
+    float4 sp = spec.read(uint2(q));
+    float3 V = normalize(p.eye.xyz - P);
+    float3 dxp = dfdx(P), dyp = dfdy(P);
+    float3 N = normalize(cross(dyp, dxp));
+    if (dot(N, V) < 0.0) N = -N;
+    float f = 0.04 + 0.96 * pow(1.0 - saturate(dot(N, V)), 5.0);
+    float k = saturate(sp.r) * f * (rw / rv) * p.reflections;
+    outc = mix(outc, outc + r / rw, k);
+  }
+  return float4(outc, c.a);
 }
 // The occlusion into the SSAO target (its red channel, 1: open).
 fragment float4 AoWritePS(VOut i [[stage_in]], texture2d<float> ao [[texture(0)]]) {
@@ -550,10 +762,17 @@ struct State {
   id<MTLDevice> device = nil;
   id<MTLComputePipelineState> visibility = nil, temporal = nil, filter = nil;
   id<MTLComputePipelineState> ao_trace = nil, ao_temporal = nil, ao_filter = nil;
+  id<MTLComputePipelineState> ind_trace = nil, ind_temporal = nil;
+  id<MTLTexture> ind_copy = nil, ind_out = nil, gi_raw = nil, refl_raw = nil, gi_hist[2] = {}, refl_hist[2] = {};
+  id<MTLTexture> no_spec = nil;
+  uint32_t ind_index = 0;
+  uint64_t before_frame = ~0ull, ind_frame = ~0ull;
   id<MTLTexture> ao_raw = nil, ao_history[2] = {}, ao_out = nil;
   uint32_t ao_index = 0;
   uint64_t ao_frame = ~0ull;
   id<MTLTexture> depth = nil;  // this frame's scene depth (the upsampling's)
+  id<MTLTexture> depth_keep = nil;  // a copy of it (the indirect pass runs after the game reuses it)
+  uint64_t depth_keep_frame = ~0ull;
   id<MTLLibrary> library = nil;
   std::unordered_map<uint64_t, id<MTLRenderPipelineState>> pipelines;  // by function, pixel format, mask
   std::unordered_map<uint64_t, Mesh> meshes;
@@ -597,7 +816,8 @@ struct State {
   // GPU timestamps per slot (start/end: mesh builds, scene build, rays + filter), summed per log.
   id<MTLCounterSampleBuffer> timers[kSlots] = {};
   std::mutex timing_mutex;
-  double gpu_ns[4] = {}, tick_ns = 1.0;  // + the lights' rays
+  double gpu_ns[6] = {}, tick_ns = 1.0;  // + the lights' rays, ambient occlusion, indirect
+  id<MTLCounterSampleBuffer> pass_timers[2][kSlots] = {};  // start/end: ambient occlusion, indirect
   uint32_t gpu_frames = 0, light_gpu_frames = 0;
   id<MTLCounterSampleBuffer> light_timers[kSlots] = {};  // start/end of each light's rays (64 a frame)
   uint32_t light_timed[kSlots] = {};
@@ -623,9 +843,13 @@ void Init() {
   g.ao_trace = [g.device newComputePipelineStateWithFunction:[g.library newFunctionWithName:@"AoTrace"] error:&error];
   g.ao_temporal = [g.device newComputePipelineStateWithFunction:[g.library newFunctionWithName:@"AoTemporal"] error:&error];
   g.ao_filter = [g.device newComputePipelineStateWithFunction:[g.library newFunctionWithName:@"AoFilter"] error:&error];
+  g.ind_trace = [g.device newComputePipelineStateWithFunction:[g.library newFunctionWithName:@"IndirectTrace"] error:&error];
+  g.ind_temporal = [g.device newComputePipelineStateWithFunction:[g.library newFunctionWithName:@"IndirectTemporal"]
+                                                           error:&error];
   g.light_visibility = [g.device newComputePipelineStateWithFunction:[g.library newFunctionWithName:@"LightVisibility"]
                                                                error:&error];
-  if (!g.visibility || !g.filter || !g.temporal || !g.light_visibility || !g.ao_trace || !g.ao_temporal || !g.ao_filter) {
+  if (!g.visibility || !g.filter || !g.temporal || !g.light_visibility || !g.ao_trace || !g.ao_temporal || !g.ao_filter ||
+      !g.ind_trace || !g.ind_temporal) {
     REXLOG_ERROR("[rt] compute pipelines failed: {}", error ? error.localizedDescription.UTF8String : "?");
     return;
   }
@@ -640,6 +864,9 @@ void Init() {
       d.sampleCount = 6;
       d.storageMode = MTLStorageModeShared;
       for (uint32_t i = 0; i < kSlots; i++) g.timers[i] = [g.device newCounterSampleBufferWithDescriptor:d error:nil];
+      d.sampleCount = 2;
+      for (int k = 0; k < 2; k++)
+        for (uint32_t i = 0; i < kSlots; i++) g.pass_timers[k][i] = [g.device newCounterSampleBufferWithDescriptor:d error:nil];
       d.sampleCount = 128;
       for (uint32_t i = 0; i < kSlots; i++)
         g.light_timers[i] = [g.device newCounterSampleBufferWithDescriptor:d error:nil];
@@ -654,7 +881,7 @@ void Init() {
 
 // Full-screen pass into the target: MultiplyPS blended dst * src (as the game's shadow pass,
 // 06000400), or CombinePS written as is; only the game pass's channels (plume mask bits).
-enum class Pass : uint32_t { kMultiply, kCombine, kLightAlpha, kRestoreAlpha, kAoWrite };
+enum class Pass : uint32_t { kMultiply, kCombine, kLightAlpha, kRestoreAlpha, kAoWrite, kIndirect };
 id<MTLRenderPipelineState> TargetPipeline(Pass pass, MTLPixelFormat format, uint32_t mask) {
   const bool combine = pass != Pass::kMultiply;  // (written as is, no blending)
   auto& p = g.pipelines[uint64_t(pass) << 40 | uint64_t(mask) << 32 | uint32_t(format)];
@@ -663,7 +890,7 @@ id<MTLRenderPipelineState> TargetPipeline(Pass pass, MTLPixelFormat format, uint
   d.vertexFunction = [g.library newFunctionWithName:@"FullscreenVS"];
   NSString* fragment = pass == Pass::kMultiply ? @"MultiplyPS" : pass == Pass::kCombine ? @"CombinePS"
                        : pass == Pass::kLightAlpha ? @"LightAlphaPS" : pass == Pass::kAoWrite ? @"AoWritePS"
-                                                                                               : @"RestoreAlphaPS";
+                       : pass == Pass::kIndirect ? @"IndirectPS" : @"RestoreAlphaPS";
   d.fragmentFunction = [g.library newFunctionWithName:fragment];
   d.colorAttachments[0].pixelFormat = format;
   d.colorAttachments[0].writeMask = (mask & 1 ? MTLColorWriteMaskRed : 0) | (mask & 2 ? MTLColorWriteMaskGreen : 0) |
@@ -1092,6 +1319,18 @@ id<MTLCommandBuffer> Trace(plume::RenderCommandList* list, const ShadowInputs& i
     g.tex_w = hw, g.tex_h = hh;
   }
   g.depth = depth;
+  if (!g.depth_keep || g.depth_keep.width != depth.width || g.depth_keep.height != depth.height ||
+      g.depth_keep.pixelFormat != depth.pixelFormat) {
+    MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:depth.pixelFormat width:depth.width
+                                                                                height:depth.height mipmapped:NO];
+    d.usage = MTLTextureUsageShaderRead;
+    d.storageMode = MTLStorageModePrivate;
+    g.depth_keep = [g.device newTextureWithDescriptor:d];
+  }
+  if (g.depth_keep) {
+    CopyTexture(cb, depth, g.depth_keep);
+    g.depth_keep_frame = in.frame;
+  }
   p = {};
   // Inverse of the view-projection (row vectors), by cofactors.
   {
@@ -1191,6 +1430,25 @@ id<MTLCommandBuffer> Trace(plume::RenderCommandList* list, const ShadowInputs& i
 }  // namespace
 
 namespace {
+// A compute pass timed into pass_timers[which] (the log's GPU ms).
+id<MTLComputeCommandEncoder> TimedCompute(id<MTLCommandBuffer> cb, int which, uint64_t frame) {
+  id<MTLCounterSampleBuffer> timer = g.pass_timers[which][frame % kSlots];
+  MTLComputePassDescriptor* cd = [MTLComputePassDescriptor computePassDescriptor];
+  if (timer) {
+    cd.sampleBufferAttachments[0].sampleBuffer = timer;
+    cd.sampleBufferAttachments[0].startOfEncoderSampleIndex = 0;
+    cd.sampleBufferAttachments[0].endOfEncoderSampleIndex = 1;
+    [cb addCompletedHandler:^(id<MTLCommandBuffer>) {
+      NSData* data = [timer resolveCounterRange:NSMakeRange(0, 2)];
+      if (!data || data.length < 2 * sizeof(MTLCounterResultTimestamp)) return;
+      const auto* t = static_cast<const MTLCounterResultTimestamp*>(data.bytes);
+      if (!t[0].timestamp || t[1].timestamp <= t[0].timestamp || t[1].timestamp == MTLCounterErrorValue) return;
+      std::lock_guard tl(g.timing_mutex);
+      g.gpu_ns[4 + which] += double(t[1].timestamp - t[0].timestamp);
+    }];
+  }
+  return [cb computeCommandEncoderWithDescriptor:cd];
+}
 // The target's alpha back as it was before the lights (they wrote their visibility into it).
 void EndLightsLocked(id<MTLCommandBuffer> cb) {
   id<MTLTexture> target = g.light_saved_from;
@@ -1275,6 +1533,7 @@ bool BeginSunShadows(plume::RenderCommandList* list, const ShadowInputs& in) {
     if (!g.before || !g.after) return false;
   }
   CopyTexture(cb, target, g.before);
+  g.before_frame = in.frame;  // (its red and green: the specular the reflections use)
   g.pending_target = target;
   g.pending_mask = in.write_mask;
   g.pending_params.assign(reinterpret_cast<const uint8_t*>(&p), reinterpret_cast<const uint8_t*>(&p) + sizeof(p));
@@ -1388,7 +1647,7 @@ bool AmbientOcclusion(plume::RenderCommandList* list, const AoInputs& in) {
   id<MTLTexture> prev = g.ao_history[g.ao_index], next = g.ao_history[g.ao_index ^ 1];
   g.ao_index ^= 1;
   {
-    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    id<MTLComputeCommandEncoder> enc = TimedCompute(cb, 0, in.frame);
     MTLSize tg = MTLSizeMake(8, 8, 1), grid = MTLSizeMake(w, h, 1);
     [enc setComputePipelineState:g.ao_trace];
     [enc setTexture:depth atIndex:0];
@@ -1421,6 +1680,132 @@ bool AmbientOcclusion(plume::RenderCommandList* list, const AoInputs& in) {
   [re setFragmentTexture:g.ao_out atIndex:0];
   [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
   [re endEncoding];
+  return true;
+}
+
+bool Indirect(plume::RenderCommandList* list, const IndirectInputs& in) {
+  const bool gi_on = REXCVAR_GET(gtav_rt_gi), refl_on = REXCVAR_GET(gtav_rt_reflections);
+  if (!Available() || (!gi_on && !refl_on) || !in.scene || !in.albedo || !in.depth || !in.width || !in.height) return false;
+  std::lock_guard lock(g.mutex);
+  if (g.ind_frame == in.frame) return false;
+  id<MTLTexture> scene = (__bridge id<MTLTexture>)in.scene->getNativeHandle();
+  id<MTLTexture> albedo = (__bridge id<MTLTexture>)in.albedo->getNativeHandle();
+  id<MTLTexture> depth = g.depth_keep_frame == in.frame ? g.depth_keep : (__bridge id<MTLTexture>)in.depth->getNativeHandle();
+  if (!scene || !albedo || !depth || scene.sampleCount != 1) return false;
+  id<MTLRenderPipelineState> composite = TargetPipeline(Pass::kIndirect, scene.pixelFormat, 0xF);
+  if (!composite) return false;
+  id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)list->beginExternalEncoding();
+  if (!cb) return false;
+  if (g.scene_frame != in.frame) std::memcpy(g.cam_vp, in.view_proj, sizeof(g.cam_vp));
+  if (!BuildScene(cb, in.frame)) return false;
+  g.ind_frame = in.frame;
+  static bool logged = false;
+  if (!logged) {
+    logged = true;
+    REXLOG_INFO("[rt] indirect light and reflections: scene {}x{} format {}, albedo {}x{} format {}", scene.width,
+                scene.height, uint32_t(scene.pixelFormat), albedo.width, albedo.height, uint32_t(albedo.pixelFormat));
+  }
+  // The scene at its own resolution, the rays at half the depth's.
+  const uint32_t w = std::min<uint32_t>(in.width, uint32_t(scene.width)), h = std::min<uint32_t>(in.height, uint32_t(scene.height));
+  const uint32_t dw = std::min<uint32_t>(in.depth_width ? in.depth_width : uint32_t(depth.width), uint32_t(depth.width));
+  const uint32_t dh = std::min<uint32_t>(in.depth_height ? in.depth_height : uint32_t(depth.height), uint32_t(depth.height));
+  const uint32_t hw = (dw + 1) / 2, hh = (dh + 1) / 2;
+  if (!g.ind_copy || g.ind_copy.width != scene.width || g.ind_copy.height != scene.height ||
+      g.ind_copy.pixelFormat != scene.pixelFormat) {
+    MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:scene.pixelFormat width:scene.width
+                                                                                height:scene.height mipmapped:NO];
+    d.usage = MTLTextureUsageShaderRead;
+    d.storageMode = MTLStorageModePrivate;
+    g.ind_copy = [g.device newTextureWithDescriptor:d];
+    d.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+    g.ind_out = [g.device newTextureWithDescriptor:d];
+  }
+  if (!g.gi_raw || g.gi_raw.width != hw || g.gi_raw.height != hh) {
+    g.gi_raw = MakeTexture(MTLPixelFormatRGBA32Float, hw, hh);
+    g.refl_raw = MakeTexture(MTLPixelFormatRGBA16Float, hw, hh);
+    for (int i = 0; i < 2; i++) {
+      g.gi_hist[i] = MakeTexture(MTLPixelFormatRGBA32Float, hw, hh);
+      g.refl_hist[i] = MakeTexture(MTLPixelFormatRGBA16Float, hw, hh);
+    }
+  }
+  if (!g.no_spec) g.no_spec = MakeTexture(MTLPixelFormatRGBA8Unorm, 1, 1);  // (zero: no reflections)
+  id<MTLTexture> spec = refl_on && g.before && g.before_frame == in.frame ? g.before : g.no_spec;
+  struct {
+    float inv_vp[16], vp[16], prev_vp[16];
+    float eye[4];
+    uint32_t size[2], full[2], out[2], frame, history;
+    float gi, reflections;
+    uint32_t debug;
+  } p = {};
+  float eye[3];
+  if (!InverseViewProj(in.view_proj, p.inv_vp, eye)) return false;
+  for (int r = 0; r < 4; r++)
+    for (int c = 0; c < 4; c++) {
+      p.vp[c * 4 + r] = in.view_proj[r * 4 + c];
+      p.prev_vp[c * 4 + r] = in.prev_view_proj[r * 4 + c];
+    }
+  p.eye[0] = eye[0], p.eye[1] = eye[1], p.eye[2] = eye[2];
+  p.eye[3] = float(std::clamp(REXCVAR_GET(gtav_rt_gi_reach), 1.0, 200.0));
+  p.size[0] = hw, p.size[1] = hh, p.full[0] = dw, p.full[1] = dh, p.out[0] = w, p.out[1] = h;
+  p.frame = uint32_t(in.frame);
+  p.history = in.history ? 1 : 0;
+  p.gi = gi_on ? float(std::max(REXCVAR_GET(gtav_rt_gi_strength), 0.0)) : 0.0f;
+  p.reflections = refl_on ? float(std::max(REXCVAR_GET(gtav_rt_reflection_strength), 0.0)) : 0.0f;
+  p.debug = uint32_t(REXCVAR_GET(gtav_rt_debug));
+  CopyTexture(cb, scene, g.ind_copy);
+  id<MTLTexture> gprev = g.gi_hist[g.ind_index], gnext = g.gi_hist[g.ind_index ^ 1];
+  id<MTLTexture> rprev = g.refl_hist[g.ind_index], rnext = g.refl_hist[g.ind_index ^ 1];
+  g.ind_index ^= 1;
+  {
+    id<MTLComputeCommandEncoder> enc = TimedCompute(cb, 1, in.frame);
+    MTLSize tg = MTLSizeMake(8, 8, 1), grid = MTLSizeMake(hw, hh, 1);
+    [enc setComputePipelineState:g.ind_trace];
+    [enc setTexture:depth atIndex:0];
+    [enc setTexture:g.ind_copy atIndex:1];
+    [enc setTexture:spec atIndex:2];
+    [enc setTexture:g.gi_raw atIndex:3];
+    [enc setTexture:g.refl_raw atIndex:4];
+    [enc setAccelerationStructure:g.scenes[g.scene_slot] atBufferIndex:0];
+    [enc setBytes:&p length:sizeof(p) atIndex:1];
+    for (id<MTLAccelerationStructure> st in g.scene_structures) [enc useResource:st usage:MTLResourceUsageRead];
+    [enc setBuffer:g.material_buffers[g.scene_slot] offset:0 atIndex:2];
+    UseSceneResources(enc);
+    [enc dispatchThreads:grid threadsPerThreadgroup:tg];
+    [enc setComputePipelineState:g.ind_temporal];
+    [enc setTexture:g.gi_raw atIndex:1];
+    [enc setTexture:g.refl_raw atIndex:2];
+    [enc setTexture:gprev atIndex:3];
+    [enc setTexture:rprev atIndex:4];
+    [enc setTexture:gnext atIndex:5];
+    [enc setTexture:rnext atIndex:6];
+    [enc dispatchThreads:grid threadsPerThreadgroup:tg];
+    [enc endEncoding];
+  }
+  {
+    MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = g.ind_out;
+    rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
+    [re setRenderPipelineState:composite];
+    MTLViewport vp = {0, 0, double(w), double(h), 0, 1};
+    [re setViewport:vp];
+    [re setFragmentTexture:g.ind_copy atIndex:0];
+    [re setFragmentTexture:albedo atIndex:1];
+    [re setFragmentTexture:spec atIndex:2];
+    [re setFragmentTexture:gnext atIndex:3];
+    [re setFragmentTexture:rnext atIndex:4];
+    [re setFragmentTexture:depth atIndex:5];
+    [re setFragmentBytes:&p length:sizeof(p) atIndex:1];
+    [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [re endEncoding];
+  }
+  {
+    id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+    [b copyFromTexture:g.ind_out sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
+             toTexture:scene destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+    [b endEncoding];
+  }
   return true;
 }
 
@@ -1604,19 +1989,19 @@ void EndFrame() {
     c.clear();
   }
   if (++g.stat_frames % 300 == 0) {
-    double ms[4] = {};
+    double ms[6] = {};
     {
       std::lock_guard tl(g.timing_mutex);
       const double n = std::max<double>(g.gpu_frames, 1), nl = std::max<double>(g.light_gpu_frames, 1);
-      for (int i = 0; i < 4; i++) ms[i] = g.gpu_ns[i] * g.tick_ns / (i == 3 ? nl : n) / 1e6, g.gpu_ns[i] = 0;
+      for (int i = 0; i < 6; i++) ms[i] = g.gpu_ns[i] * g.tick_ns / (i == 3 ? nl : i >= 4 ? 300.0 : n) / 1e6, g.gpu_ns[i] = 0;
       g.gpu_frames = g.light_gpu_frames = 0;
     }
     REXLOG_INFO("[rt] {} instances of {} structures, {} meshes cached, {} built ({}k triangles) in 300 frames, {} "
                 "waiting; lights {:.1f} a frame, {:.1f} shadowed; GPU ms a frame: mesh builds {:.2f}, scene {:.2f}, "
-                "sun rays + filter {:.2f}, light rays {:.2f}",
+                "sun rays + filter {:.2f}, light rays {:.2f}, ambient occlusion {:.2f}, indirect + reflections {:.2f}",
                 g.scene_count, g.scene_structures ? g.scene_structures.count : 0, g.meshes.size(), g.built,
                 g.built_tris / 1000, g.pending.size(), g.lights_total / 300.0, g.lights_shadowed / 300.0, ms[0], ms[1],
-                ms[2], ms[3]);
+                ms[2], ms[3], ms[4], ms[5]);
     g.built = g.built_tris = 0;
     g.lights_total = g.lights_shadowed = 0;
     REXLOG_INFO("[rt] lights skipped in 300 frames: cap {}, range {}, off screen {}, small {}, threshold {} "

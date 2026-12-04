@@ -3908,6 +3908,37 @@ struct Backend::Impl {
     }
     return !indices.empty();
   }
+  uint64_t rt_indirect_frame = ~0ull;
+  uint32_t rt_scene_w = 0, rt_scene_h = 0;  // the sun pass's (the depth the indirect pass reads)
+  void RtIndirect(RenderCommandList* list) {
+    ResolvedTexture* sc = LatestResolved(0x06AA0000, false, 1280, 720);
+    ResolvedTexture* al = LatestResolved(0x0620A000, false, 1280, 720);
+    RenderTarget* depth = Target(0, rt_ao_float24, true, 1280, 0, 720);
+    static int logged = 0;
+    if (logged < 3) {
+      logged++;
+      REXLOG_INFO("[rt] indirect: scene {} ({}x{} scale {}) albedo {} ({}x{}) depth {}", sc != nullptr, sc ? sc->width : 0,
+                  sc ? sc->height : 0, sc ? sc->scale : 0.0f, al != nullptr, al ? al->width : 0, al ? al->height : 0,
+                  depth != nullptr && depth->texture != nullptr);
+    }
+    if (!sc || !al || !sc->texture || !al->texture || !depth || !depth->texture || depth->msaa) return;
+    raytrace::IndirectInputs in;
+    in.scene = sc->texture.get();
+    in.albedo = al->texture.get();
+    in.depth = depth->texture.get();
+    in.width = Sz(1280, sc->scale), in.height = Sz(720, sc->scale);
+    in.depth_width = rt_scene_w, in.depth_height = rt_scene_h;
+    std::memcpy(in.view_proj, taa.vp, sizeof(in.view_proj));
+    std::memcpy(in.prev_view_proj, taa.previous_vp, sizeof(in.prev_view_proj));
+    in.history = taa.previous;
+    in.frame = frame;
+    Transition(list, depth->texture.get(), RenderTextureLayout::DEPTH_READ);
+    InvalidateDrawState();
+    bound_fb = nullptr;
+    raytrace::Indirect(list, in);
+    InvalidateDrawState();
+    bound_fb = nullptr;
+  }
   void RtAmbientOcclusion(RenderCommandList* list, RenderTarget* target) {
     RenderTarget* depth = Target(0, rt_ao_float24, true, 1280, 0, 720);
     if (!depth || !depth->texture || depth->msaa) return;
@@ -3944,6 +3975,7 @@ struct Backend::Impl {
     if (taa.has_view_inverse) std::memcpy(in.eye, taa.view_inverse + 12, sizeof(in.eye));
     in.frame = frame;
     in.write_mask = regs::Read(r, regs::RB_COLOR_MASK) & 0xF;
+    rt_scene_w = in.width, rt_scene_h = in.height;
     FlushClears(list, target);
     Transition(list, target->texture.get(), RenderTextureLayout::COLOR_WRITE);
     Transition(list, depth->texture.get(), RenderTextureLayout::DEPTH_READ);
@@ -6839,6 +6871,26 @@ struct Backend::Impl {
       else if (!taa.camera) rt_pass[2]++;
       else if (!rt_sun_valid) rt_pass[3]++;
       else if (rt_shadow_frame == frame) rt_pass[4]++;
+    }
+    // The post-processing's first pass (ps C3525981) reads the lit HDR scene (resolved to 06AA0000):
+    // ray-traced indirect light and reflections into it first.
+    if (rt_on && !stream && d.ps_hash == 0xC3525981588539C8ull && taa.camera && rt_indirect_frame != frame) {
+      rt_indirect_frame = frame;
+      RtIndirect(list);
+      static int logged = 0;
+      if (logged++ < 2 && d.ps_use && d.fetch) {
+        const uint8_t* fetch = f.At(d.fetch);
+        for (uint32_t m = d.ps_use->texture_mask; m; m &= m - 1) {
+          const uint32_t slot = uint32_t(std::countr_zero(m));
+          uint32_t words[6];
+          for (int w = 0; w < 6; w++) words[w] = be32(fetch + slot * 24 + w * 4);
+          const uint32_t base = FetchBaseAddress(words) & 0x1FFFFFFF;
+          ResolvedTexture* rr = LatestResolved(base, false, (words[2] & 0x1FFF) + 1, ((words[2] >> 13) & 0x1FFF) + 1);
+          REXLOG_INFO("[rt] post pass slot {}: {:08X} {}x{} format {} tiled {} -> resolved {} ({})", slot, base,
+                      (words[2] & 0x1FFF) + 1, ((words[2] >> 13) & 0x1FFF) + 1, words[1] & 0x3F, words[0] >> 31,
+                      rr != nullptr, rr == LatestResolved(0x06AA0000, false, 1280, 720) ? "the indirect pass's" : "other");
+        }
+      }
     }
     // GTA's SSAO: its last pass (ps 9B9F1503, 640x360) holds the occlusion the lighting reads.
     if (rt_on && !stream && d.ps_hash == 0x9B9F150344443E3Eull && count && color[0] && color[0]->texture && taa.camera &&
