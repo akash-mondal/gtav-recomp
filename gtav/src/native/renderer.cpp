@@ -1256,6 +1256,14 @@ class Renderer {
     for (uint32_t i = 0; i < kShotW * kShotH; i++) std::memcpy(&rgb[3 * i], px + 4 * i, 3);
     flick_rb_[slot]->unmap();
     uint64_t index = flick_index_[slot];
+    if (record_left_) {
+      record_left_--;
+      if (FILE* f = std::fopen(fmt::format("{}/frame_{:06}.ppm", LogPath("record"), index).c_str(), "wb")) {
+        std::fprintf(f, "P6\n%u %u\n255\n", kShotW, kShotH);
+        std::fwrite(rgb.data(), 1, rgb.size(), f);
+        std::fclose(f);
+      }
+    }
     // History of the last two frames (grid + image), consecutive guest frames only.
     if (REXCVAR_GET(gtav_native_flicker_catch) && flick_hist_n_ == 2 && index == flick_hist_index_[1] + 1 && flick_hist_index_[1] == flick_hist_index_[0] + 1) {
       const auto &g0 = flick_hist_grid_[0], &g1 = flick_hist_grid_[1];
@@ -1913,7 +1921,22 @@ class Renderer {
       list_->setViewports(plume::RenderViewport(0, 0, float(w), float(h)));
       list_->setScissors(plume::RenderRect(0, 0, int32_t(w), int32_t(h)));
     }
-    if (front && (REXCVAR_GET(gtav_native_flicker_catch) || REXCVAR_GET(gtav_native_replay))) {
+    // logs/record_request (its content: a frame count, default 240): every presented frame from now
+    // into logs/record/ as 1280x720 PPM (scripted glitch hunts).
+    if (record_left_ == 0) {
+      auto req = std::filesystem::path(LogPath("record_request"));
+      std::error_code ec;
+      if (std::filesystem::exists(req, ec)) {
+        std::ifstream in(req);
+        int n = 240;
+        in >> n;
+        std::filesystem::remove(req, ec);
+        record_left_ = uint32_t(std::clamp(n, 1, 2000));
+        std::filesystem::create_directories(LogPath("record"), ec);
+        REXLOG_INFO("[native] recording {} frames to logs/record", record_left_);
+      }
+    }
+    if (front && (REXCVAR_GET(gtav_native_flicker_catch) || REXCVAR_GET(gtav_native_replay) || record_left_)) {
       if (backend_ok_) {
         auto st = backend_.LastStats();
         flick_stats_[slot] = fmt::format("{} draws, {} skipped, {} read after a rewrite, {} new pipelines, "
@@ -2560,6 +2583,7 @@ class Renderer {
 
   Backend backend_;
   static constexpr uint32_t kShotW = 1280, kShotH = 720;
+  uint32_t record_left_ = 0;  // logs/record_request: frames still to save
   // Flicker catcher (--gtav_native_flicker_catch).
   std::unique_ptr<plume::RenderTexture> flick_tex_;
   std::unique_ptr<plume::RenderFramebuffer> flick_fb_;

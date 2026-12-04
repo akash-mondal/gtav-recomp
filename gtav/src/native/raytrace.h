@@ -41,6 +41,9 @@ struct Material {
 using FillFn = std::function<bool(std::vector<float>& positions, std::vector<uint32_t>& indices,
                                   std::vector<float>* uvs)>;
 void AddInstance(uint64_t key, const float world[16], const Material* material, const FillFn& fill);
+// Whether the next AddInstance/AddDynamic calls' objects cast shadows (the game draws them into
+// its shadow maps); non-casters still occlude ambient light, bounce light and reflections.
+void SetCaster(bool caster);
 // A mesh whose vertices move (skinned peds and vehicles): this frame's positions (xyz, before
 // `world`), its triangle list indices and, with a material, texture coordinates. In this frame's
 // scene only; its structure is refitted while the key's vertex and index counts stay the same.
@@ -107,7 +110,7 @@ bool AmbientOcclusion(plume::RenderCommandList* list, const AoInputs& in);
 // reflections (in every weather: the sun's shadow pass does not run in rain).
 // (resolved per tile: the source pixels x, y, w, h go to dx, dy of the kept copy)
 void KeepSpecular(plume::RenderCommandList* list, plume::RenderTexture* specular, uint64_t frame, const uint32_t rect[4],
-                  const uint32_t at[2]);
+                  const uint32_t at[2], uint32_t full_w, uint32_t full_h);
 
 // Ray-traced indirect light and reflections added to the lit scene (the resolved HDR scene the
 // post-processing is about to read). False: nothing done.

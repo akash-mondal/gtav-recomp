@@ -120,12 +120,12 @@ bool SelfHit(device const Material& m, float t, bool front) {
 
 // Any hit along the ray: opaque triangles at once, cut-out ones where their texture's alpha is at
 // least the reference.
-bool Occluded(ray r, instance_acceleration_structure scene, device const Material* mats) {
+bool Occluded(ray r, instance_acceleration_structure scene, device const Material* mats, uint mask = 0xFF) {
   intersection_params params;
   params.accept_any_intersection(true);
   params.assume_geometry_type(geometry_type::triangle);
   intersection_query<triangle_data, instancing> q;
-  q.reset(r, scene, 0xFF, params);
+  q.reset(r, scene, mask, params);
   constexpr sampler s(address::repeat, filter::linear, mip_filter::linear);
   while (q.next()) {
     device const Material& m = mats[q.get_candidate_instance_id()];
@@ -156,7 +156,7 @@ float Transmit(ray r, instance_acceleration_structure scene, device const Materi
   params.accept_any_intersection(true);
   params.assume_geometry_type(geometry_type::triangle);
   intersection_query<triangle_data, instancing> q;
-  q.reset(r, scene, 0xFF, params);
+  q.reset(r, scene, 0x01, params);  // (casters only)
   constexpr sampler s(address::repeat, filter::linear, mip_filter::linear);
   float trans = 1.0;
   tint = float3(1.0);
@@ -453,7 +453,8 @@ kernel void LightVisibility(depth2d<float> depth [[texture(0)]],
     float3 tint;
     open += Transmit(ray(origin, v / l, 0.0, tmax), scene, mats, tint);
   }
-  out.write(float4(open / float(p.rays), dist, 0.0, 0.0), wq);
+  float v = open / float(p.rays);
+  out.write(float4(isfinite(v) ? v : 1.0, isfinite(dist) ? dist : 1e6, 0.0, 0.0), wq);
 }
 
 // Ambient occlusion (in place of GTA's SSAO): cosine-weighted rays over the hemisphere, up to a
@@ -616,7 +617,7 @@ float3 ShadeHit(thread const Hit& h, float3 X, float3 dir, instance_acceleration
   float3 L = p.sun.xyz;
   float ndl = saturate(dot(N, L));
   float sun = 0.0;
-  if (ndl > 0.0) sun = Occluded(ray(X + N * 0.03, L, 0.0, 2000.0), accel, mats) ? 0.0 : ndl;
+  if (ndl > 0.0) sun = Occluded(ray(X + N * 0.03, L, 0.0, 2000.0), accel, mats, 0x01) ? 0.0 : ndl;
   float3 ambient = mix(p.amb_down.rgb, p.amb_up.rgb, saturate(N.z * 0.5 + 0.5));
   // The frame's lights (streetlights, neon, headlights): GTA's falloff (1 - d^2/r^2)^2, a spot's
   // cone; unshadowed (one ray each would cost too much here).
@@ -644,7 +645,7 @@ float3 ShadeHit(thread const Hit& h, float3 X, float3 dir, instance_acceleration
   if (top_l > 0.0) {
     float3 v = top_pos - (X + N * 0.03);
     float len = length(v);
-    if (len > 0.35 && Occluded(ray(X + N * 0.03, v / len, 0.0, len - 0.3), accel, mats)) local -= top;
+    if (len > 0.35 && Occluded(ray(X + N * 0.03, v / len, 0.0, len - 0.3), accel, mats, 0x01)) local -= top;
   }
   return albedo * (p.sun_color.rgb * sun + ambient + local);
 }
@@ -846,7 +847,7 @@ kernel void ForwardShadow(depth2d<float> kept [[texture(0)]],
     float2 u = fract(float2(0.7548777, 0.5698403) * float(i + (p.frame % 16) * 4) + noise);
     float r = sqrt(u.x) * p.sun.w, a = 6.2831853 * u.y;
     float3 dir = normalize(L + t * (r * cos(a)) + b * (r * sin(a)));
-    open += Occluded(ray(origin, dir, 0.0, 4000.0), accel, mats) ? 0.0 : 1.0;
+    open += Occluded(ray(origin, dir, 0.0, 4000.0), accel, mats, 0x01) ? 0.0 : 1.0;
   }
   out.write(float4(open * 0.25), gid);
 }
@@ -995,6 +996,7 @@ float2 Upsample(texture2d<float> vis, depth2d<float> depth, constant Params& p, 
 fragment float4 MultiplyPS(VOut i [[stage_in]], texture2d<float> vis [[texture(0)]], depth2d<float> depth [[texture(3)]],
                            constant Params& p [[buffer(1)]]) {
   float v = Upsample(vis, depth, p, i.pos.xy).x;
+  v = isfinite(v) ? saturate(v) : 1.0;
   return float4(v, v, v, v);
 }
 // A light's visibility (bilateral 5x5 on the view distance) into the target's alpha, which the
@@ -1013,7 +1015,8 @@ fragment float4 LightAlphaPS(VOut i [[stage_in]], texture2d<float> vis [[texture
       sum += s.x * w;
       wsum += w;
     }
-  return float4(0.0, 0.0, 0.0, sum / max(wsum, 1e-5));
+  float a = sum / max(wsum, 1e-5);
+  return float4(0.0, 0.0, 0.0, isfinite(a) ? saturate(a) : 1.0);  // (a NaN would blow up the light: a bloom blob)
 }
 // The scene with the bounce light (on the surface's albedo) and reflections (on its specular
 // intensity, by Fresnel) added: the indirect terms bilateral-upsampled from half resolution.
@@ -1085,7 +1088,8 @@ fragment float4 IndirectPS(VOut i [[stage_in]], texture2d<float> scene [[texture
 }
 // The occlusion into the SSAO target (its red channel, 1: open).
 fragment float4 AoWritePS(VOut i [[stage_in]], texture2d<float> ao [[texture(0)]]) {
-  return float4(ao.read(uint2(i.pos.xy)).x);
+  float a = ao.read(uint2(i.pos.xy)).x;
+  return float4(isfinite(a) ? saturate(a) : 1.0);
 }
 // The target's alpha as it was before the lights (restored after them).
 fragment float4 RestoreAlphaPS(VOut i [[stage_in]], texture2d<float> saved [[texture(0)]]) {
@@ -1105,6 +1109,7 @@ fragment float4 CombinePS(VOut i [[stage_in]], texture2d<float> vis [[texture(0)
   float4 f = min(float4(v.x), mix(float4(1.0), cascades, smoothstep(0.55, 0.95, v.y)));
   if (p.debug == 4) f = cascades;
   if (p.debug == 5) f = float4(v.x);
+  f = select(float4(1.0), saturate(f), isfinite(f));
   return x * f;
 }
 )";
@@ -1116,6 +1121,8 @@ struct Mesh {
   uint64_t last_frame = 0;
   float center[3] = {}, radius = 0;  // its vertices' bounding sphere
   bool failed = false;
+  uint64_t drawn = ~0ull;   // the last frame the game drew it (anywhere)
+  uint32_t placements = 0;  // its instances kept (a mesh placed once is a single object: a door)
   // A cut-out mesh: its texture coordinates and the texture whose alpha the rays test.
   id<MTLBuffer> uvs = nil;
   id<MTLTexture> texture = nil;
@@ -1132,6 +1139,7 @@ struct DynMesh {
   float m[12];
   uint64_t frame = ~0ull;
   bool built = false;
+  bool caster = true;
 };
 
 struct GpuMaterial {  // as the shaders' Material
@@ -1143,6 +1151,7 @@ struct GpuMaterial {  // as the shaders' Material
 
 struct Instance {
   Mesh* mesh;
+  bool caster;
   float m[12];  // MTLPackedFloat4x3: 4 columns of xyz
   float center[3], radius;  // in the world
   uint64_t seen;            // the last frame the game drew it
@@ -1186,6 +1195,8 @@ struct State {
   std::vector<DynMesh*> dynamic_frame;
   id<MTLBuffer> dynamic_scratch = nil;
   float cam_vp[16] = {};
+  float cam_eye[3] = {};
+  bool next_caster = true;  // SetCaster
   id<MTLBuffer> instance_buffers[kSlots] = {};
   id<MTLBuffer> material_buffers[kSlots] = {};  // GpuMaterial per scene instance
   NSMutableArray<id<MTLResource>>* scene_resources = nil;  // what the cut-out materials point at
@@ -1388,6 +1399,8 @@ void AddInstance(uint64_t key, const float w[16], const Material* material, cons
   }
   if (auto found = g.instances.find(h); found != g.instances.end()) {
     found->second.seen = g.frame;
+    found->second.caster = g.next_caster;
+    found->second.mesh->drawn = g.frame;
     return;
   }
   if (g.instances.size() >= kMaxInstances) return;
@@ -1426,7 +1439,7 @@ void AddInstance(uint64_t key, const float w[16], const Material* material, cons
   if (m.failed) return;
   m.last_frame = g.frame;
   if (!m.blas && g.pending_set.insert(key).second) g.pending.push_back(key);
-  Instance inst{&m, {}, {}, 0, g.frame};
+  Instance inst{&m, g.next_caster, {}, {}, 0, g.frame};
   for (int c = 0; c < 4; c++)  // column c: row c of the row-vector matrix
     for (int r = 0; r < 3; r++) inst.m[c * 3 + r] = w[c * 4 + r];
   float scale = 0;
@@ -1435,7 +1448,13 @@ void AddInstance(uint64_t key, const float w[16], const Material* material, cons
     scale = std::max(scale, std::sqrt(w[r * 4] * w[r * 4] + w[r * 4 + 1] * w[r * 4 + 1] + w[r * 4 + 2] * w[r * 4 + 2]));
   }
   inst.radius = m.radius * scale;
-  g.instances.emplace(h, inst);
+  m.drawn = g.frame;
+  if (g.instances.emplace(h, inst).second) m.placements++;
+}
+
+void SetCaster(bool caster) {
+  std::lock_guard lock(g.mutex);
+  g.next_caster = caster;
 }
 
 void AddDynamic(uint64_t key, const float w[16], const Material* material, const std::vector<float>& positions,
@@ -1475,6 +1494,7 @@ void AddDynamic(uint64_t key, const float w[16], const Material* material, const
   for (int c = 0; c < 4; c++)
     for (int r = 0; r < 3; r++) dm.m[c * 3 + r] = w[c * 4 + r];
   dm.frame = g.frame;
+  dm.caster = g.next_caster;
   m.last_frame = g.frame;
   g.dynamic_frame.push_back(&dm);
 }
@@ -1492,6 +1512,13 @@ struct Params {  // as the shaders'
 // done.
 // New meshes' structures (within the frame's budget), then the scene of this frame's instances,
 // once a frame (the sun's and the lights' shadows share it). False: nothing to trace against.
+// The camera from cam_vp (what clip space's (0, 0, 1, 0) comes from).
+bool InverseViewProj(const float* m, float out[16], float eye[3]);
+void SetCamEye() {
+  float inv[16], eye[3];
+  if (InverseViewProj(g.cam_vp, inv, eye)) std::memcpy(g.cam_eye, eye, sizeof(eye));
+}
+
 bool BuildScene(id<MTLCommandBuffer> cb, uint64_t frame) {
   if (g.scene_frame == frame) return g.scene_ok;
   g.scene_frame = frame;
@@ -1628,7 +1655,16 @@ bool BuildScene(id<MTLCommandBuffer> cb, uint64_t frame) {
       for (int k = 0; k < 4 && in_view; k++)
         in_view = planes[k][0] * inst.center[0] + planes[k][1] * inst.center[1] + planes[k][2] * inst.center[2] +
                       planes[k][3] > -inst.radius;
-      if (in_view || age > kKeepFrames) {
+      // (an object drawn elsewhere this frame that has no other placement moved: a door that opened,
+      // a prop knocked over; its old place goes at once, in view or not)
+      const bool moved = inst.mesh->drawn == g.frame && inst.mesh->placements <= 2;
+      // (near the camera the shadow cascades' draws bring what casts into the view every frame: an
+      // object kept there unseen is stale, an interior left behind or a door that moved; the far
+      // field, past the cascades, is kept: flying over the city)
+      const float dx = inst.center[0] - g.cam_eye[0], dy = inst.center[1] - g.cam_eye[1], dz = inst.center[2] - g.cam_eye[2];
+      const bool near = dx * dx + dy * dy + dz * dz < (150.0f + inst.radius) * (150.0f + inst.radius);
+      if (in_view || moved || near || age > kKeepFrames) {
+        inst.mesh->placements--;
         it = g.instances.erase(it);
         continue;
       }
@@ -1658,7 +1694,7 @@ bool BuildScene(id<MTLCommandBuffer> cb, uint64_t frame) {
     std::memcpy(&d.transformationMatrix, inst.m, sizeof(inst.m));
     d.options = mesh->cutout || mesh->glass ? MTLAccelerationStructureInstanceOptionNonOpaque
                                             : MTLAccelerationStructureInstanceOptionOpaque;
-    d.mask = 0xFF;
+    d.mask = inst.caster ? 0xFF : 0xFE;  // (bit 0: casts shadows)
     d.accelerationStructureIndex = slot_it->second;
   }
   for (DynMesh* dm : g.dynamic_frame) {
@@ -1683,7 +1719,7 @@ bool BuildScene(id<MTLCommandBuffer> cb, uint64_t frame) {
     mat.flags |= 2;
     std::memcpy(&d.transformationMatrix, dm->m, sizeof(dm->m));
     d.options = MTLAccelerationStructureInstanceOptionNonOpaque;
-    d.mask = 0xFF;
+    d.mask = dm->caster ? 0xFF : 0xFE;
     d.accelerationStructureIndex = slot_it->second;
   }
   if (!count) return false;
@@ -1720,6 +1756,7 @@ id<MTLCommandBuffer> Trace(plume::RenderCommandList* list, const ShadowInputs& i
   if (!cb) return nil;
   const uint32_t slot = uint32_t(in.frame % kSlots);
   std::memcpy(g.cam_vp, in.view_proj, sizeof(g.cam_vp));
+  SetCamEye();
   if (!BuildScene(cb, in.frame)) return nil;
   NSArray<id<MTLAccelerationStructure>>* structures = g.scene_structures;
   const uint32_t count = g.scene_count;
@@ -2032,7 +2069,7 @@ bool AmbientOcclusion(plume::RenderCommandList* list, const AoInputs& in) {
   if (!write) return false;
   id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)list->beginExternalEncoding();
   if (!cb) return false;
-  if (g.scene_frame != in.frame) std::memcpy(g.cam_vp, in.view_proj, sizeof(g.cam_vp));
+  if (g.scene_frame != in.frame) std::memcpy(g.cam_vp, in.view_proj, sizeof(g.cam_vp)), SetCamEye();
   if (!BuildScene(cb, in.frame)) return false;
   g.ao_frame = in.frame;
   if (g.depth_keep_frame != in.frame) {  // (no sun pass this frame, rain: the indirect pass's depth from here)
@@ -2124,17 +2161,18 @@ void AddLight(const float pos[3], float range, const float color[3], int type, c
 }
 
 void KeepSpecular(plume::RenderCommandList* list, plume::RenderTexture* specular, uint64_t frame, const uint32_t rect[4],
-                  const uint32_t at[2]) {
+                  const uint32_t at[2], uint32_t full_w, uint32_t full_h) {
   if (!Available() || !specular) return;
   std::lock_guard lock(g.mutex);
   id<MTLTexture> src = (__bridge id<MTLTexture>)specular->getNativeHandle();
   if (!src || src.sampleCount != 1) return;
   id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)list->beginExternalEncoding();
   if (!cb) return;
-  if (!g.spec_keep || g.spec_keep.width != src.width || g.spec_keep.height != src.height ||
+  // (the whole frame's size: the tiles come from targets of their own sizes)
+  if (!g.spec_keep || g.spec_keep.width != full_w || g.spec_keep.height != full_h ||
       g.spec_keep.pixelFormat != src.pixelFormat) {
-    MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:src.pixelFormat width:src.width
-                                                                                height:src.height mipmapped:NO];
+    MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:src.pixelFormat width:full_w
+                                                                                height:full_h mipmapped:NO];
     d.usage = MTLTextureUsageShaderRead;
     d.storageMode = MTLStorageModePrivate;
     g.spec_keep = [g.device newTextureWithDescriptor:d];
@@ -2142,7 +2180,8 @@ void KeepSpecular(plume::RenderCommandList* list, plume::RenderTexture* specular
   }
   const uint32_t x = std::min<uint32_t>(rect[0], uint32_t(src.width)), y = std::min<uint32_t>(rect[1], uint32_t(src.height));
   const uint32_t w = std::min<uint32_t>(rect[2], uint32_t(src.width) - x), h = std::min<uint32_t>(rect[3], uint32_t(src.height) - y);
-  const uint32_t dx = std::min<uint32_t>(at[0], uint32_t(src.width) - w), dy = std::min<uint32_t>(at[1], uint32_t(src.height) - h);
+  const uint32_t dx = at[0], dy = at[1];
+  if (dx + w > full_w || dy + h > full_h) return;
   if (!w || !h) return;
   id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
   [b copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(x, y, 0) sourceSize:MTLSizeMake(w, h, 1)
@@ -2164,7 +2203,7 @@ bool Indirect(plume::RenderCommandList* list, const IndirectInputs& in) {
   if (!composite) return false;
   id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)list->beginExternalEncoding();
   if (!cb) return false;
-  if (g.scene_frame != in.frame) std::memcpy(g.cam_vp, in.view_proj, sizeof(g.cam_vp));
+  if (g.scene_frame != in.frame) std::memcpy(g.cam_vp, in.view_proj, sizeof(g.cam_vp)), SetCamEye();
   if (!BuildScene(cb, in.frame)) return false;
   g.ind_frame = in.frame;
   static bool logged = false;
@@ -2199,9 +2238,11 @@ bool Indirect(plume::RenderCommandList* list, const IndirectInputs& in) {
     }
   }
   if (!g.no_spec) g.no_spec = MakeTexture(MTLPixelFormatRGBA8Unorm, 1, 1);  // (zero: no reflections)
+  // (the G-buffer's target 480 at the sun's shadow pass: the whole frame; else the tiles kept as the
+  // G-buffer was resolved, rain, where there is no shadow pass)
   id<MTLTexture> spec = !refl_on                              ? g.no_spec
-                       : g.spec_keep && g.spec_keep_frame == in.frame ? g.spec_keep
                        : g.before && g.before_frame == in.frame       ? g.before
+                       : g.spec_keep && g.spec_keep_frame == in.frame ? g.spec_keep
                                                                       : g.no_spec;
   struct {
     float inv_vp[16], vp[16], prev_vp[16];
@@ -2389,7 +2430,7 @@ bool ShadowLight(plume::RenderCommandList* list, const LightInputs& in) {
   } p{};
   if (!InverseViewProj(in.view_proj, p.inv_vp, p.eye)) return false;
   id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)list->beginExternalEncoding();
-  if (g.scene_frame != in.frame) std::memcpy(g.cam_vp, in.view_proj, sizeof(g.cam_vp));
+  if (g.scene_frame != in.frame) std::memcpy(g.cam_vp, in.view_proj, sizeof(g.cam_vp)), SetCamEye();
   if (!cb || !BuildScene(cb, in.frame)) return false;
   if (!g.light_vis || g.light_vis.width != (in.width + 1) / 2 || g.light_vis.height != (in.height + 1) / 2)
     g.light_vis = MakeTexture(MTLPixelFormatRG16Float, (in.width + 1) / 2, (in.height + 1) / 2);

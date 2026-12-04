@@ -296,6 +296,13 @@ static double ScreenPixelHeight() {
   return 0;
 #endif
 }
+REXCVAR_DEFINE_BOOL(gtav_rt_cascade_casters, true, "GTAV",
+                    "Ray tracing (diagnostic): the shadow cascades' draws (casters out of view) in the structures");
+REXCVAR_DEFINE_BOOL(gtav_rt_cascade_casters_derived, true, "GTAV",
+                    "Ray tracing (diagnostic): the cascades' draws placed by a derived view-projection");
+REXCVAR_DEFINE_BOOL(gtav_rt_casters_only, true, "GTAV",
+                    "Ray tracing: near the camera only what the game draws into its shadow maps casts (doors, "
+                    "interiors and other non-casters stay out)");
 REXCVAR_DEFINE_DOUBLE(gtav_native_render_scale, GTAV_RENDER_SCALE_DEFAULT, "GTAV",
                       "Native renderer: render the full-width (1280) targets at this fraction of their size "
                       "(0.5-3: above 1 renders at a higher resolution than the Xbox 720p; 0: the screen's own "
@@ -3432,10 +3439,15 @@ struct Backend::Impl {
       default: return v;
     }
   }
-  uint64_t rt_skip[12] = {}, rt_skip_frame = 0, rt_derived = 0, rt_pass[6] = {};
+  uint64_t rt_skip[13] = {}, rt_skip_frame = 0, rt_derived = 0, rt_pass[6] = {};
   struct CascadeVp {
     uint64_t frame = ~0ull;
     double inv[16];
+    // A candidate (from one mesh seen once in the view): taken once a second such mesh agrees (a
+    // mesh the view shows once may have another copy the cascade drew: a wrong view-projection
+    // misplaces every caster of the cascade, phantom shadows).
+    uint64_t cand_frame = ~0ull, cand_mesh = 0;
+    double cand[16];
   };
   std::unordered_map<uint64_t, CascadeVp> rt_cascade_vp;  // by the cascade's viewport origin
   double rt_inv_vp[16];
@@ -3562,8 +3574,50 @@ struct Backend::Impl {
                     clip[1] / clip[3], clip[3]);
       }
   }
+  // Meshes the game draws into its shadow cascades (by their vertex and index data), the frame they
+  // were last: only those cast near the camera (doors, interiors and other non-casters stay out).
+  std::unordered_map<uint64_t, uint64_t> rt_casters;
+  static uint64_t CasterId(const DrawCommand& d) {
+    uint64_t h = 0xCBF29CE484222325ull;
+    for (uint64_t v : {uint64_t(d.streams[0].address) + d.streams[0].offset, uint64_t(d.index_address), uint64_t(d.start),
+                       uint64_t(d.count), uint64_t(uint32_t(d.base_vertex))})
+      h = (h ^ v) * 0x100000001B3ull;
+    return h;
+  }
+  // Within this distance of the camera (casters placed by a derived cascade view-projection are
+  // only used past it: near the camera the view's own draws and the cascades' draws with their
+  // world matrix hold them, and a rare wrong derivation left phantom shadows there).
+  bool RtNearCamera(const float* world, double dist) {
+    if (!taa.camera) return false;
+    if (rt_inv_frame != frame) {
+      if (!MatInvertD(taa.vp, rt_inv_vp)) return false;
+      rt_inv_frame = frame;
+    }
+    const double ew = rt_inv_vp[11];
+    if (std::fabs(ew) < 1e-12) return false;
+    const double dx = world[12] - rt_inv_vp[8] / ew, dy = world[13] - rt_inv_vp[9] / ew, dz = world[14] - rt_inv_vp[10] / ew;
+    return dx * dx + dy * dy + dz * dz < dist * dist;
+  }
+  bool RtNonCaster(const DrawCommand& d, const float* world) {
+    if (!REXCVAR_GET(gtav_rt_casters_only)) return false;
+    auto it = rt_casters.find(CasterId(d));
+    if (it != rt_casters.end() && frame - it->second < 8) return false;
+    if (!taa.camera || rt_inv_frame != frame) {
+      if (!taa.camera || !MatInvertD(taa.vp, rt_inv_vp)) return false;
+      rt_inv_frame = frame;
+    }
+    const double ew = rt_inv_vp[11];
+    if (std::fabs(ew) < 1e-12) return false;
+    const double dx = world[12] - rt_inv_vp[8] / ew, dy = world[13] - rt_inv_vp[9] / ew, dz = world[14] - rt_inv_vp[10] / ew;
+    return dx * dx + dy * dy + dz * dz < 120.0 * 120.0;  // (past the cascades: everything casts)
+  }
   void RtCapture(const FramePacket& f, const DrawCommand& d, const uint8_t* r, bool cascade, float vx, float vy,
                  bool glass = false) {
+    if (cascade) {
+      rt_casters[CasterId(d)] = frame;
+      if (rt_casters.size() > 300000) rt_casters.clear();
+      if (!REXCVAR_GET(gtav_rt_cascade_casters)) return;
+    }
     // GTAV_RT_SKIPS=1 (diagnostic): why depth-writing draws stay out of the structures, per 300 frames.
     static const bool skip_log = std::getenv("GTAV_RT_SKIPS") != nullptr;
     if (skip_log && frame / 300 != rt_skip_frame) {
@@ -3572,7 +3626,8 @@ struct Backend::Impl {
                   "position type {}, no world {}, stream {}, world {}, no view-projection {}; derived {}, cut-outs {}", rt_skip[9], rt_skip[0],
                   rt_skip[1], rt_skip[2], rt_skip[3], rt_skip[4], rt_skip[5], rt_skip[6], rt_skip[7], rt_skip[8],
                   rt_skip[10], rt_derived, rt_cutouts);
-      REXLOG_INFO("[rt] skinned in 300 frames: {}; light volume draws {}; glass {}", rt_skinned, rt_light_draws, rt_glass);
+      REXLOG_INFO("[rt] skinned in 300 frames: {}; light volume draws {}; glass {}; not casters {}", rt_skinned,
+                  rt_light_draws, rt_glass, rt_skip[12]);
       rt_light_draws = 0, rt_glass = 0;
       rt_cutouts = 0, rt_skinned = 0;
       REXLOG_INFO("[rt] shadow pass draws {}: no target {}, no camera {}, no sun {}, again {}; traced {}", rt_pass[0],
@@ -3680,6 +3735,7 @@ struct Backend::Impl {
         }
         inv = rt_inv_vp;
       } else {
+        if (REXCVAR_GET(gtav_rt_cascade_casters_derived) == false) return;
         float wvp[16];
         load(8, wvp);
         auto& cv = rt_cascade_vp[vkey];
@@ -3702,7 +3758,26 @@ struct Backend::Impl {
             return void(rt_skip[10]++);
           }
           MatMul(iw, wvp, m);
-          if (!MatInvertD(m, cv.inv)) return void(rt_skip[10]++);
+          double cand[16];
+          if (!MatInvertD(m, cand)) return void(rt_skip[10]++);
+          bool agreed = false;
+          if (cv.cand_frame == frame && cv.cand_mesh != mk) {
+            float check[16];  // this mesh placed by the earlier candidate: where the view has it?
+            if (WorldFrom(wvp, cv.cand, check)) {
+              const float ex = check[12] - kw->second.w[12], ey = check[13] - kw->second.w[13], ez = check[14] - kw->second.w[14];
+              agreed = ex * ex + ey * ey + ez * ez < 0.15f * 0.15f;
+            }
+          }
+          if (!agreed) {  // (the first, or a disagreeing one: this one waits to be confirmed)
+            std::memcpy(cv.cand, cand, sizeof(cand));
+            cv.cand_frame = frame, cv.cand_mesh = mk;
+            if (rt_deferred.size() < 4096) {
+              rt_deferred.push_back({d, pos, vkey, {}, textured, material});
+              std::memcpy(rt_deferred.back().wvp, wvp, sizeof(wvp));
+            }
+            return void(rt_skip[10]++);
+          }
+          std::memcpy(cv.inv, cv.cand, sizeof(cv.inv));
           cv.frame = frame;
           rt_cascades_found++;
           // The draws of this cascade that came before.
@@ -3714,7 +3789,8 @@ struct Backend::Impl {
           });
           for (const Deferred& w : waiting) {
             float ww[16];
-            if (WorldFrom(w.wvp, cv.inv, ww)) RtAddKeyed(w.d, w.pos, ww, w.cutout ? &w.material : nullptr), rt_derived++;
+            if (WorldFrom(w.wvp, cv.inv, ww) && !RtNearCamera(ww, 60.0))
+              RtAddKeyed(w.d, w.pos, ww, w.cutout ? &w.material : nullptr), rt_derived++;
           }
         }
         inv = cv.inv;
@@ -3727,6 +3803,7 @@ struct Backend::Impl {
           for (int k = 0; k < 4; k++) v += double(wvp[i * 4 + k]) * inv[k * 4 + j];
           world[i * 4 + j] = float(v);
         }
+      if (cascade && RtNearCamera(world, 60.0)) return void(rt_skip[10]++);  // (see RtNearCamera)
       rt_derived++;
     }
     if (!affine(world)) return void(rt_skip[8]++);
@@ -3739,6 +3816,9 @@ struct Backend::Impl {
       key = (key ^ v) * 0x100000001B3ull;
     // (the structures' key: the mesh and its texture; the cascades match meshes by the mesh alone)
     const uint64_t tkey = textured ? (key ^ material.texture_key) * 0x100000001B3ull : key;
+    const bool caster = cascade || glass || !RtNonCaster(d, world);
+    if (!caster) rt_skip[12]++;
+    raytrace::SetCaster(caster);
     if (skinned) return RtSkin(f, d, pos, weights, bones, tkey, world, textured ? &material : nullptr);
     if (!cascade) {  // (a mesh drawn once in the world: the shadow cascades' view-projections from it)
       auto [kw, fresh] = rt_mesh_world.try_emplace(key);
@@ -9037,9 +9117,10 @@ struct Backend::Impl {
       auto c = regs::Color(r, int(source));
       src = Target(c.base, uint32_t(c.format), false, surface.pitch, surface.msaa, dh);
       FlushClears(list, src);
-      // The G-buffer's specular (its third target, EDRAM 600; resolved per tile): kept for the
-      // ray-traced reflections before later passes reuse the memory.
-      if (rt_on && c.base == 0x600 && surface.pitch == 1280 && !src->msaa && src->texture && rt_ao_frame != frame) {
+      // The G-buffer's specular (its fourth target, resolved per tile: EDRAM 600 for the top tile,
+      // 480 for the bottom): kept for the ray-traced reflections before later passes reuse it.
+      if (rt_on && source == 2 && uint32_t(c.format) == 0 && surface.pitch == 1280 && dw == 1280 && dh == 720 &&
+          !src->msaa && src->texture && rt_ao_frame != frame) {
         InvalidateDrawState();
         bound_fb = nullptr;
         const float sc = src->scale;
@@ -9047,7 +9128,13 @@ struct Backend::Impl {
         const uint32_t x2 = rc.has_rect ? rc.source_rect[2] : 1280, y2 = rc.has_rect ? rc.source_rect[3] : dh;
         const uint32_t rect[4] = {Sz(x1, sc), Sz(y1, sc), Sz(x2, sc) - Sz(x1, sc), Sz(y2, sc) - Sz(y1, sc)};
         const uint32_t at[2] = {Sz(rc.has_point ? rc.dest_point[0] : x1, sc), Sz(rc.has_point ? rc.dest_point[1] : y1, sc)};
-        raytrace::KeepSpecular(list, src->texture.get(), frame, rect, at);
+        raytrace::KeepSpecular(list, src->texture.get(), frame, rect, at, Sz(1280, sc), Sz(720, sc));
+        static int logged = 0;
+        if (logged < 4) {
+          logged++;
+          REXLOG_INFO("[rt] specular tile {},{} {}x{} -> {},{} (frame {}x{}, target height {})", rect[0], rect[1], rect[2],
+                      rect[3], at[0], at[1], Sz(1280, sc), Sz(720, sc), src->height);
+        }
         InvalidateDrawState();
       }
       static const bool taa_skip = [] { const char* e = std::getenv("GTAV_TAA_DEBUG"); return e && std::atoi(e) == 5; }();
