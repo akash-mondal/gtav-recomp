@@ -243,7 +243,7 @@ REXCVAR_DEFINE_DOUBLE(gtav_native_hdr_peak, 6.0, "GTAV",
 REXCVAR_DEFINE_BOOL(gtav_native_cmaa2, true, "GTAV",
                     "Metal: CMAA2 anti-aliasing of the scene before the MetalFX spatial upscaler "
                     "(gtav_native_metalfx_aa 5-7), which keeps jagged edges as they are. Live");
-REXCVAR_DEFINE_BOOL(gtav_native_metalfx_framegen, false, "GTAV",
+REXCVAR_DEFINE_BOOL(gtav_native_metalfx_framegen, true, "GTAV",
                     "Metal (macOS/iOS 26): MetalFX frame generation, a frame interpolated between each two of "
                     "the game's (30 fps shown as 60), the HUD and menus laid over it unmoved. Needs MetalFX "
                     "anti-aliasing (its depth and motion). Live");
