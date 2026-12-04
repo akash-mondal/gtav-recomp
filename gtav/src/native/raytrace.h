@@ -105,6 +105,7 @@ struct IndirectInputs {
   plume::RenderTexture* depth = nullptr;
   uint32_t width = 0, height = 0;          // the scene's pixels used
   uint32_t depth_width = 0, depth_height = 0;  // the depth's (the sun pass's scene size)
+  float sun_dir[3] = {0, 0, 1};            // (surfaces drawn after the sun's pass: water, glass)
   float view_proj[16] = {}, prev_view_proj[16] = {};
   bool history = false;
   uint64_t frame = 0;

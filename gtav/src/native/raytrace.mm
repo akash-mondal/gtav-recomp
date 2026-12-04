@@ -473,6 +473,7 @@ struct IndirectParams {
   float gi;           // strengths
   float reflections;
   uint debug;         // 10: the bounce light alone, 11: the reflections alone (and their weight in alpha)
+  float4 sun;         // xyz towards the sun, w the tangent of its disc's radius
 };
 
 float3 IndWorld(depth2d<float> depth, constant IndirectParams& p, int2 q) {
@@ -526,7 +527,7 @@ kernel void IndirectTrace(depth2d<float> depth [[texture(0)]],
   float noise = Ign(float2(gid) + float(p.frame % 64) * 5.588238);
   // Diffuse: two cosine-weighted rays.
   float3 gi = 0.0;
-  for (uint i = 0; i < 2; i++) {
+  for (uint i = 0; i < (p.gi > 0.0 ? 2u : 0u); i++) {
     float2 u = fract(float2(0.7548777, 0.5698403) * float(i + (p.frame % 64) * 2) + noise);
     float r = sqrt(u.x), a = 6.2831853 * u.y;
     float3 dir = t * (r * cos(a)) + b * (r * sin(a)) + N * sqrt(max(1.0 - u.x, 0.0));
@@ -545,9 +546,42 @@ kernel void IndirectTrace(depth2d<float> depth [[texture(0)]],
   float3 rdir = normalize(R + (rt * cos(6.2831853 * u.y) + rb * sin(6.2831853 * u.y)) * sqrt(u.x) * spread);
   if (dot(rdir, N) < 0.0) rdir = R;
   float4 refl = 0.0;
-  float h = Nearest(ray(origin, rdir, 0.0, 300.0), accel, mats);
-  if (h > 0.0) refl = SeenAt(origin + rdir * h, scene, depth, p);
+  if (sp.r > 0.02 && p.reflections > 0.0) {  // (no ray where the surface reflects next to nothing)
+    float h = Nearest(ray(origin, rdir, 0.0, 300.0), accel, mats);
+    if (h > 0.0) refl = SeenAt(origin + rdir * h, scene, depth, p);
+  }
   refl_out.write(refl, gid);
+}
+
+// The sun's visibility on the surfaces drawn after its pass (water, glass: nearer in the live depth
+// than in the one kept from the sun's pass), 1 elsewhere; soft by the sun's disc, stable per pixel.
+kernel void ForwardShadow(depth2d<float> kept [[texture(0)]],
+                          depth2d<float> live [[texture(1)]],
+                          texture2d<float, access::write> out [[texture(2)]],
+                          instance_acceleration_structure accel [[buffer(0)]],
+                          constant IndirectParams& p [[buffer(1)]],
+                          device const Material* mats [[buffer(2)]],
+                          uint2 gid [[thread_position_in_grid]]) {
+  if (any(gid >= p.full)) return;
+  float dl = live.read(gid), dk = kept.read(gid);
+  if (dl <= 0.0 || dl <= dk + 1e-6) { out.write(float4(1.0), gid); return; }
+  float2 uv = (float2(gid) + 0.5) / float2(p.full);
+  float4 wp = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, dl, 1.0) * p.inv_vp;
+  float3 P = wp.xyz / wp.w;
+  float dist = length(P - p.eye.xyz);
+  float3 L = p.sun.xyz;
+  float3 t = normalize(abs(L.z) < 0.99 ? cross(L, float3(0, 0, 1)) : cross(L, float3(1, 0, 0)));
+  float3 b = cross(L, t);
+  float3 origin = P + L * (0.05 + 0.001 * dist) + float3(0, 0, 0.02);
+  float noise = Ign(float2(gid) + float(p.frame % 16) * 5.588238);
+  float open = 0.0;
+  for (uint i = 0; i < 4; i++) {
+    float2 u = fract(float2(0.7548777, 0.5698403) * float(i + (p.frame % 16) * 4) + noise);
+    float r = sqrt(u.x) * p.sun.w, a = 6.2831853 * u.y;
+    float3 dir = normalize(L + t * (r * cos(a)) + b * (r * sin(a)));
+    open += Occluded(ray(origin, dir, 0.0, 4000.0), accel, mats) ? 0.0 : 1.0;
+  }
+  out.write(float4(open * 0.25), gid);
 }
 
 // Accumulated over frames (reprojected, same view distance); w: the history length.
@@ -652,8 +686,15 @@ fragment float4 LightAlphaPS(VOut i [[stage_in]], texture2d<float> vis [[texture
 fragment float4 IndirectPS(VOut i [[stage_in]], texture2d<float> scene [[texture(0)]], texture2d<float> albedo [[texture(1)]],
                            texture2d<float> spec [[texture(2)]], texture2d<float> gi [[texture(3)]],
                            texture2d<float> refl [[texture(4)]], depth2d<float> depth [[texture(5)]],
-                           constant IndirectParams& p [[buffer(1)]]) {
+                           texture2d<float> forward [[texture(6)]], constant IndirectParams& p [[buffer(1)]]) {
   float4 c = scene.read(uint2(i.pos.xy));
+  {  // water and glass: the sun's ray-traced shadow (3x3 average of the stable per-pixel rays)
+    int2 fq = min(int2(i.pos.xy * float2(p.full) / float2(p.out)), int2(p.full) - 1);
+    float v = 0.0;
+    for (int y = -1; y <= 1; y++)
+      for (int x = -1; x <= 1; x++) v += forward.read(uint2(clamp(fq + int2(x, y), int2(0), int2(p.full) - 1))).x;
+    c.rgb *= mix(1.0, v / 9.0, 0.6);
+  }
   if (p.debug == 12) return float4(1.0, 0.0, 0.0, 1.0);
   float2 dpos = i.pos.xy * float2(p.full) / float2(p.out);  // (in the depth's pixels)
   int2 q = min(int2(dpos), int2(p.full) - 1);
@@ -762,7 +803,8 @@ struct State {
   id<MTLDevice> device = nil;
   id<MTLComputePipelineState> visibility = nil, temporal = nil, filter = nil;
   id<MTLComputePipelineState> ao_trace = nil, ao_temporal = nil, ao_filter = nil;
-  id<MTLComputePipelineState> ind_trace = nil, ind_temporal = nil;
+  id<MTLComputePipelineState> ind_trace = nil, ind_temporal = nil, forward_shadow = nil;
+  id<MTLTexture> forward_vis = nil;
   id<MTLTexture> ind_copy = nil, ind_out = nil, gi_raw = nil, refl_raw = nil, gi_hist[2] = {}, refl_hist[2] = {};
   id<MTLTexture> no_spec = nil;
   uint32_t ind_index = 0;
@@ -846,10 +888,12 @@ void Init() {
   g.ind_trace = [g.device newComputePipelineStateWithFunction:[g.library newFunctionWithName:@"IndirectTrace"] error:&error];
   g.ind_temporal = [g.device newComputePipelineStateWithFunction:[g.library newFunctionWithName:@"IndirectTemporal"]
                                                            error:&error];
+  g.forward_shadow = [g.device newComputePipelineStateWithFunction:[g.library newFunctionWithName:@"ForwardShadow"]
+                                                             error:&error];
   g.light_visibility = [g.device newComputePipelineStateWithFunction:[g.library newFunctionWithName:@"LightVisibility"]
                                                                error:&error];
   if (!g.visibility || !g.filter || !g.temporal || !g.light_visibility || !g.ao_trace || !g.ao_temporal || !g.ao_filter ||
-      !g.ind_trace || !g.ind_temporal) {
+      !g.ind_trace || !g.ind_temporal || !g.forward_shadow) {
     REXLOG_ERROR("[rt] compute pipelines failed: {}", error ? error.localizedDescription.UTF8String : "?");
     return;
   }
@@ -1736,6 +1780,7 @@ bool Indirect(plume::RenderCommandList* list, const IndirectInputs& in) {
     uint32_t size[2], full[2], out[2], frame, history;
     float gi, reflections;
     uint32_t debug;
+    float sun[4];
   } p = {};
   float eye[3];
   if (!InverseViewProj(in.view_proj, p.inv_vp, eye)) return false;
@@ -1752,6 +1797,16 @@ bool Indirect(plume::RenderCommandList* list, const IndirectInputs& in) {
   p.gi = gi_on ? float(std::max(REXCVAR_GET(gtav_rt_gi_strength), 0.0)) : 0.0f;
   p.reflections = refl_on ? float(std::max(REXCVAR_GET(gtav_rt_reflection_strength), 0.0)) : 0.0f;
   p.debug = uint32_t(REXCVAR_GET(gtav_rt_debug));
+  {
+    const float l = std::sqrt(in.sun_dir[0] * in.sun_dir[0] + in.sun_dir[1] * in.sun_dir[1] + in.sun_dir[2] * in.sun_dir[2]);
+    for (int k = 0; k < 3; k++) p.sun[k] = l > 1e-6f ? in.sun_dir[k] / l : (k == 2 ? 1.0f : 0.0f);
+    p.sun[3] = float(std::tan(REXCVAR_GET(gtav_rt_sun_radius) * M_PI / 180.0));
+  }
+  // The live depth (with the surfaces drawn after the sun's pass) when it matches the kept one's size.
+  id<MTLTexture> live = (__bridge id<MTLTexture>)in.depth->getNativeHandle();
+  if (!live || live.width != depth.width || live.height != depth.height || live == depth) live = depth;
+  if (!g.forward_vis || g.forward_vis.width != dw || g.forward_vis.height != dh)
+    g.forward_vis = MakeTexture(MTLPixelFormatR16Float, dw, dh);
   CopyTexture(cb, scene, g.ind_copy);
   id<MTLTexture> gprev = g.gi_hist[g.ind_index], gnext = g.gi_hist[g.ind_index ^ 1];
   id<MTLTexture> rprev = g.refl_hist[g.ind_index], rnext = g.refl_hist[g.ind_index ^ 1];
@@ -1771,6 +1826,12 @@ bool Indirect(plume::RenderCommandList* list, const IndirectInputs& in) {
     [enc setBuffer:g.material_buffers[g.scene_slot] offset:0 atIndex:2];
     UseSceneResources(enc);
     [enc dispatchThreads:grid threadsPerThreadgroup:tg];
+    [enc setComputePipelineState:g.forward_shadow];
+    [enc setTexture:depth atIndex:0];
+    [enc setTexture:live atIndex:1];
+    [enc setTexture:g.forward_vis atIndex:2];
+    [enc dispatchThreads:MTLSizeMake(dw, dh, 1) threadsPerThreadgroup:tg];
+    [enc setTexture:depth atIndex:0];
     [enc setComputePipelineState:g.ind_temporal];
     [enc setTexture:g.gi_raw atIndex:1];
     [enc setTexture:g.refl_raw atIndex:2];
@@ -1796,6 +1857,7 @@ bool Indirect(plume::RenderCommandList* list, const IndirectInputs& in) {
     [re setFragmentTexture:gnext atIndex:3];
     [re setFragmentTexture:rnext atIndex:4];
     [re setFragmentTexture:depth atIndex:5];
+    [re setFragmentTexture:g.forward_vis atIndex:6];
     [re setFragmentBytes:&p length:sizeof(p) atIndex:1];
     [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [re endEncoding];

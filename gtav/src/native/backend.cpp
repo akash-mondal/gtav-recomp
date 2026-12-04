@@ -3910,10 +3910,12 @@ struct Backend::Impl {
   }
   uint64_t rt_indirect_frame = ~0ull;
   uint32_t rt_scene_w = 0, rt_scene_h = 0;  // the sun pass's (the depth the indirect pass reads)
+  bool rt_depth_float24 = false;
+  float rt_sun_dir[3] = {0, 0, 1};
   void RtIndirect(RenderCommandList* list) {
     ResolvedTexture* sc = LatestResolved(0x06AA0000, false, 1280, 720);
     ResolvedTexture* al = LatestResolved(0x0620A000, false, 1280, 720);
-    RenderTarget* depth = Target(0, rt_ao_float24, true, 1280, 0, 720);
+    RenderTarget* depth = Target(0, rt_depth_float24, true, 1280, 0, 720);
     static int logged = 0;
     if (logged < 3) {
       logged++;
@@ -3928,6 +3930,7 @@ struct Backend::Impl {
     in.depth = depth->texture.get();
     in.width = Sz(1280, sc->scale), in.height = Sz(720, sc->scale);
     in.depth_width = rt_scene_w, in.depth_height = rt_scene_h;
+    std::memcpy(in.sun_dir, rt_sun_dir, sizeof(in.sun_dir));
     std::memcpy(in.view_proj, taa.vp, sizeof(in.view_proj));
     std::memcpy(in.prev_view_proj, taa.previous_vp, sizeof(in.prev_view_proj));
     in.history = taa.previous;
@@ -3976,6 +3979,8 @@ struct Backend::Impl {
     in.frame = frame;
     in.write_mask = regs::Read(r, regs::RB_COLOR_MASK) & 0xF;
     rt_scene_w = in.width, rt_scene_h = in.height;
+    rt_depth_float24 = regs::Depth(r).float24;
+    std::memcpy(rt_sun_dir, in.sun_dir, sizeof(rt_sun_dir));
     FlushClears(list, target);
     Transition(list, target->texture.get(), RenderTextureLayout::COLOR_WRITE);
     Transition(list, depth->texture.get(), RenderTextureLayout::DEPTH_READ);
