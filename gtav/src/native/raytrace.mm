@@ -22,11 +22,13 @@
 REXCVAR_DEFINE_BOOL(gtav_rt_shadows, false, "GTAV",
                     "Ray-traced sun shadows (Metal, devices with hardware ray tracing): soft shadows that sharpen "
                     "towards the contact, from the world's geometry in place of the shadow cascades. Live");
-REXCVAR_DEFINE_INT32(gtav_rt_shadow_rays, 6, "GTAV", "Ray-traced sun shadows: rays per pixel and frame (1-16)");
-REXCVAR_DEFINE_DOUBLE(gtav_rt_sun_radius, 0.9, "GTAV",
+REXCVAR_DEFINE_BOOL(gtav_rt_shadow_half, false, "GTAV",
+                    "Ray-traced sun shadows at half resolution (faster, softer edges)");
+REXCVAR_DEFINE_INT32(gtav_rt_shadow_rays, 8, "GTAV", "Ray-traced sun shadows: rays per pixel and frame (1-16)");
+REXCVAR_DEFINE_DOUBLE(gtav_rt_sun_radius, 0.5, "GTAV",
                       "Ray-traced sun shadows: the sun disc's angular radius in degrees (the real sun: 0.27); larger "
                       "makes the shadows softer away from the contact");
-REXCVAR_DEFINE_BOOL(gtav_rt_hybrid, true, "GTAV",
+REXCVAR_DEFINE_BOOL(gtav_rt_hybrid, false, "GTAV",
                     "Ray-traced sun shadows: keep the game's shadow cascades for what the ray tracing does not hold "
                     "(peds, vehicles, foliage). Live");
 REXCVAR_DEFINE_BOOL(gtav_rt_light_shadows, true, "GTAV",
@@ -50,6 +52,7 @@ REXCVAR_DEFINE_DOUBLE(gtav_rt_reflection_strength, 1.0, "GTAV", "Ray-traced refl
 REXCVAR_DEFINE_INT32(gtav_rt_self_skip, 1, "GTAV",
                      "Ray tracing: a ped's or vehicle's own surface near a ray's start is skipped: 0 always, 1 from "
                      "inside (back faces), 2 front faces (at startup)");
+REXCVAR_DEFINE_BOOL(gtav_rt_cutout_solid, false, "GTAV", "Ray tracing (diagnostic): cut-outs without their alpha test");
 REXCVAR_DEFINE_INT32(gtav_rt_debug, 0, "GTAV",
                      "Ray-traced sun shadows (diagnostic): 2 all shadowed, 3 a world-space checker, 4 the cascades "
                      "alone, 5 the ray-traced visibility alone (hybrid), 6 the distance to the sun's occluder, "
@@ -81,8 +84,8 @@ struct Params {
   uint history;
   uint debug;
   uint2 full;           // the scene's (depth)
-  uint phase;           // which pixel of its 2x2 a visibility texel traces this frame
-  uint pad;
+  uint phase;           // which pixel of its 2x2 a visibility texel traces this frame (half resolution)
+  uint scale;           // the depth's pixels per visibility texel (1 full resolution, 2 half)
 };
 
 float3 WorldAt(depth2d<float> depth, constant Params& p, int2 q) {
@@ -260,7 +263,7 @@ kernel void SunVisibility(depth2d<float> depth [[texture(0)]],
                           uint2 gid [[thread_position_in_grid]]) {
   if (gid.x >= p.size.x || gid.y >= p.size.y) return;
   // (half resolution: one of the 2x2 pixels, a different one each frame)
-  int2 q = min(int2(gid) * 2 + int2(p.phase & 1, p.phase >> 1), int2(p.full) - 1);
+  int2 q = min(int2(gid) * int(p.scale) + int2(p.phase & 1, p.phase >> 1), int2(p.full) - 1);
   float d = depth.read(uint2(q));
   if (d <= 0.0) {  // the sky (reversed depth: 0 is far)
     out.write(float4(1.0, 1e6, 0.0, 1.0), gid);
@@ -275,7 +278,7 @@ kernel void SunVisibility(depth2d<float> depth [[texture(0)]],
   float3 dx = length(px1 - P) < length(P - px0) ? px1 - P : P - px0;
   float3 dy = length(py1 - P) < length(P - py0) ? py1 - P : P - py0;
   float3 N = normalize(cross(dy, dx));
-  float footprint = max(length(dx), 1e-4) * 2.0;  // world size of a visibility texel here
+  float footprint = max(length(dx), 1e-4) * float(p.scale);  // world size of a visibility texel here
   float3 V = normalize(p.eye.xyz - P);
   if (dot(N, V) < 0.0) N = -N;
   float3 L = normalize(p.sun.xyz);
@@ -339,7 +342,7 @@ kernel void SunTemporal(depth2d<float> depth [[texture(0)]],
     }
   float result = c.x, count = 1.0;
   if (p.history != 0) {
-    int2 q = min(int2(gid) * 2 + int2(p.phase & 1, p.phase >> 1), int2(p.full) - 1);
+    int2 q = min(int2(gid) * int(p.scale) + int2(p.phase & 1, p.phase >> 1), int2(p.full) - 1);
     float3 P = WorldAt(depth, p, q);
     float4 pc = float4(P, 1.0) * p.prev_vp;
     if (pc.w > 1e-4) {
@@ -978,7 +981,7 @@ float2 Upsample(texture2d<float> vis, depth2d<float> depth, constant Params& p, 
   float d = depth.read(uint2(clamp(q, int2(0), int2(p.full) - 1)));
   if (d <= 0.0) return float2(1.0);
   float dist = length(WorldAt(depth, p, q) - p.eye.xyz);
-  float2 h = pos * 0.5 - 0.5;
+  float2 h = pos / float(p.scale) - 0.5;
   int2 b = int2(floor(h));
   float2 f = h - floor(h);
   float2 sum = 0.0;
@@ -1027,7 +1030,8 @@ fragment float4 IndirectPS(VOut i [[stage_in]], texture2d<float> scene [[texture
                            constant IndirectParams& p [[buffer(1)]]) {
   float4 c = scene.read(uint2(i.pos.xy));
   if (p.tinted != 0) {  // sunlight through glass takes its colour (the sun pass dimmed it already)
-    int2 tq = min(int2(i.pos.xy * float2(p.full) / float2(p.out) * 0.5), int2(tint.get_width(), tint.get_height()) - 1);
+    int2 tsz = int2(tint.get_width(), tint.get_height());
+    int2 tq = min(int2(i.pos.xy * float2(tsz) / float2(p.out)), tsz - 1);
     // (a gentle tint: glass colours what passes, it does not multiply a lamp's light threefold)
     float3 t = tint.read(uint2(tq)).rgb;
     if (all(isfinite(t))) c.rgb *= clamp(mix(float3(1.0), t, 0.5), 0.6, 1.25);
@@ -1505,7 +1509,7 @@ struct Params {  // as the shaders'
   float inv_vp[16], prev_vp[16];
   float sun[4], eye[4];
   uint32_t size[2], frame, rays, history, debug;
-  uint32_t full[2], phase, pad;
+  uint32_t full[2], phase, scale;
 };
 
 // The frame's structures, then the visibility (accumulated, filtered) into g.filtered. Nil: nothing
@@ -1681,7 +1685,7 @@ bool BuildScene(id<MTLCommandBuffer> cb, uint64_t frame) {
       mat.idx = mesh->indices.gpuAddress, mat.uv = mesh->uvs.gpuAddress, mat.vtx = mesh->vertices.gpuAddress;
       mat.tex = mesh->texture.gpuResourceID;
       mat.ref = mesh->alpha_ref;
-      mat.flags = (mesh->cutout ? 1 : 0) | (mesh->glass ? 8 : 0) | 4;
+      mat.flags = (mesh->cutout && !REXCVAR_GET(gtav_rt_cutout_solid) ? 1 : 0) | (mesh->glass ? 8 : 0) | 4;
       if (cutouts.insert(mesh).second) {
         [resources addObject:mesh->indices];
         [resources addObject:mesh->uvs];
@@ -1762,7 +1766,9 @@ id<MTLCommandBuffer> Trace(plume::RenderCommandList* list, const ShadowInputs& i
   const uint32_t count = g.scene_count;
 
   // Visibility, accumulated and filtered, at the target's size.
-  const uint32_t hw = (in.width + 1) / 2, hh = (in.height + 1) / 2;  // (traced at half resolution)
+  // Traced at full resolution (gtav_rt_shadow_half: half, a different pixel of each 2x2 a frame).
+  const uint32_t sc = REXCVAR_GET(gtav_rt_shadow_half) ? 2 : 1;
+  const uint32_t hw = (in.width + sc - 1) / sc, hh = (in.height + sc - 1) / sc;
   if (g.tex_w != hw || g.tex_h != hh) {
     g.raw = MakeTexture(MTLPixelFormatRGBA32Float, hw, hh);
     g.history[0] = MakeTexture(MTLPixelFormatRGBA32Float, hw, hh);
@@ -1826,7 +1832,8 @@ id<MTLCommandBuffer> Trace(plume::RenderCommandList* list, const ShadowInputs& i
   p.sun[3] = float(std::tan(REXCVAR_GET(gtav_rt_sun_radius) * M_PI / 180.0));
   p.size[0] = hw, p.size[1] = hh;
   p.full[0] = in.width, p.full[1] = in.height;
-  p.phase = (const uint32_t[]){0, 3, 1, 2}[in.frame % 4];
+  p.phase = sc == 2 ? (const uint32_t[]){0, 3, 1, 2}[in.frame % 4] : 0;
+  p.scale = sc;
   p.frame = uint32_t(in.frame);
   p.rays = uint32_t(std::clamp(REXCVAR_GET(gtav_rt_shadow_rays), 1, 16));
   p.history = in.history ? 1 : 0;
@@ -2040,7 +2047,8 @@ void FinishSunShadows(plume::RenderCommandList* list) {
         std::fclose(f);
       };
       const auto* v = static_cast<const __fp16*>(vis.contents);
-      auto at = [&](size_t i) { return (size_t(i / w / 2) * vw + std::min<size_t>(i % w / 2, vw - 1)) * 4; };
+      const size_t ds = std::max<size_t>(1, w / vw);  // (the visibility's scale)
+      auto at = [&](size_t i) { return (std::min<size_t>(i / w / ds, vh - 1) * vw + std::min<size_t>(i % w / ds, vw - 1)) * 4; };
       write("rt_vis.pgm", [&](size_t i) { return float(v[at(i)]); });
       write("rt_near.pgm", [&](size_t i) { return float(v[at(i) + 1]); });
       if (bb) {

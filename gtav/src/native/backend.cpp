@@ -300,7 +300,7 @@ REXCVAR_DEFINE_BOOL(gtav_rt_cascade_casters, true, "GTAV",
                     "Ray tracing (diagnostic): the shadow cascades' draws (casters out of view) in the structures");
 REXCVAR_DEFINE_BOOL(gtav_rt_cascade_casters_derived, true, "GTAV",
                     "Ray tracing (diagnostic): the cascades' draws placed by a derived view-projection");
-REXCVAR_DEFINE_BOOL(gtav_rt_casters_only, true, "GTAV",
+REXCVAR_DEFINE_BOOL(gtav_rt_casters_only, false, "GTAV",
                     "Ray tracing: near the camera only what the game draws into its shadow maps casts (doors, "
                     "interiors and other non-casters stay out)");
 REXCVAR_DEFINE_DOUBLE(gtav_native_render_scale, GTAV_RENDER_SCALE_DEFAULT, "GTAV",
@@ -3598,6 +3598,22 @@ struct Backend::Impl {
     const double dx = world[12] - rt_inv_vp[8] / ew, dy = world[13] - rt_inv_vp[9] / ew, dz = world[14] - rt_inv_vp[10] / ew;
     return dx * dx + dy * dy + dz * dz < dist * dist;
   }
+  // A cascade draw placed by a derived view-projection near the camera, of a mesh the view drew this
+  // frame: the view's own draw places it (a misplaced second copy was a phantom shadow); casters
+  // out of view (behind the camera, beside it) come only from the cascades and stay.
+  std::unordered_map<uint64_t, uint64_t> rt_view_meshes;
+  bool RtCascadeCopy(const DrawCommand& d, int pos, const float* world) {
+    if (!RtNearCamera(world, 60.0)) return false;
+    const auto& e = d.elements[pos];
+    const StreamBinding sb = d.streams[e.stream];
+    uint64_t mk = 0xCBF29CE484222325ull;
+    for (uint64_t v : {uint64_t(sb.address) + sb.offset, uint64_t(sb.stride), uint64_t(e.offset), uint64_t(d.index_address),
+                       uint64_t(d.start), uint64_t(d.count), uint64_t(uint32_t(d.base_vertex)), uint64_t(d.primitive),
+                       uint64_t(d.index32), uint64_t(sb.sample), uint64_t(d.index_sample), uint64_t(d.indexed)})
+      mk = (mk ^ v) * 0x100000001B3ull;
+    auto it = rt_view_meshes.find(mk);
+    return it != rt_view_meshes.end() && it->second == frame;
+  }
   bool RtNonCaster(const DrawCommand& d, const float* world) {
     if (!REXCVAR_GET(gtav_rt_casters_only)) return false;
     auto it = rt_casters.find(CasterId(d));
@@ -3613,6 +3629,29 @@ struct Backend::Impl {
   }
   void RtCapture(const FramePacket& f, const DrawCommand& d, const uint8_t* r, bool cascade, float vx, float vy,
                  bool glass = false) {
+    // GTAV_RT_NEAR="x y z radius" (diagnostic): every G-buffer draw with gWorld near there, once per
+    // vertex shader: its primitive, elements, alpha test and kill.
+    static float near_pt[4] = {0, 0, 0, -1};
+    static const bool near_on = [] {
+      const char* e = std::getenv("GTAV_RT_NEAR");
+      return e && std::sscanf(e, "%f %f %f %f", &near_pt[0], &near_pt[1], &near_pt[2], &near_pt[3]) == 4;
+    }();
+    if (near_on && !cascade && d.vs_consts && (!d.vs_use || d.vs_use->runs.empty() || d.vs_use->runs[0].first == 0)) {
+      const uint8_t* c0 = f.At(d.vs_consts);
+      const float wx = std::bit_cast<float>(be32(c0 + 48)), wy = std::bit_cast<float>(be32(c0 + 52)),
+                  wz = std::bit_cast<float>(be32(c0 + 56));
+      const float dx = wx - near_pt[0], dy = wy - near_pt[1], dz = wz - near_pt[2];
+      static std::unordered_set<uint64_t> seen;
+      if (dx * dx + dy * dy + dz * dz < near_pt[3] * near_pt[3] && seen.size() < 80 &&
+          seen.insert(d.vs_hash ^ (d.ps_hash << 1)).second) {
+        std::string els;
+        for (uint32_t k = 0; k < d.element_count; k++)
+          els += fmt::format(" u{}.{}:{:X}", d.elements[k].usage, d.elements[k].usage_index, d.elements[k].type);
+        REXLOG_INFO("[rt] near: vs {:016X} ps {:016X} at ({:.1f},{:.1f},{:.1f}) prim {} count {} cc {:X} kills {} tex {:X}{}",
+                    d.vs_hash, d.ps_hash, wx, wy, wz, d.primitive, d.count, regs::Read(r, regs::RB_COLORCONTROL) & 0x18,
+                    d.ps_use ? d.ps_use->kills : true, d.ps_use ? d.ps_use->texture_mask : 0, els);
+      }
+    }
     if (cascade) {
       rt_casters[CasterId(d)] = frame;
       if (rt_casters.size() > 300000) rt_casters.clear();
@@ -3653,7 +3692,9 @@ struct Backend::Impl {
     material.cutout = cutout && !glass;
     material.glass = glass;
     if (cutout) rt_cutouts++;
-    if (!d.vs_consts || (d.primitive != 4 && d.primitive != 5 && d.primitive != 6) || d.count < 3 || d.is_inline) {
+    // (4 triangle list, 5 strip, 6 fan, 13 quad list: leaf cards)
+    if (!d.vs_consts || (d.primitive != 4 && d.primitive != 5 && d.primitive != 6 && d.primitive != 13) || d.count < 3 ||
+        d.is_inline) {
       if (skip_log) {
         static std::unordered_set<uint64_t> seen;
         const uint64_t k = uint64_t(d.primitive) << 8 | (d.is_inline ? 1 : 0) | (d.vs_consts ? 2 : 0) | (d.count < 3 ? 4 : 0);
@@ -3789,7 +3830,7 @@ struct Backend::Impl {
           });
           for (const Deferred& w : waiting) {
             float ww[16];
-            if (WorldFrom(w.wvp, cv.inv, ww) && !RtNearCamera(ww, 60.0))
+            if (WorldFrom(w.wvp, cv.inv, ww) && !RtCascadeCopy(w.d, w.pos, ww))
               RtAddKeyed(w.d, w.pos, ww, w.cutout ? &w.material : nullptr), rt_derived++;
           }
         }
@@ -3803,7 +3844,7 @@ struct Backend::Impl {
           for (int k = 0; k < 4; k++) v += double(wvp[i * 4 + k]) * inv[k * 4 + j];
           world[i * 4 + j] = float(v);
         }
-      if (cascade && RtNearCamera(world, 60.0)) return void(rt_skip[10]++);  // (see RtNearCamera)
+      if (cascade && RtCascadeCopy(d, pos, world)) return void(rt_skip[10]++);
       rt_derived++;
     }
     if (!affine(world)) return void(rt_skip[8]++);
@@ -3820,6 +3861,7 @@ struct Backend::Impl {
     if (!caster) rt_skip[12]++;
     raytrace::SetCaster(caster);
     if (skinned) return RtSkin(f, d, pos, weights, bones, tkey, world, textured ? &material : nullptr);
+    if (!cascade) rt_view_meshes[key] = frame;  // (drawn in view this frame: see RtCascadeCopy)
     if (!cascade) {  // (a mesh drawn once in the world: the shadow cascades' view-projections from it)
       auto [kw, fresh] = rt_mesh_world.try_emplace(key);
       if (fresh || !kw->second.unique) {
@@ -3888,6 +3930,21 @@ struct Backend::Impl {
         }
       }
       for (int k = 0; k < 3; k++) positions[v * 3 + k] = std::isfinite(out[k]) ? out[k] : 0.0f;
+    }
+    static const bool skin_log = std::getenv("GTAV_RT_NEAR") != nullptr;
+    if (skin_log) {  // (diagnostic: the skinned mesh's extent in object space, before and after)
+      static std::unordered_set<uint64_t> seen;
+      if (seen.size() < 40 && seen.insert(d.vs_hash ^ uint64_t(d.count) << 20).second) {
+        float lo[3] = {1e9f, 1e9f, 1e9f}, hi[3] = {-1e9f, -1e9f, -1e9f};
+        for (size_t v = 0; v < n; v++)
+          for (int k = 0; k < 3; k++) lo[k] = std::min(lo[k], positions[v * 3 + k]), hi[k] = std::max(hi[k], positions[v * 3 + k]);
+        std::string runs;
+        if (d.vs_use)
+          for (const auto& run : d.vs_use->runs) runs += fmt::format(" c{}+{}", run.first, run.count);
+        REXLOG_INFO("[rt] skin: vs {:016X} count {} world ({:.1f},{:.1f},{:.1f}) skinned extent ({:.1f},{:.1f},{:.1f})-"
+                    "({:.1f},{:.1f},{:.1f}) reads{}", d.vs_hash, d.count, world[12], world[13], world[14], lo[0], lo[1],
+                    lo[2], hi[0], hi[1], hi[2], runs);
+      }
     }
     const uint64_t dyn_key = (key ^ rt_skin_seen[key]++) * 0x100000001B3ull;
     rt_skinned++;
@@ -4006,6 +4063,8 @@ struct Backend::Impl {
     };
     if (d.primitive == 4) {
       for (size_t i = 0; i + 2 < seq.size(); i += 3) tri(seq[i], seq[i + 1], seq[i + 2]);
+    } else if (d.primitive == 13) {  // quad list: two triangles a quad
+      for (size_t i = 0; i + 3 < seq.size(); i += 4) tri(seq[i], seq[i + 1], seq[i + 2]), tri(seq[i], seq[i + 2], seq[i + 3]);
     } else if (d.primitive == 5) {
       for (size_t i = 0; i + 2 < seq.size(); i++) tri(seq[i], seq[i + 1], seq[i + 2]);
     } else {
@@ -9735,6 +9794,7 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
   const double loop_ms = ms_since(loop_start);
   s.RtEndLights(list);  // (lights were the last colour draws)
   s.rt_deferred.clear();
+  if (s.rt_view_meshes.size() > 200000) s.rt_view_meshes.clear();
   if (s.rt_mesh_world.size() > 200000) s.rt_mesh_world.clear();
   raytrace::EndFrame();
   s.taa.previous_objects.swap(s.taa.objects);
