@@ -32,6 +32,7 @@ struct Material {
   int uv_element = -1;      // (the caller's: the vertex element its texture coordinates are in)
   float alpha_ref = 0.5f;
   bool cutout = false;      // alpha tested (else the texture only colours what rays hit)
+  bool glass = false;       // see-through: rays pass, dimmed and tinted by its alpha and colour
 };
 
 // A mesh instance of this frame (world: the row-vector world matrix, gWorld). `fill` gives its
@@ -85,6 +86,9 @@ struct LightInputs {
   uint64_t frame = 0;
 };
 bool ShadowLight(plume::RenderCommandList* list, const LightInputs& in);
+// Every light the frame draws (also those not shadowed): what lights the rays' hits off screen.
+// color: the light's colour times its intensity; cone: GTA's c142 (y: the cosine of a spot's edge).
+void AddLight(const float pos[3], float range, const float color[3], int type, const float dir[3], float cone_cos);
 void EndLights(plume::RenderCommandList* list);
 
 // Ray-traced ambient occlusion written over GTA's SSAO result (its 640x360 target's red channel,

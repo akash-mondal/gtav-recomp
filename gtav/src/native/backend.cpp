@@ -3546,7 +3546,8 @@ struct Backend::Impl {
                     clip[1] / clip[3], clip[3]);
       }
   }
-  void RtCapture(const FramePacket& f, const DrawCommand& d, const uint8_t* r, bool cascade, float vx, float vy) {
+  void RtCapture(const FramePacket& f, const DrawCommand& d, const uint8_t* r, bool cascade, float vx, float vy,
+                 bool glass = false) {
     // GTAV_RT_SKIPS=1 (diagnostic): why depth-writing draws stay out of the structures, per 300 frames.
     static const bool skip_log = std::getenv("GTAV_RT_SKIPS") != nullptr;
     if (skip_log && frame / 300 != rt_skip_frame) {
@@ -3555,8 +3556,8 @@ struct Backend::Impl {
                   "position type {}, no world {}, stream {}, world {}, no view-projection {}; derived {}, cut-outs {}", rt_skip[9], rt_skip[0],
                   rt_skip[1], rt_skip[2], rt_skip[3], rt_skip[4], rt_skip[5], rt_skip[6], rt_skip[7], rt_skip[8],
                   rt_skip[10], rt_derived, rt_cutouts);
-      REXLOG_INFO("[rt] skinned in 300 frames: {}; light volume draws {}", rt_skinned, rt_light_draws);
-      rt_light_draws = 0;
+      REXLOG_INFO("[rt] skinned in 300 frames: {}; light volume draws {}; glass {}", rt_skinned, rt_light_draws, rt_glass);
+      rt_light_draws = 0, rt_glass = 0;
       rt_cutouts = 0, rt_skinned = 0;
       REXLOG_INFO("[rt] shadow pass draws {}: no target {}, no camera {}, no sun {}, again {}; traced {}", rt_pass[0],
                   rt_pass[1], rt_pass[2], rt_pass[3], rt_pass[4], rt_pass[5]);
@@ -3576,7 +3577,10 @@ struct Backend::Impl {
     raytrace::Material material;
     const bool textured = RtMaterial(f, d, colorcontrol, r, material);
     if (cutout && !textured) return void(rt_skip[(colorcontrol & 0x18) ? 0 : 1]++);
-    material.cutout = cutout;
+    if (glass && !textured) return;
+    if (glass) rt_glass++;
+    material.cutout = cutout && !glass;
+    material.glass = glass;
     if (cutout) rt_cutouts++;
     if (!d.vs_consts || (d.primitive != 4 && d.primitive != 5 && d.primitive != 6) || d.count < 3 || d.is_inline) {
       if (skip_log) {
@@ -3731,7 +3735,7 @@ struct Backend::Impl {
     }
     RtAdd(d, pos, tkey, world, textured ? &material : nullptr);
   }
-  uint64_t rt_cutouts = 0, rt_skinned = 0;
+  uint64_t rt_cutouts = 0, rt_skinned = 0, rt_glass = 0;
   std::unordered_map<uint64_t, uint32_t> rt_skin_seen;  // this frame's skinned draws of each mesh
   uint64_t rt_skin_frame = ~0ull;
   // A skinned draw's vertices as its vertex shader places them (GTA's: bones at c64 + 3 x index,
@@ -6826,6 +6830,13 @@ struct Backend::Impl {
     if (rt_on && (dc & 4) &&
         (scene_draw || (count == 0 && depth && depth->width == 640 && depth->height >= 2560)))
       RtCapture(f, d, r, !scene_draw, vp.x, vp.y);
+    // Glass (windows, windscreens): blended over the lit scene (src alpha, 1 - src alpha) without
+    // writing depth, after the deferred lighting: in the structures as see-through (its texture's
+    // alpha and colour dim and tint the rays through it).
+    if (rt_on && scene_draw && !(dc & 4) && count && (rt_ao_frame == frame || rt_shadow_frame == frame)) {
+      const uint32_t bc = regs::Read(r, regs::RB_BLENDCONTROL0);
+      if ((bc & 0x1F) == 6 && ((bc >> 8) & 0x1F) == 7) RtCapture(f, d, r, false, vp.x, vp.y, true);
+    }
     // GTAV_LIGHT_LOG=1 (diagnostic): the constants the deferred light volumes read, every 300 frames.
     static const bool light_log = std::getenv("GTAV_LIGHT_LOG") != nullptr;
     if (light_log && frame % 300 == 0 &&
@@ -6882,6 +6893,15 @@ struct Backend::Impl {
     if (rt_on && !stream) {
       const bool light = LightVolume(d.ps_hash);
       if (light) rt_light_draws++;
+      if (light && d.ps_consts) {  // (every light: the rays' hits off screen are lit by them)
+        const uint8_t* pc = f.At(d.ps_consts);
+        auto cf = [&](int reg, int k) { return std::bit_cast<float>(be32(pc + reg * 16 + 4 * k)); };
+        const float pos[3] = {cf(137, 0), cf(137, 1), cf(137, 2)};
+        const float col[3] = {cf(140, 0) * cf(140, 3), cf(140, 1) * cf(140, 3), cf(140, 2) * cf(140, 3)};
+        const float dir[3] = {cf(138, 0), cf(138, 1), cf(138, 2)};
+        if (std::isfinite(pos[0]) && std::isfinite(col[0]))
+          raytrace::AddLight(pos, cf(141, 1), col, int(cf(141, 0)), dir, cf(142, 1));
+      }
       if (light && count && color[0] && color[0]->texture && taa.camera && d.ps_consts &&
           (regs::Read(r, regs::RB_COLOR_MASK) & 0xF) == 0x7 && regs::Read(r, regs::RB_BLENDCONTROL0) == 0x00010101u &&
           RtLight(list, f, d, r, color[0])) {

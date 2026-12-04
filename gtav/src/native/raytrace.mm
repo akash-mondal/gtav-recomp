@@ -105,7 +105,8 @@ struct Material {
   texture2d<float> tex;
   float ref;
   uint flags;  // 1: cut-out (alpha tested), 2: moving (its own surface: hits right at the start skipped),
-               // 4: textured (idx, uv, vtx, tex set: what a ray hits is shaded with them)
+               // 4: textured (idx, uv, vtx, tex set: what a ray hits is shaded with them),
+               // 8: glass (see-through: shadow rays dimmed and tinted by its alpha and colour)
 };
 
 // A moving mesh's (ped's, vehicle's) own surface right at the ray's start (the skinned copy is near,
@@ -131,6 +132,7 @@ bool Occluded(ray r, instance_acceleration_structure scene, device const Materia
     // (a ped's or vehicle's rays start on its skinned surface, which is near but not exactly where
     // the game drew it)
     if (SelfHit(m, q.get_candidate_triangle_distance(), q.is_candidate_triangle_front_facing())) continue;
+    if (m.flags & 8) continue;  // (glass: these rays pass it; Transmit dims the shadow rays)
     bool solid = true;
     if (m.flags & 1) {
       const uint prim = q.get_candidate_primitive_id();
@@ -145,6 +147,47 @@ bool Occluded(ray r, instance_acceleration_structure scene, device const Materia
     }
   }
   return q.get_committed_intersection_type() != intersection_type::none;
+}
+
+// The light a shadow ray carries: 0 at an opaque hit, else the product of the glass it passes
+// (its texture's alpha dims it, its colour tints it: tint, luminance kept at 1).
+float Transmit(ray r, instance_acceleration_structure scene, device const Material* mats, thread float3& tint) {
+  intersection_params params;
+  params.accept_any_intersection(true);
+  params.assume_geometry_type(geometry_type::triangle);
+  intersection_query<triangle_data, instancing> q;
+  q.reset(r, scene, 0xFF, params);
+  constexpr sampler s(address::repeat, filter::linear, mip_filter::linear);
+  float trans = 1.0;
+  tint = float3(1.0);
+  while (q.next()) {
+    device const Material& m = mats[q.get_candidate_instance_id()];
+    if (SelfHit(m, q.get_candidate_triangle_distance(), q.is_candidate_triangle_front_facing())) continue;
+    const uint prim = q.get_candidate_primitive_id();
+    const float2 b = q.get_candidate_triangle_barycentric_coord();
+    float4 texel = float4(1.0);
+    if (m.flags & 5) {  // (textured or a cut-out)
+      const float2 uv = m.uv[m.idx[prim * 3]] * (1.0 - b.x - b.y) + m.uv[m.idx[prim * 3 + 1]] * b.x +
+                        m.uv[m.idx[prim * 3 + 2]] * b.y;
+      texel = m.tex.sample(s, uv, level(1.0));
+    }
+    if (m.flags & 8) {
+      const float a = saturate(texel.a);
+      trans *= 1.0 - a * 0.6;  // (glass lets most light through: a light, tinted shadow)
+      float3 col = texel.rgb * texel.rgb;
+      col = clamp(col / max(dot(col, float3(0.2126, 0.7152, 0.0722)), 0.05), 0.0, 3.0);
+      tint *= mix(float3(1.0), col, a);
+      if (trans < 0.03) { q.commit_triangle_intersection(); q.abort(); }
+      continue;
+    }
+    if ((m.flags & 1) && texel.a < m.ref) continue;
+    q.commit_triangle_intersection();
+    q.abort();
+  }
+  if (q.get_committed_intersection_type() != intersection_type::none) return 0.0;
+  float l = dot(tint, float3(0.2126, 0.7152, 0.0722));
+  tint = l > 1e-4 ? tint / l : float3(1.0);
+  return trans;
 }
 
 // The nearest hit along the ray with what is needed to shade it; false: none.
@@ -163,6 +206,7 @@ bool NearestHit(ray r, instance_acceleration_structure scene, device const Mater
   while (q.next()) {
     device const Material& m = mats[q.get_candidate_instance_id()];
     if (SelfHit(m, q.get_candidate_triangle_distance(), q.is_candidate_triangle_front_facing())) continue;
+    if (m.flags & 8) continue;  // (glass: these rays pass it; Transmit dims the shadow rays)
     bool solid = true;
     if (m.flags & 1) {
       const uint prim = q.get_candidate_primitive_id();
@@ -193,6 +237,7 @@ float Nearest(ray r, instance_acceleration_structure scene, device const Materia
   while (q.next()) {
     device const Material& m = mats[q.get_candidate_instance_id()];
     if (SelfHit(m, q.get_candidate_triangle_distance(), q.is_candidate_triangle_front_facing())) continue;
+    if (m.flags & 8) continue;  // (glass: these rays pass it; Transmit dims the shadow rays)
     bool solid = true;
     if (m.flags & 1) {
       const uint prim = q.get_candidate_primitive_id();
@@ -207,7 +252,7 @@ float Nearest(ray r, instance_acceleration_structure scene, device const Materia
 }
 
 kernel void SunVisibility(depth2d<float> depth [[texture(0)]],
-                          texture2d<float, access::read> history [[texture(1)]],
+                          texture2d<float, access::write> tint_out [[texture(1)]],
                           texture2d<float, access::write> out [[texture(2)]],
                           instance_acceleration_structure scene [[buffer(0)]],
                           constant Params& p [[buffer(1)]],
@@ -219,6 +264,7 @@ kernel void SunVisibility(depth2d<float> depth [[texture(0)]],
   float d = depth.read(uint2(q));
   if (d <= 0.0) {  // the sky (reversed depth: 0 is far)
     out.write(float4(1.0, 1e6, 0.0, 1.0), gid);
+    tint_out.write(float4(1.0), gid);
     return;
   }
   float3 P = WorldAt(depth, p, q);
@@ -240,16 +286,23 @@ kernel void SunVisibility(depth2d<float> depth [[texture(0)]],
     // Off the surface by its own scale (depth precision grows with distance).
     float3 origin = P + N * (0.015 + 0.0015 * dist) + L * (0.01 + 0.0005 * dist);
     float noise = Ign(float2(gid) + float(p.frame % 64) * 5.588238);
-    uint hit = 0;
+    float3 tsum = 0.0;
     for (uint i = 0; i < p.rays; i++) {
       // A point on the sun's disc (R2 sequence rotated per pixel): the area light that makes
       // penumbras grow with the distance to the occluder.
       float2 u = fract(float2(0.7548777, 0.5698403) * float(i + (p.frame % 64) * p.rays) + noise);
       float r = sqrt(u.x) * p.sun.w, a = 6.2831853 * u.y;
       float3 dir = normalize(L + t * (r * cos(a)) + b * (r * sin(a)));
-      hit += Occluded(ray(origin, dir, 0.0, 4000.0), scene, mats) ? 1u : 0u;
+      float3 tint;
+      float tr = Transmit(ray(origin, dir, 0.0, 4000.0), scene, mats, tint);
+      vis += tr;
+      tsum += tint * tr;
     }
-    vis = 1.0 - float(hit) / float(p.rays);
+    vis /= float(p.rays);
+    // (the colour glass gave the sunlight here: applied to the lit scene with the indirect pass)
+    tint_out.write(float4(vis > 1e-3 ? tsum / (vis * float(p.rays)) : float3(1.0), 1.0), gid);
+  } else {
+    tint_out.write(float4(1.0), gid);
   }
   if (p.debug == 6) {  // the distance to what the ray straight to the sun hits (/ 40 m), unaccumulated
     float3 origin = P + N * (0.015 + 0.0015 * dist) + L * (0.01 + 0.0005 * dist);
@@ -387,7 +440,7 @@ kernel void LightVisibility(depth2d<float> depth [[texture(0)]],
   // (stable per pixel: no frame-to-frame shimmer)
   float noise = fract(52.9829189 * fract(dot(float2(gid), float2(0.06711056, 0.00583715))));
   float lamp = p.eye.w;
-  uint hit = 0;
+  float open = 0.0;
   for (uint i = 0; i < p.rays; i++) {
     float3 u = fract(float3(0.8191725, 0.6710436, 0.5497005) * float(i + 1) + noise);
     float z = u.x * 2.0 - 1.0, a = 6.2831853 * u.y, r = sqrt(max(1.0 - z * z, 0.0));
@@ -397,9 +450,10 @@ kernel void LightVisibility(depth2d<float> depth [[texture(0)]],
     // (stops short of the lamp: its own fitting, or the ground an uplight is set in, holds it)
     float tmax = l - p.stop;
     if (tmax <= 0.0) continue;
-    hit += Occluded(ray(origin, v / l, 0.0, tmax), scene, mats) ? 1u : 0u;
+    float3 tint;
+    open += Transmit(ray(origin, v / l, 0.0, tmax), scene, mats, tint);
   }
-  out.write(float4(1.0 - float(hit) / float(p.rays), dist, 0.0, 0.0), wq);
+  out.write(float4(open / float(p.rays), dist, 0.0, 0.0), wq);
 }
 
 // Ambient occlusion (in place of GTA's SSAO): cosine-weighted rays over the hemisphere, up to a
@@ -528,12 +582,22 @@ struct IndirectParams {
   float4 sun_color;   // the game's sun (c226) and natural ambient above (c37) and below (c38)
   float4 amb_up;
   float4 amb_down;
+  uint lights;        // this frame's lights (GpuLight, buffer 4)
+  uint tinted;        // the sun's glass tint is this frame's
+  uint pad2[2];
+};
+
+struct GpuLight {
+  float4 pos;    // xyz, w range
+  float4 color;  // rgb colour x intensity, w the kind (2 spot)
+  float4 dir;    // a spot's direction
+  float4 cone;   // x the cosine of its edge
 };
 
 // What a ray hit, lit as the game lights the world (its texture's colour, the sun with a shadow
 // ray, the ambient by the normal's height), in the game's light units (Calibrate scales them).
 float3 ShadeHit(thread const Hit& h, float3 X, float3 dir, instance_acceleration_structure accel,
-                device const Material* mats, constant IndirectParams& p) {
+                device const Material* mats, constant IndirectParams& p, device const GpuLight* lights) {
   device const Material& m = mats[h.inst];
   float3 albedo = float3(0.35);
   float3 N = -dir;
@@ -554,7 +618,24 @@ float3 ShadeHit(thread const Hit& h, float3 X, float3 dir, instance_acceleration
   float sun = 0.0;
   if (ndl > 0.0) sun = Occluded(ray(X + N * 0.03, L, 0.0, 2000.0), accel, mats) ? 0.0 : ndl;
   float3 ambient = mix(p.amb_down.rgb, p.amb_up.rgb, saturate(N.z * 0.5 + 0.5));
-  return albedo * (p.sun_color.rgb * sun + ambient);
+  // The frame's lights (streetlights, neon, headlights): GTA's falloff (1 - d^2/r^2)^2, a spot's
+  // cone; unshadowed (one ray each would cost too much here).
+  float3 local = 0.0;
+  for (uint i = 0; i < p.lights; i++) {
+    device const GpuLight& l = lights[i];
+    float3 v = l.pos.xyz - X;
+    float d2 = dot(v, v), r2 = l.pos.w * l.pos.w;
+    if (d2 >= r2) continue;
+    float3 Ld = v * rsqrt(max(d2, 1e-6));
+    float a = 1.0 - d2 / r2;
+    a *= a * saturate(dot(N, Ld));
+    if (l.color.w == 2.0) {
+      float c = dot(-Ld, l.dir.xyz);
+      a *= saturate((c - l.cone.x) / max(1.0 - l.cone.x, 1e-3) * 3.0);
+    }
+    local += l.color.rgb * a;
+  }
+  return albedo * (p.sun_color.rgb * sun + ambient + local);
 }
 
 float Luma(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
@@ -631,10 +712,10 @@ float3 SkyToward(float3 dir, texture2d<float> scene, depth2d<float> depth, const
 // else shaded here (calibrated by the hits that are both, a sample of pixels adding to the sums).
 float3 Radiance(thread const Hit& h, float3 X, float3 dir, texture2d<float> scene, depth2d<float> depth,
                 instance_acceleration_structure accel, device const Material* mats, constant IndirectParams& p,
-                device atomic_float* calib, float scale, bool sample_calib) {
+                device atomic_float* calib, float scale, bool sample_calib, device const GpuLight* lights) {
   float4 seen = SeenAt(X, scene, depth, p);
   if (seen.w > 0.0 && !sample_calib && p.debug != 13) return seen.rgb;
-  float3 shaded = ShadeHit(h, X, dir, accel, mats, p);
+  float3 shaded = ShadeHit(h, X, dir, accel, mats, p, lights);
   if (seen.w > 0.0 && sample_calib) {
     atomic_fetch_add_explicit(&calib[1], min(Luma(seen.rgb), 4.0), memory_order_relaxed);
     atomic_fetch_add_explicit(&calib[2], min(Luma(shaded), 4.0 / max(scale, 1e-4)), memory_order_relaxed);
@@ -652,6 +733,7 @@ kernel void IndirectTrace(depth2d<float> depth [[texture(0)]],
                           constant IndirectParams& p [[buffer(1)]],
                           device const Material* mats [[buffer(2)]],
                           device atomic_float* calib [[buffer(3)]],
+                          device const GpuLight* lights [[buffer(4)]],
                           uint2 gid [[thread_position_in_grid]]) {
   if (any(gid >= p.size)) return;
   const float scale = atomic_load_explicit(&calib[0], memory_order_relaxed);
@@ -687,7 +769,7 @@ kernel void IndirectTrace(depth2d<float> depth [[texture(0)]],
     float r = sqrt(u.x), a = 6.2831853 * u.y;
     float3 dir = t * (r * cos(a)) + b * (r * sin(a)) + N * sqrt(max(1.0 - u.x, 0.0));
     Hit hh;
-    if (NearestHit(ray(origin, dir, 0.0, p.eye.w), accel, mats, hh)) gi += Radiance(hh, origin + dir * hh.t, dir, scene, depth, accel, mats, p, calib, scale, sample_calib);
+    if (NearestHit(ray(origin, dir, 0.0, p.eye.w), accel, mats, hh)) gi += Radiance(hh, origin + dir * hh.t, dir, scene, depth, accel, mats, p, calib, scale, sample_calib, lights);
   }
   gi_out.write(float4(gi * 0.5, dist), gid);
   // Reflection: the mirror direction spread by the surface's roughness (specular gloss, G).
@@ -704,7 +786,7 @@ kernel void IndirectTrace(depth2d<float> depth [[texture(0)]],
   if (sp.r > 0.02 && p.reflections > 0.0) {  // (no ray where the surface reflects next to nothing)
     Hit hh;
     if (NearestHit(ray(origin, rdir, 0.0, 1500.0), accel, mats, hh))
-      refl = float4(Radiance(hh, origin + rdir * hh.t, rdir, scene, depth, accel, mats, p, calib, scale, sample_calib), 1.0);
+      refl = float4(Radiance(hh, origin + rdir * hh.t, rdir, scene, depth, accel, mats, p, calib, scale, sample_calib, lights), 1.0);
     else  // the sky: where the frame shows it in that direction, else its average colour
       refl = float4(SkyToward(rdir, scene, depth, p, calib), 1.0);
   }
@@ -844,8 +926,13 @@ fragment float4 LightAlphaPS(VOut i [[stage_in]], texture2d<float> vis [[texture
 fragment float4 IndirectPS(VOut i [[stage_in]], texture2d<float> scene [[texture(0)]], texture2d<float> albedo [[texture(1)]],
                            texture2d<float> spec [[texture(2)]], texture2d<float> gi [[texture(3)]],
                            texture2d<float> refl [[texture(4)]], depth2d<float> depth [[texture(5)]],
-                           texture2d<float> forward [[texture(6)]], constant IndirectParams& p [[buffer(1)]]) {
+                           texture2d<float> forward [[texture(6)]], texture2d<float> tint [[texture(7)]],
+                           constant IndirectParams& p [[buffer(1)]]) {
   float4 c = scene.read(uint2(i.pos.xy));
+  if (p.tinted != 0) {  // sunlight through glass takes its colour (the sun pass dimmed it already)
+    int2 tq = min(int2(i.pos.xy * float2(p.full) / float2(p.out) * 0.5), int2(tint.get_width(), tint.get_height()) - 1);
+    c.rgb *= clamp(tint.read(uint2(tq)).rgb, 0.0, 3.0);
+  }
   {  // water and glass: the sun's ray-traced shadow (3x3 average of the stable per-pixel rays)
     int2 fq = min(int2(i.pos.xy * float2(p.full) / float2(p.out)), int2(p.full) - 1);
     float v = 0.0;
@@ -937,6 +1024,7 @@ struct Mesh {
   id<MTLTexture> texture = nil;
   float alpha_ref = 0.5f;
   bool cutout = false;  // alpha tested (else the texture colours what rays hit)
+  bool glass = false;   // see-through (Transmit)
 };
 
 // A moving mesh: its vertices per frame slot (refitted in place), this frame's positions.
@@ -973,6 +1061,8 @@ struct State {
   id<MTLTexture> forward_vis = nil;
   id<MTLComputePipelineState> calibrate = nil;
   id<MTLTexture> spec_keep = nil;  // the G-buffer's specular this frame (KeepSpecular)
+  std::vector<float> frame_lights;  // AddLight: 16 floats each (GpuLight)
+  id<MTLBuffer> light_buffers[3] = {};
   uint64_t spec_keep_frame = ~0ull;
   id<MTLBuffer> calib = nil;  // the hits' shading scale (Calibrate)
   id<MTLTexture> ind_copy = nil, ind_out = nil, gi_raw = nil, refl_raw = nil, gi_hist[2] = {}, refl_hist[2] = {};
@@ -984,6 +1074,7 @@ struct State {
   uint64_t ao_frame = ~0ull;
   id<MTLTexture> depth = nil;  // this frame's scene depth (the upsampling's)
   id<MTLTexture> depth_keep = nil;  // a copy of it (the indirect pass runs after the game reuses it)
+  id<MTLTexture> sun_tint = nil;    // the colour glass gives the sunlight (half resolution, this frame's)
   uint64_t depth_keep_frame = ~0ull;
   id<MTLLibrary> library = nil;
   std::unordered_map<uint64_t, id<MTLRenderPipelineState>> pipelines;  // by function, pixel format, mask
@@ -1222,6 +1313,7 @@ void AddInstance(uint64_t key, const float w[16], const Material* material, cons
         m.texture = (__bridge id<MTLTexture>)material->texture;
         m.alpha_ref = material->alpha_ref;
         m.cutout = material->cutout;
+        m.glass = material->glass;
         if (!m.uvs || !m.texture) m.failed = true;
       }
       float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f};
@@ -1272,6 +1364,7 @@ void AddDynamic(uint64_t key, const float w[16], const Material* material, const
       m.texture = (__bridge id<MTLTexture>)material->texture;
       m.alpha_ref = material->alpha_ref;
       m.cutout = material->cutout;
+      m.glass = material->glass;
     }
     if (!m.indices || !dm.vertices[0] || !dm.vertices[1] || !dm.vertices[2]) {
       m.failed = true;
@@ -1324,7 +1417,7 @@ bool BuildScene(id<MTLCommandBuffer> cb, uint64_t frame) {
       geo.indexBuffer = m.indices;
       geo.indexType = MTLIndexTypeUInt32;
       geo.triangleCount = m.index_count / 3;
-      geo.opaque = !m.cutout;
+      geo.opaque = !m.cutout && !m.glass;
       MTLPrimitiveAccelerationStructureDescriptor* desc = [MTLPrimitiveAccelerationStructureDescriptor descriptor];
       desc.geometryDescriptors = @[ geo ];
       MTLAccelerationStructureSizes sizes = [g.device accelerationStructureSizesWithDescriptor:desc];
@@ -1452,7 +1545,7 @@ bool BuildScene(id<MTLCommandBuffer> cb, uint64_t frame) {
       mat.idx = mesh->indices.gpuAddress, mat.uv = mesh->uvs.gpuAddress, mat.vtx = mesh->vertices.gpuAddress;
       mat.tex = mesh->texture.gpuResourceID;
       mat.ref = mesh->alpha_ref;
-      mat.flags = (mesh->cutout ? 1 : 0) | 4;
+      mat.flags = (mesh->cutout ? 1 : 0) | (mesh->glass ? 8 : 0) | 4;
       if (cutouts.insert(mesh).second) {
         [resources addObject:mesh->indices];
         [resources addObject:mesh->uvs];
@@ -1463,7 +1556,8 @@ bool BuildScene(id<MTLCommandBuffer> cb, uint64_t frame) {
     MTLAccelerationStructureInstanceDescriptor& d = descs[count++];
     std::memset(&d, 0, sizeof(d));
     std::memcpy(&d.transformationMatrix, inst.m, sizeof(inst.m));
-    d.options = mesh->cutout ? MTLAccelerationStructureInstanceOptionNone : MTLAccelerationStructureInstanceOptionOpaque;
+    d.options = mesh->cutout || mesh->glass ? MTLAccelerationStructureInstanceOptionNonOpaque
+                                            : MTLAccelerationStructureInstanceOptionOpaque;
     d.mask = 0xFF;
     d.accelerationStructureIndex = slot_it->second;
   }
@@ -1478,7 +1572,7 @@ bool BuildScene(id<MTLCommandBuffer> cb, uint64_t frame) {
       mat.idx = mesh->indices.gpuAddress, mat.uv = mesh->uvs.gpuAddress, mat.vtx = dm->vertices[slot].gpuAddress;
       mat.tex = mesh->texture.gpuResourceID;
       mat.ref = mesh->alpha_ref;
-      mat.flags = (mesh->cutout ? 1 : 0) | 4;
+      mat.flags = (mesh->cutout ? 1 : 0) | (mesh->glass ? 8 : 0) | 4;
       [resources addObject:mesh->indices];
       [resources addObject:mesh->uvs];
       [resources addObject:dm->vertices[slot]];
@@ -1537,6 +1631,7 @@ id<MTLCommandBuffer> Trace(plume::RenderCommandList* list, const ShadowInputs& i
     g.history[0] = MakeTexture(MTLPixelFormatRGBA32Float, hw, hh);
     g.history[1] = MakeTexture(MTLPixelFormatRGBA32Float, hw, hh);
     g.filtered = MakeTexture(MTLPixelFormatRGBA16Float, hw, hh);
+    g.sun_tint = MakeTexture(MTLPixelFormatRGBA16Float, hw, hh);
     g.tex_w = hw, g.tex_h = hh;
   }
   g.depth = depth;
@@ -1612,6 +1707,7 @@ id<MTLCommandBuffer> Trace(plume::RenderCommandList* list, const ShadowInputs& i
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDescriptor:cd];
     [enc setComputePipelineState:g.visibility];
     [enc setTexture:depth atIndex:0];
+    [enc setTexture:g.sun_tint atIndex:1];
     [enc setTexture:g.raw atIndex:2];
     [enc setAccelerationStructure:g.scenes[slot] atBufferIndex:0];
     [enc setBytes:&p length:sizeof(p) atIndex:1];
@@ -1918,6 +2014,15 @@ bool AmbientOcclusion(plume::RenderCommandList* list, const AoInputs& in) {
   return true;
 }
 
+void AddLight(const float pos[3], float range, const float color[3], int type, const float dir[3], float cone_cos) {
+  if (!Available() || !(range > 0.1f && range < 300.0f)) return;
+  std::lock_guard lock(g.mutex);
+  if (g.frame_lights.size() >= 512 * 16) return;
+  const float v[16] = {pos[0], pos[1], pos[2], range, color[0], color[1], color[2], float(type),
+                       dir[0], dir[1], dir[2], 0.0f, cone_cos, 0.0f, 0.0f, 0.0f};
+  g.frame_lights.insert(g.frame_lights.end(), v, v + 16);
+}
+
 void KeepSpecular(plume::RenderCommandList* list, plume::RenderTexture* specular, uint64_t frame, const uint32_t rect[4],
                   const uint32_t at[2]) {
   if (!Available() || !specular) return;
@@ -2003,6 +2108,7 @@ bool Indirect(plume::RenderCommandList* list, const IndirectInputs& in) {
     float gi, reflections;
     uint32_t debug;
     float sun[4], sun_color[4], amb_up[4], amb_down[4];
+    uint32_t lights, tinted, pad2[2];
   } p = {};
   float eye[3];
   if (!InverseViewProj(in.view_proj, p.inv_vp, eye)) return false;
@@ -2019,6 +2125,8 @@ bool Indirect(plume::RenderCommandList* list, const IndirectInputs& in) {
   p.gi = gi_on ? float(std::max(REXCVAR_GET(gtav_rt_gi_strength), 0.0)) : 0.0f;
   p.reflections = refl_on ? float(std::max(REXCVAR_GET(gtav_rt_reflection_strength), 0.0)) : 0.0f;
   p.debug = uint32_t(REXCVAR_GET(gtav_rt_debug));
+  p.lights = uint32_t(g.frame_lights.size() / 16);
+  p.tinted = g.sun_tint && g.before_frame == in.frame ? 1 : 0;
   {
     const float l = std::sqrt(in.sun_dir[0] * in.sun_dir[0] + in.sun_dir[1] * in.sun_dir[1] + in.sun_dir[2] * in.sun_dir[2]);
     for (int k = 0; k < 3; k++) p.sun[k] = l > 1e-6f ? in.sun_dir[k] / l : (k == 2 ? 1.0f : 0.0f);
@@ -2053,6 +2161,13 @@ bool Indirect(plume::RenderCommandList* list, const IndirectInputs& in) {
     for (id<MTLAccelerationStructure> st in g.scene_structures) [enc useResource:st usage:MTLResourceUsageRead];
     [enc setBuffer:g.material_buffers[g.scene_slot] offset:0 atIndex:2];
     [enc setBuffer:g.calib offset:0 atIndex:3];
+    {  // this frame's lights (index 4), their count in the params
+      auto& lb = g.light_buffers[in.frame % 3];
+      const size_t bytes = std::max<size_t>(g.frame_lights.size() * 4, 64);
+      if (!lb || lb.length < bytes) lb = [g.device newBufferWithLength:std::max<size_t>(bytes, 512 * 64) options:MTLResourceStorageModeShared];
+      if (!g.frame_lights.empty()) std::memcpy(lb.contents, g.frame_lights.data(), g.frame_lights.size() * 4);
+      [enc setBuffer:lb offset:0 atIndex:4];
+    }
     UseSceneResources(enc);
     [enc dispatchThreads:grid threadsPerThreadgroup:tg];
     [enc setComputePipelineState:g.calibrate];
@@ -2089,6 +2204,8 @@ bool Indirect(plume::RenderCommandList* list, const IndirectInputs& in) {
     [re setFragmentTexture:rnext atIndex:4];
     [re setFragmentTexture:depth atIndex:5];
     [re setFragmentTexture:g.forward_vis atIndex:6];
+    [re setFragmentTexture:g.sun_tint && g.depth_keep_frame == in.frame && g.before_frame == in.frame ? g.sun_tint : g.no_spec
+                    atIndex:7];
     [re setFragmentBytes:&p length:sizeof(p) atIndex:1];
     [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [re endEncoding];
@@ -2279,6 +2396,7 @@ void EndFrame() {
   if (!g.ok) return;
   std::lock_guard lock(g.mutex);
   g.dynamic_frame.clear();
+  g.frame_lights.clear();
   g.pending_target = nil;
   g.light_saved_from = nil;
   g.lights_frame = 0;
