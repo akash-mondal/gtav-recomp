@@ -52,6 +52,7 @@ struct InterpolateInputs {
   float near_plane = 0.1f, far_plane = 10000.0f, fov_degrees = 60.0f, aspect = 16.0f / 9.0f;
   bool reset = false;
   bool depth_reversed = false;
+  bool share_scaler = true;  // the frame's MetalFX temporal scaler made the color: chained with it
 };
 bool Interpolate(plume::RenderCommandList* list, const InterpolateInputs& in);
 #else

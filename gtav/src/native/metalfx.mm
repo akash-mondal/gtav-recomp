@@ -6,6 +6,8 @@
 
 #include <mutex>
 
+#include <rex/logging.h>
+
 namespace gtav::native::metalfx {
 
 bool SupportsBC() {
@@ -41,6 +43,7 @@ struct InterpolatorState {
   NSUInteger in_w = 0, in_h = 0, out_w = 0, out_h = 0;
   MTLPixelFormat color = MTLPixelFormatInvalid, depth = MTLPixelFormatInvalid, motion = MTLPixelFormatInvalid,
                  ui = MTLPixelFormatInvalid, output = MTLPixelFormatInvalid;
+  id shared = nil;  // the temporal scaler it was made with (MTLFXFrameInterpolatableScaler), or nil
   bool unsupported = false;
 };
 InterpolatorState g_interpolator;
@@ -159,9 +162,16 @@ bool Interpolate(plume::RenderCommandList* list, const InterpolateInputs& in) {
     const NSUInteger in_w = std::min<NSUInteger>(in.input_width, depth.width);
     const NSUInteger in_h = std::min<NSUInteger>(in.input_height, depth.height);
     bool fresh = false;
+    // The temporal scaler of this frame, when it produced the frame at these sizes: shared with the
+    // interpolator (Apple's chaining contract: one jitter, depth and motion convention).
+    id shared = nil;
+    if (in.share_scaler && g_temporal.scaler && g_temporal.in_w == in_w && g_temporal.in_h == in_h &&
+        g_temporal.out_w == output.width && g_temporal.out_h == output.height &&
+        [g_temporal.scaler conformsToProtocol:@protocol(MTLFXFrameInterpolatableScaler)])
+      shared = g_temporal.scaler;
     if (!t.scaler || t.in_w != in_w || t.in_h != in_h || t.out_w != output.width || t.out_h != output.height ||
         t.color != color.pixelFormat || t.depth != depth.pixelFormat || t.motion != motion.pixelFormat ||
-        t.ui != ui.pixelFormat || t.output != output.pixelFormat) {
+        t.ui != ui.pixelFormat || t.output != output.pixelFormat || t.shared != shared) {
       t.scaler = nil;
       if (![MTLFXFrameInterpolatorDescriptor supportsDevice:color.device]) {
         t.unsupported = true;
@@ -177,11 +187,20 @@ bool Interpolate(plume::RenderCommandList* list, const InterpolateInputs& in) {
       desc.motionTextureFormat = motion.pixelFormat;
       desc.uiTextureFormat = ui.pixelFormat;
       desc.outputTextureFormat = output.pixelFormat;
+      if (shared) desc.scaler = shared;
       t.scaler = [desc newFrameInterpolatorWithDevice:color.device];
+      if (!t.scaler && shared) {  // (not accepted: on its own)
+        desc.scaler = nil;
+        shared = nil;
+        t.scaler = [desc newFrameInterpolatorWithDevice:color.device];
+      }
       if (!t.scaler) {
         t.unsupported = true;
         return false;
       }
+      t.shared = shared;
+      REXLOG_INFO("[metal] MetalFX frame interpolator {}x{} -> {}x{}, {}", in_w, in_h, output.width, output.height,
+                  shared ? "chained with the temporal scaler" : "on its own");
       t.in_w = in_w, t.in_h = in_h, t.out_w = output.width, t.out_h = output.height;
       t.color = color.pixelFormat, t.depth = depth.pixelFormat, t.motion = motion.pixelFormat;
       t.ui = ui.pixelFormat, t.output = output.pixelFormat;

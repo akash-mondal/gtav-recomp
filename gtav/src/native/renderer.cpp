@@ -21,6 +21,9 @@
 #include <windows.h>
 #else
 #include <SDL3/SDL.h>
+#if defined(__APPLE__)
+#include <CoreGraphics/CoreGraphics.h>
+#endif
 #endif
 
 #include <rex/cvar.h>
@@ -1566,7 +1569,7 @@ class Renderer {
                    ? float(std::chrono::duration<double>(now - framegen_last_).count())
                    : 1.0f / 30.0f;
     framegen_last_ = now;
-    dt = std::clamp(dt, 1.0f / 120.0f, 1.0f / 15.0f);
+    dt = std::clamp(dt, 1.0f / 240.0f, 1.0f / 15.0f);
     plume::RenderCommandList* list = gen_lists_[slot][pair_[slot]].get();
     list->begin();
     plume::RenderTexture* generated = nullptr;
@@ -1617,12 +1620,31 @@ class Renderer {
     fps_frames_++;
   }
 
+  // The main display's refresh rate (Hz; 60 when unknown).
+  static int32_t DisplayRefresh() {
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
+    static int32_t hz = [] {
+      CGDisplayModeRef mode = CGDisplayCopyDisplayMode(CGMainDisplayID());
+      double r = mode ? CGDisplayModeGetRefreshRate(mode) : 0.0;
+      if (mode) CGDisplayModeRelease(mode);
+      return r >= 30.0 ? int32_t(std::lround(r)) : 60;
+    }();
+    return hz;
+#else
+    return 60;
+#endif
+  }
+
   // Frame pacing (--gtav_native_metal_pacing): presents at least one frame interval apart (the
   // limit's, half of it with frame generation: 30 fps shown as 60). Under present_mutex_.
   void Pace(bool framegen) {
     if (!g_metal) return;
     const int32_t limit = REXCVAR_GET(gtav_fps_limit);
-    const int32_t rate = limit > 0 ? limit : (framegen ? 30 : 0);
+    // Frame generation without a limit: the game at half the display's refresh rate, its frames and
+    // the generated ones a refresh each (144 Hz: 72 + 72); a limit above that is held to it.
+    const int32_t half_refresh = DisplayRefresh() / 2;
+    const int32_t rate = framegen ? (limit > 0 ? std::min(limit, std::max(half_refresh, 30)) : std::max(half_refresh, 30))
+                                  : (limit > 0 ? limit : 0);
     const double duration =
         rate > 0 && REXCVAR_GET(gtav_native_metal_pacing) ? 1.0 / (rate * (framegen ? 2 : 1)) - 0.001 : 0.0;
     if (duration != present_minimum_) {
