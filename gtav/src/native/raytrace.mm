@@ -36,6 +36,8 @@ REXCVAR_DEFINE_BOOL(gtav_rt_light_shadows, false, "GTAV",
                     "Ray-traced shadows from local lights (street lights, lamps, neon, headlights): soft, from the "
                     "size of the lamp. Live");
 REXCVAR_DEFINE_INT32(gtav_rt_light_rays, 8, "GTAV", "Ray-traced local light shadows: rays per pixel (1-32)");
+REXCVAR_DEFINE_INT32(gtav_rt_headlight_rays, 6, "GTAV",
+                     "Native Metal: rays a pixel toward a vehicle's headlamps (alternating lamps; filtered after)");
 REXCVAR_DEFINE_INT32(gtav_rt_max_lights, 8, "GTAV",
                      "Ray-traced local light shadows: at most this many lights a frame get them (first come)");
 REXCVAR_DEFINE_BOOL(gtav_rt_headlight_shadows, true, "GTAV",
@@ -432,6 +434,7 @@ struct LightParams {
   float stop;     // the rays stop this far short of the lamp (its fitting; an uplight's ground)
   float4 lamp_a;  // a vehicle's pair of headlamps (w: 1 when set): the rays go to each in turn
   float4 lamp_b;
+  float4 spot;    // xyz a spot's direction, w the cosine past which it lights nothing (< -1: none)
 };
 
 float3 LightWorldAt(depth2d<float> depth, constant LightParams& p, int2 q) {
@@ -466,6 +469,7 @@ kernel void LightVisibility(depth2d<float> depth [[texture(0)]],
   if (dot(N, p.eye.xyz - P) < 0.0) N = -N;
   float3 L = to / len;
   if (dot(N, L) <= 0.0) { out.write(float4(1.0, dist, 0.0, 0.0), wq); return; }  // (unlit by it anyway)
+  if (p.spot.w > -1.5 && dot(-L, p.spot.xyz) < p.spot.w) { out.write(float4(1.0, dist, 0.0, 0.0), wq); return; }  // (outside its cone)
   float3 origin = P + N * (0.01 + 0.0015 * dist) + L * 0.01;
   // (stable per pixel: no frame-to-frame shimmer)
   float noise = fract(52.9829189 * fract(dot(float2(gid), float2(0.06711056, 0.00583715))));
@@ -501,6 +505,22 @@ kernel void LightVisibility(depth2d<float> depth [[texture(0)]],
   }
   out.write(float4(isfinite(v) ? v : 1.0, isfinite(dist) ? dist : 1e6, isfinite(penumbra) ? penumbra : 0.0,
                    nblocked > 0.0 ? 1.0 : 0.0), wq);
+}
+
+// The light's shadow per 16x16 visibility texels (the most shadow in each): LightAlphaPS skips its
+// filter wherever no shadow is near.
+kernel void LightTiles(texture2d<float> vis [[texture(0)]], texture2d<float, access::write> tiles [[texture(1)]],
+                       constant uint4& rect [[buffer(0)]], uint2 tid [[thread_position_in_grid]]) {
+  const uint2 lo = rect.xy / 2 + tid * 16;
+  if (any(tid >= uint2(tiles.get_width(), tiles.get_height()))) return;
+  float shadow = 0.0;
+  const uint2 hi = min(lo + 16, min((rect.xy + rect.zw + 1) / 2, uint2(vis.get_width(), vis.get_height())));
+  for (uint y = lo.y; y < hi.y; y++)
+    for (uint x = lo.x; x < hi.x; x++) {
+      const float4 s = vis.read(uint2(x, y));
+      shadow = max(shadow, isfinite(s.x) ? 1.0 - s.x : 1.0);
+    }
+  tiles.write(float4(shadow), tid);
 }
 
 // Ambient occlusion (in place of GTA's SSAO): cosine-weighted rays over the hemisphere, up to a
@@ -1048,8 +1068,16 @@ fragment float4 MultiplyPS(VOut i [[stage_in]], texture2d<float> vis [[texture(0
 // A light's visibility (bilateral 5x5 on the view distance) into the target's alpha, which the
 // light's own draw then multiplies its contribution by (blend: src * dst alpha + dst).
 fragment float4 LightAlphaPS(VOut i [[stage_in]], texture2d<float> vis [[texture(0)]],
-                             constant uint& debug [[buffer(1)]]) {
+                             constant uint& debug [[buffer(1)]], texture2d<float> tiles [[texture(1)]],
+                             constant uint4& rect [[buffer(2)]]) {
   if (debug == 8 || debug == 9) return float4(0.0);  // (diagnostic: the shadowed lights off)
+  {  // (no shadow within a tile of here: lit, no filter)
+    const int2 t = (int2(i.pos.xy * 0.5) - int2(rect.xy / 2)) / 16, tn = int2(((rect.zw + 1) / 2 + 15) / 16);
+    float near = 0.0;
+    for (int y = -1; y <= 1; y++)
+      for (int x = -1; x <= 1; x++) near = max(near, tiles.read(uint2(clamp(t + int2(x, y), int2(0), tn - 1))).x);
+    if (near <= 0.0) return float4(0.0, 0.0, 0.0, 1.0);
+  }
   // The visibility is at half resolution, with each texel's penumbra width (full-resolution pixels).
   // The filter follows it: tight where the blocker touches the surface, as wide as the penumbra
   // further out (contact-hardening soft shadows), across the same surface only (view distance).
@@ -1273,8 +1301,15 @@ struct State {
   std::vector<std::pair<uint64_t, id<MTLAccelerationStructure>>> graveyard;  // (frame, structure): GPU may still read
   std::mutex mutex;
   // Local lights: their visibility, the target's alpha before them, lights shadowed this frame.
-  id<MTLComputePipelineState> light_visibility = nil;
-  id<MTLTexture> light_vis = nil, light_saved = nil;
+  struct {
+    bool valid = false;
+    uint64_t frame = 0;
+    uint32_t ox = 0, oy = 0, ex = 0, ey = 0;
+    float coverage = 0;
+    bool whole = false;
+  } accepted;
+  id<MTLComputePipelineState> light_visibility = nil, light_tiles_pso = nil;
+  id<MTLTexture> light_vis = nil, light_saved = nil, light_tiles = nil;
   id<MTLTexture> light_saved_from = nil;  // ShadowLight saved this target's alpha: EndLights restores it
   uint32_t lights_frame = 0, lights_total = 0, lights_shadowed = 0;
   std::vector<float> light_coverage;  // this frame's lights' screen areas (the next frame's threshold)
@@ -1327,9 +1362,10 @@ void Init() {
   g.calibrate = [g.device newComputePipelineStateWithFunction:[g.library newFunctionWithName:@"Calibrate"] error:&error];
   g.ind_filter = [g.device newComputePipelineStateWithFunction:[g.library newFunctionWithName:@"IndirectFilter"]
                                                          error:&error];
+  g.light_tiles_pso = [g.device newComputePipelineStateWithFunction:[g.library newFunctionWithName:@"LightTiles"] error:nil];
   g.light_visibility = [g.device newComputePipelineStateWithFunction:[g.library newFunctionWithName:@"LightVisibility"]
                                                                error:&error];
-  if (!g.visibility || !g.filter || !g.temporal || !g.light_visibility || !g.ao_trace || !g.ao_temporal || !g.ao_filter ||
+  if (!g.visibility || !g.filter || !g.temporal || !g.light_visibility || !g.light_tiles_pso || !g.ao_trace || !g.ao_temporal || !g.ao_filter ||
       !g.ind_trace || !g.ind_temporal || !g.forward_shadow || !g.calibrate || !g.ind_filter) {
     REXLOG_ERROR("[rt] compute pipelines failed: {}", error ? error.localizedDescription.UTF8String : "?");
     return;
@@ -2463,18 +2499,25 @@ bool Indirect(plume::RenderCommandList* list, const IndirectInputs& in) {
   return true;
 }
 
-bool ShadowLight(plume::RenderCommandList* list, const LightInputs& in) {
+// Whether a light gets a shadow (the budget's bookkeeping included), and its rectangle: decided
+// before the renderer touches the pass, so the many lights that get none do not break it.
+bool AcceptLightLocked(const LightInputs& in) {
+  g.accepted.valid = false;
+  static const bool hl_log = std::getenv("GTAV_HEADLIGHT_LOG") != nullptr;
+  auto why = [&](const char* reason) {
+    if (hl_log && in.dual) REXLOG_INFO("[headlight] frame {}: not shadowed: {}", in.frame, reason);
+    return false;
+  };
   // (local lights: every light with gtav_rt_light_shadows, else vehicles' headlights alone)
   if (!Available() || !(REXCVAR_GET(gtav_rt_light_shadows) || (REXCVAR_GET(gtav_rt_headlight_shadows) && in.dual)) ||
       !in.target || !in.depth || !in.width || !in.height)
     return false;
-  std::lock_guard lock(g.mutex);
   g.lights_total++;
   const uint32_t max_lights = uint32_t(std::max(REXCVAR_GET(gtav_rt_max_lights), 0));
   const float range = in.light[3];
-  if (!(range > 0.1f && range < 200.0f)) return g.light_skips[1]++, false;
+  if (!(range > 0.1f && range < 200.0f)) return g.light_skips[1]++, why("range or strength");
   // (a faint fill light's shadow would not show: none)
-  if (!(in.strength >= float(REXCVAR_GET(gtav_rt_light_min_strength)))) return g.light_skips[1]++, false;
+  if (!(in.strength >= float(REXCVAR_GET(gtav_rt_light_min_strength)))) return g.light_skips[1]++, why("range or strength");
   // The light's sphere on screen (its box's corners; one behind the camera: the whole screen).
   const float* m = in.view_proj;
   float x0 = 1, y0 = 1, x1 = -1, y1 = -1;
@@ -2494,12 +2537,12 @@ bool ShadowLight(plume::RenderCommandList* list, const LightInputs& in) {
   uint32_t ox = 0, oy = 0, ex = in.width, ey = in.height;
   if (!whole) {
     x0 = std::max(x0, -1.0f), x1 = std::min(x1, 1.0f), y0 = std::max(y0, -1.0f), y1 = std::min(y1, 1.0f);
-    if (x0 >= x1 || y0 >= y1) return g.light_skips[2]++, false;  // off screen
+    if (x0 >= x1 || y0 >= y1) return g.light_skips[2]++, why("off screen");  // off screen
     const int px0 = std::max(0, int((x0 * 0.5f + 0.5f) * in.width) - 3);
     const int px1 = std::min(int(in.width), int((x1 * 0.5f + 0.5f) * in.width) + 3);
     const int py0 = std::max(0, int((0.5f - y1 * 0.5f) * in.height) - 3);
     const int py1 = std::min(int(in.height), int((0.5f - y0 * 0.5f) * in.height) + 3);
-    if (px1 - px0 < 16 || py1 - py0 < 16) return g.light_skips[3]++, false;
+    if (px1 - px0 < 16 || py1 - py0 < 16) return g.light_skips[3]++, why("small");
     ox = uint32_t(px0), oy = uint32_t(py0), ex = uint32_t(px1 - px0), ey = uint32_t(py1 - py0);
   }
   // The lights covering the most of the screen get them: this frame's at least as large as the
@@ -2508,16 +2551,34 @@ bool ShadowLight(plume::RenderCommandList* list, const LightInputs& in) {
   // (vehicles' headlights first: always shadowed, a few pairs a frame, outside the budget below)
   const bool priority = in.dual && g.headlights_frame < 4;
   if (priority) g.headlights_frame++;
-  if (!priority && !REXCVAR_GET(gtav_rt_light_shadows)) return g.light_skips[0]++, false;  // (headlights alone: 4)
+  if (!priority && !REXCVAR_GET(gtav_rt_light_shadows)) return g.light_skips[0]++, why("cap");  // (headlights alone: 4)
   if (!priority) g.light_coverage.push_back(coverage);
-  if (!priority && coverage < g.light_threshold) return g.light_skips[4]++, false;
-  if (!priority && g.lights_frame >= max_lights) return g.light_skips[0]++, false;
+  if (!priority && coverage < g.light_threshold) return g.light_skips[4]++, why("threshold");
+  if (!priority && g.lights_frame >= max_lights) return g.light_skips[0]++, why("cap");
   // (the frame's budget: the shadowed lights' screen areas together at most a few screens)
   const float screen = float(in.width) * float(in.height);
   if (!priority && g.light_area + coverage > screen * float(REXCVAR_GET(gtav_rt_light_area_budget)))
-    return g.light_skips[0]++, false;
+    return g.light_skips[0]++, why("cap");
   if (!priority) g.light_area += coverage;
   if (whole) g.light_skips[5]++;
+  g.accepted = {true, in.frame, ox, oy, ex, ey, coverage, whole};
+  return true;
+}
+
+bool AcceptLight(const LightInputs& in) {
+  if (!Available()) return false;
+  std::lock_guard lock(g.mutex);
+  return AcceptLightLocked(in);
+}
+
+bool ShadowLight(plume::RenderCommandList* list, const LightInputs& in) {
+  if (!Available() || !in.target || !in.depth || !in.width || !in.height) return false;
+  std::lock_guard lock(g.mutex);
+  if (!(g.accepted.valid && g.accepted.frame == in.frame) && !AcceptLightLocked(in)) return false;
+  g.accepted.valid = false;
+  const uint32_t ox = g.accepted.ox, oy = g.accepted.oy, ex = g.accepted.ex, ey = g.accepted.ey;
+  const float coverage = g.accepted.coverage, range = in.light[3];
+  const float screen = float(in.width) * float(in.height);
   id<MTLTexture> target = (__bridge id<MTLTexture>)in.target->getNativeHandle();
   id<MTLTexture> depth = (__bridge id<MTLTexture>)in.depth->getNativeHandle();
   if (!target || !depth || target.sampleCount != 1) return false;
@@ -2531,8 +2592,18 @@ bool ShadowLight(plume::RenderCommandList* list, const LightInputs& in) {
     uint32_t rays;
     float stop;
     float lamp_a[4], lamp_b[4];
+    float spot[4];
   } p{};
   if (!InverseViewProj(in.view_proj, p.inv_vp, p.eye)) return false;
+  p.spot[3] = -2.0f;
+  if (in.type == 2 && in.cone_cos > -1.0f && in.cone_cos < 1.0f) {
+    const float n = std::sqrt(in.dir[0] * in.dir[0] + in.dir[1] * in.dir[1] + in.dir[2] * in.dir[2]);
+    if (n > 0.5f && n < 2.0f) {
+      for (int k = 0; k < 3; k++) p.spot[k] = in.dir[k] / n;
+      // (a margin: the lamps sit a little off its centre, and the filter reaches past the edge)
+      p.spot[3] = std::max(in.cone_cos - 0.1f, -1.0f);
+    }
+  }
   id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)list->beginExternalEncoding();
   if (g.scene_frame != in.frame) std::memcpy(g.cam_vp, in.view_proj, sizeof(g.cam_vp)), SetCamEye();
   if (!cb || !BuildScene(cb, in.frame)) return false;
@@ -2583,6 +2654,7 @@ bool ShadowLight(plume::RenderCommandList* list, const LightInputs& in) {
   p.origin[0] = ox, p.origin[1] = oy, p.extent[0] = ex, p.extent[1] = ey;
   p.rays = uint32_t(std::clamp(REXCVAR_GET(gtav_rt_light_rays), 1, 32));
   if (coverage > 0.3f * screen && !in.dual) p.rays = std::max(4u, p.rays / 2);  // (a light over much of the screen)
+  if (in.dual) p.rays = uint32_t(std::clamp(REXCVAR_GET(gtav_rt_headlight_rays), 2, 32));
   {
     const uint32_t slot = uint32_t(in.frame % kSlots);
     id<MTLCounterSampleBuffer> timer = g.light_timers[slot];
@@ -2622,6 +2694,17 @@ bool ShadowLight(plume::RenderCommandList* list, const LightInputs& in) {
     [enc setBuffer:g.material_buffers[g.scene_slot] offset:0 atIndex:2];
     UseSceneResources(enc);
     [enc dispatchThreads:MTLSizeMake((ex + 1) / 2, (ey + 1) / 2, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    // (its tiles: serial dispatches, the visibility is written before they read it)
+    const uint32_t tw = ((ex + 1) / 2 + 15) / 16, th = ((ey + 1) / 2 + 15) / 16;
+    if (!g.light_tiles || g.light_tiles.width < tw || g.light_tiles.height < th)
+      g.light_tiles = MakeTexture(MTLPixelFormatR16Float, std::max<uint32_t>(tw, ((in.width + 1) / 2 + 15) / 16),
+                                  std::max<uint32_t>(th, ((in.height + 1) / 2 + 15) / 16));
+    const uint32_t rect[4] = {ox, oy, ex, ey};
+    [enc setComputePipelineState:g.light_tiles_pso];
+    [enc setTexture:g.light_vis atIndex:0];
+    [enc setTexture:g.light_tiles atIndex:1];
+    [enc setBytes:rect length:sizeof(rect) atIndex:0];
+    [enc dispatchThreads:MTLSizeMake(tw, th, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
     [enc endEncoding];
   }
   // Its visibility into the target's alpha over the rectangle.
@@ -2636,8 +2719,13 @@ bool ShadowLight(plume::RenderCommandList* list, const LightInputs& in) {
   MTLScissorRect sc = {ox, oy, ex, ey};
   [re setScissorRect:sc];
   [re setFragmentTexture:g.light_vis atIndex:0];
+  [re setFragmentTexture:g.light_tiles atIndex:1];
   const uint32_t debug = uint32_t(REXCVAR_GET(gtav_rt_debug));
   [re setFragmentBytes:&debug length:sizeof(debug) atIndex:1];
+  {
+    const uint32_t rect[4] = {ox, oy, ex, ey};
+    [re setFragmentBytes:rect length:sizeof(rect) atIndex:2];
+  }
   [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
   [re endEncoding];
   if (g.stat_frames % 300 == 299 && g.lights_frame < 6)

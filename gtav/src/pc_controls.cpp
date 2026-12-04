@@ -14,6 +14,7 @@
 
 #include "pc_controls.h"
 #ifdef __APPLE__
+#include <unordered_map>
 #include <TargetConditionals.h>
 #endif
 #include <cmath>
@@ -200,6 +201,34 @@ constexpr uint32_t kPauseClock = 0x82C77D60;           // PAUSE_CLOCK(on)
 // SET_WEATHER_TYPE_NOW_PERSIST(name): from the script command table (old-gen hash joaat of the
 // lower-case name, 0xC869FE97).
 constexpr uint32_t kSetWeatherTypeNowPersist = 0x82C871C0;
+constexpr uint32_t kSetVehicleLights = 0x82D4F0F8;   // SET_VEHICLE_LIGHTS(vehicle, 0 normal 1 off 2 on)
+constexpr uint32_t kTaskLeaveVehicle = 0x82D3CBB0;   // TASK_LEAVE_VEHICLE(ped, vehicle, flags)
+
+// A script command by name, from the native table: nodes of [next][7 handlers][count][7 hashes],
+// old-gen hash = joaat of the lower-case name. 0 when not found. Searched once per name.
+uint32_t NativeByName(uint8_t* base, std::string_view name) {
+  static std::unordered_map<uint32_t, uint32_t> cache;
+  const uint32_t want = Joaat(name);
+  if (const auto it = cache.find(want); it != cache.end()) return it->second;
+  uint32_t found = 0;
+  std::vector<uint8_t> chunk(1u << 20);
+  for (uint64_t a = 0x40000000; a < 0x100000000ull && !found; a += chunk.size()) {
+    if (a >= 0x80000000ull && a < 0x82000000ull) continue;
+    if (!gtav::native::SafeReadMemory(chunk.data(), base + a, chunk.size())) continue;
+    for (size_t o = 0; o + 4 <= chunk.size() && !found; o += 4) {
+      const uint32_t v = uint32_t(chunk[o]) << 24 | uint32_t(chunk[o + 1]) << 16 | uint32_t(chunk[o + 2]) << 8 | chunk[o + 3];
+      if (v != want) continue;
+      const uint32_t at = uint32_t(a + o);
+      for (uint32_t i = 0; i < 7 && !found; i++) {
+        const uint32_t node = at - 0x24 - 4 * i, count = Load32(base, node + 0x20);
+        const uint32_t handler = Load32(base, node + 4 + 4 * i);
+        if (i < count && count <= 7 && handler >= 0x82210000 && handler < 0x83F50000) found = handler;
+      }
+    }
+  }
+  cache[want] = found;
+  return found;
+}
 
 // A script name for the next Call: written into the same scratch area, past Call's own use.
 uint32_t ScratchString(PPCContext& ctx, uint8_t* base, const std::string& text) {
@@ -538,6 +567,61 @@ REX_HOOK_RAW(sub_82CE9CA8) {
             Call(ctx, base, At(base, kSetClockTime), {hour, minute, 0});
             Call(ctx, base, At(base, kPauseClock), {1});
             REXLOG_INFO("[controls] debug clock: {:02}:{:02}", hour, minute);
+          }
+          if (cmd == "lights") {  // "lights": the player's vehicle's headlights forced on, then out of it
+            const uint32_t vehicle = Call(ctx, base, sub_82D0C510, {ped, 0});
+            if (vehicle) {
+              Call(ctx, base, At(base, kSetVehicleLights), {vehicle, 2});
+              Call(ctx, base, At(base, kTaskLeaveVehicle), {ped, vehicle, 0});
+            }
+            REXLOG_INFO("[controls] debug lights: vehicle {:08X}", vehicle);
+          }
+          // "native NAME args...": any script command by name; args "ped", "veh", floats (with a
+          // '.') or integers. "boom [count]": explosions 6-14 m around the player (made
+          // invincible), cycling types: worst-case scenes for frame pacing tests.
+          if (cmd == "native") {
+            const uint32_t fn = NativeByName(base, arg);
+            std::vector<uint32_t> args;
+            std::istringstream words(rest);
+            for (std::string w; words >> w;) {
+              if (w == "ped") args.push_back(ped);
+              else if (w == "veh") args.push_back(Call(ctx, base, sub_82D0C510, {ped, 0}));
+              else if (w.find('.') != std::string::npos) args.push_back(std::bit_cast<uint32_t>(std::strtof(w.c_str(), nullptr)));
+              else args.push_back(uint32_t(std::strtol(w.c_str(), nullptr, 0)));
+            }
+            uint32_t r = 0;
+            if (fn) {
+              const Handler h = At(base, fn);
+              switch (args.size()) {
+                case 0: r = Call(ctx, base, h, {}); break;
+                case 1: r = Call(ctx, base, h, {args[0]}); break;
+                case 2: r = Call(ctx, base, h, {args[0], args[1]}); break;
+                case 3: r = Call(ctx, base, h, {args[0], args[1], args[2]}); break;
+                case 4: r = Call(ctx, base, h, {args[0], args[1], args[2], args[3]}); break;
+                default: r = Call(ctx, base, h, {args[0], args[1], args[2], args[3], args[4], args.size() > 5 ? args[5] : 0, args.size() > 6 ? args[6] : 0, args.size() > 7 ? args[7] : 0}); break;
+              }
+            }
+            REXLOG_INFO("[controls] debug native {} at {:08X}: {} args -> {:08X}", arg, fn, args.size(), r);
+          }
+          if (cmd == "boom") {
+            static const uint32_t fn = NativeByName(base, "add_explosion");
+            static uint32_t seed = 1;
+            const int count = std::max(1, std::atoi(arg.c_str()));
+            uint32_t xyz[3];
+            CallVector(ctx, base, sub_82C9ADD8, {ped, 1}, xyz);
+            Call(ctx, base, At(base, kSetEntityInvincible), {ped, 1});
+            if (const uint32_t vehicle = Call(ctx, base, sub_82D0C510, {ped, 0}))
+              Call(ctx, base, At(base, kSetEntityInvincible), {vehicle, 1});
+            const auto F = [](float f) { return std::bit_cast<uint32_t>(f); };
+            for (int i = 0; fn && i < count; i++) {
+              seed = seed * 1664525u + 1013904223u;
+              const float angle = float(seed >> 8) * (6.2831853f / 16777216.0f), dist = 6.0f + float(seed & 7);
+              const uint32_t type = (seed >> 4) % 8;  // grenade .. car explosions
+              Call(ctx, base, At(base, fn), {F(std::bit_cast<float>(xyz[0]) + dist * std::cos(angle)),
+                                             F(std::bit_cast<float>(xyz[1]) + dist * std::sin(angle)),
+                                             F(std::bit_cast<float>(xyz[2])), type, F(1.0f), 1, 0, F(0.0f)});
+            }
+            REXLOG_INFO("[controls] debug boom: {} at {:08X}", count, fn);
           }
           if (cmd == "weather") {  // "weather RAIN" (EXTRASUNNY CLEAR CLOUDS SMOG OVERCAST RAIN THUNDER FOGGY ...)
             Call(ctx, base, At(base, kSetWeatherTypeNowPersist), {ScratchString(ctx, base, arg)});

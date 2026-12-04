@@ -89,8 +89,11 @@ struct LightInputs {
   float strength = 1.0f;      // its colour's brightness x intensity (c140): faint fill lights cast none
   bool dual = false;          // a vehicle's headlights: two lamps (c146, c147) for one light
   float lamp_a[3] = {}, lamp_b[3] = {};
+  float cone_cos = -2.0f;     // a spot's widest edge (cosine, from c142): nothing past it is lit by it
   uint64_t frame = 0;
 };
+// Whether the light gets a shadow (checked before the pass is touched; ShadowLight then draws it).
+bool AcceptLight(const LightInputs& in);
 bool ShadowLight(plume::RenderCommandList* list, const LightInputs& in);
 // Every light the frame draws (also those not shadowed): what lights the rays' hits off screen.
 // color: the light's colour times its intensity; cone: GTA's c142 (y: the cosine of a spot's edge).

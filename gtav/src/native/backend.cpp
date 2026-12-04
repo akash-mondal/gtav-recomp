@@ -3429,6 +3429,7 @@ struct Backend::Impl {
     in.light[3] = std::bit_cast<float>(be32(pc + 141 * 16 + 4));
     for (int k = 0; k < 3; k++) in.dir[k] = std::bit_cast<float>(be32(pc + 138 * 16 + 4 * k));  // (its direction, c138)
     in.type = int(std::bit_cast<float>(be32(pc + 141 * 16)));                                    // (its kind, c141.x)
+    in.cone_cos = std::min(std::bit_cast<float>(be32(pc + 142 * 16)), std::bit_cast<float>(be32(pc + 142 * 16 + 4)));
     {
       float col[4];
       for (int k = 0; k < 4; k++) col[k] = std::bit_cast<float>(be32(pc + 140 * 16 + 4 * k));
@@ -3458,6 +3459,7 @@ struct Backend::Impl {
     }
     if (!std::isfinite(in.light[0]) || !std::isfinite(in.light[1]) || !std::isfinite(in.light[2])) return false;
     in.frame = frame;
+    if (!raytrace::AcceptLight(in)) return false;  // (most lights: the pass goes on unbroken)
     FlushClears(list, target);
     Transition(list, target->texture.get(), RenderTextureLayout::COLOR_WRITE);
     Transition(list, depth->texture.get(), RenderTextureLayout::DEPTH_READ);
@@ -7224,12 +7226,33 @@ struct Backend::Impl {
         if (std::isfinite(pos[0]) && std::isfinite(col[0]))
           raytrace::AddLight(pos, cf(141, 1), col, int(cf(141, 0)), dir, cf(142, 1));
       }
+      static const bool hl_log2 = std::getenv("GTAV_HEADLIGHT_LOG") != nullptr;
+      if (hl_log2 && light && d.ps_use && d.ps_consts) {
+        bool dual = false;
+        for (const auto& run : d.ps_use->runs) dual = dual || (run.first <= 146 && run.first + run.count >= 148);
+        if (dual)
+          REXLOG_INFO("[headlight] frame {}: draw ps {:08X} prim {} count {} mask {:X} blend {:08X} cull {:X} depth {:X}", frame,
+                      uint32_t(d.ps_hash >> 32), d.primitive, count, regs::Read(r, regs::RB_COLOR_MASK) & 0xF,
+                      regs::Read(r, regs::RB_BLENDCONTROL0), regs::Read(r, regs::PA_SU_SC_MODE_CNTL) & 3,
+                      regs::Read(r, regs::RB_DEPTHCONTROL));
+      }
       if (light && count && color[0] && color[0]->texture && taa.camera && d.ps_consts &&
           (regs::Read(r, regs::RB_COLOR_MASK) & 0xF) == 0x7 && regs::Read(r, regs::RB_BLENDCONTROL0) == 0x00010101u &&
           RtLight(list, f, d, r, color[0])) {
         rt_lights_active = true;
         blend0_override = 0x0001010Au;  // colour: src * dst alpha + dst
         rt_light_ok = true;
+        static const bool hl_log = std::getenv("GTAV_HEADLIGHT_LOG") != nullptr;
+        if (hl_log && d.ps_consts) {
+          const uint8_t* pc = f.At(d.ps_consts);
+          auto v4 = [&](int c) {
+            return fmt::format("{:.3f} {:.3f} {:.3f} {:.3f}", std::bit_cast<float>(be32(pc + c * 16)), std::bit_cast<float>(be32(pc + c * 16 + 4)),
+                               std::bit_cast<float>(be32(pc + c * 16 + 8)), std::bit_cast<float>(be32(pc + c * 16 + 12)));
+          };
+          if (frame % 20 == 0)
+            REXLOG_INFO("[headlight] frame {}: ps {:08X} c137 {} | c138 {} | c139 {} | c141 {} | c142 {} | c143 {}", frame,
+                        uint32_t(d.ps_hash >> 32), v4(137), v4(138), v4(139), v4(141), v4(142), v4(143));
+        }
       } else if (!light && count && rt_lights_active) {
         RtEndLights(list);
       }
