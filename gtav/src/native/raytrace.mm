@@ -314,16 +314,17 @@ kernel void LightVisibility(depth2d<float> depth [[texture(0)]],
                             constant LightParams& p [[buffer(1)]],
                             device const Material* mats [[buffer(2)]],
                             uint2 tid [[thread_position_in_grid]]) {
-  if (any(tid >= p.extent)) return;
-  uint2 gid = tid + p.origin;
+  // (half resolution: the lights' shadows are soft, LightAlphaPS filters them up)
+  if (any(tid * 2 >= p.extent)) return;
+  uint2 gid = min(tid * 2 + p.origin, p.size - 1), wq = p.origin / 2 + tid;
   float d = depth.read(gid);
-  if (d <= 0.0) { out.write(float4(1.0, 1e6, 0.0, 0.0), gid); return; }
+  if (d <= 0.0) { out.write(float4(1.0, 1e6, 0.0, 0.0), wq); return; }
   int2 q = int2(gid);
   float3 P = LightWorldAt(depth, p, q);
   float dist = length(P - p.eye.xyz);
   float3 to = p.light.xyz - P;
   float len = length(to);
-  if (len > p.light.w || len < 1e-3) { out.write(float4(1.0, dist, 0.0, 0.0), gid); return; }
+  if (len > p.light.w || len < 1e-3) { out.write(float4(1.0, dist, 0.0, 0.0), wq); return; }
   float3 px1 = LightWorldAt(depth, p, q + int2(1, 0)), px0 = LightWorldAt(depth, p, q - int2(1, 0));
   float3 py1 = LightWorldAt(depth, p, q + int2(0, 1)), py0 = LightWorldAt(depth, p, q - int2(0, 1));
   float3 dx = length(px1 - P) < length(P - px0) ? px1 - P : P - px0;
@@ -331,7 +332,7 @@ kernel void LightVisibility(depth2d<float> depth [[texture(0)]],
   float3 N = normalize(cross(dy, dx));
   if (dot(N, p.eye.xyz - P) < 0.0) N = -N;
   float3 L = to / len;
-  if (dot(N, L) <= 0.0) { out.write(float4(1.0, dist, 0.0, 0.0), gid); return; }  // (unlit by it anyway)
+  if (dot(N, L) <= 0.0) { out.write(float4(1.0, dist, 0.0, 0.0), wq); return; }  // (unlit by it anyway)
   float3 origin = P + N * (0.01 + 0.0015 * dist) + L * 0.01;
   // (stable per pixel: no frame-to-frame shimmer)
   float noise = fract(52.9829189 * fract(dot(float2(gid), float2(0.06711056, 0.00583715))));
@@ -348,7 +349,7 @@ kernel void LightVisibility(depth2d<float> depth [[texture(0)]],
     if (tmax <= 0.0) continue;
     hit += Occluded(ray(origin, v / l, 0.0, tmax), scene, mats) ? 1u : 0u;
   }
-  out.write(float4(1.0 - float(hit) / float(p.rays), dist, 0.0, 0.0), gid);
+  out.write(float4(1.0 - float(hit) / float(p.rays), dist, 0.0, 0.0), wq);
 }
 
 // Ambient occlusion (in place of GTA's SSAO): cosine-weighted rays over the hemisphere, up to a
@@ -674,7 +675,7 @@ fragment float4 MultiplyPS(VOut i [[stage_in]], texture2d<float> vis [[texture(0
 fragment float4 LightAlphaPS(VOut i [[stage_in]], texture2d<float> vis [[texture(0)]],
                              constant uint& debug [[buffer(1)]]) {
   if (debug == 8 || debug == 9) return float4(0.0);  // (diagnostic: the shadowed lights off)
-  int2 q = int2(i.pos.xy);
+  int2 q = int2(i.pos.xy) / 2;  // (the visibility is at half resolution)
   int2 size = int2(vis.get_width(), vis.get_height());
   float2 c = vis.read(uint2(clamp(q, int2(0), size - 1))).xy;
   float sum = 0.0, wsum = 0.0;
@@ -1941,8 +1942,8 @@ bool ShadowLight(plume::RenderCommandList* list, const LightInputs& in) {
   id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)list->beginExternalEncoding();
   if (g.scene_frame != in.frame) std::memcpy(g.cam_vp, in.view_proj, sizeof(g.cam_vp));
   if (!cb || !BuildScene(cb, in.frame)) return false;
-  if (!g.light_vis || g.light_vis.width != in.width || g.light_vis.height != in.height)
-    g.light_vis = MakeTexture(MTLPixelFormatRG16Float, in.width, in.height);
+  if (!g.light_vis || g.light_vis.width != (in.width + 1) / 2 || g.light_vis.height != (in.height + 1) / 2)
+    g.light_vis = MakeTexture(MTLPixelFormatRG16Float, (in.width + 1) / 2, (in.height + 1) / 2);
   // The target's alpha before the first light, for EndLights.
   if (g.light_saved_from != target) {
     if (g.light_saved_from) EndLightsLocked(cb);
@@ -2009,7 +2010,7 @@ bool ShadowLight(plume::RenderCommandList* list, const LightInputs& in) {
     for (id<MTLAccelerationStructure> s in g.scene_structures) [enc useResource:s usage:MTLResourceUsageRead];
     [enc setBuffer:g.material_buffers[g.scene_slot] offset:0 atIndex:2];
     UseSceneResources(enc);
-    [enc dispatchThreads:MTLSizeMake(ex, ey, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    [enc dispatchThreads:MTLSizeMake((ex + 1) / 2, (ey + 1) / 2, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
     [enc endEncoding];
   }
   // Its visibility into the target's alpha over the rectangle.
