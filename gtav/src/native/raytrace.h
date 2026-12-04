@@ -109,6 +109,9 @@ struct AoInputs {
   uint64_t frame = 0;
 };
 bool AmbientOcclusion(plume::RenderCommandList* list, const AoInputs& in);
+// The scene's depth kept for the indirect pass when the sun's shadow pass did not keep it (rain,
+// where the game has no shadow pass), whether or not ambient occlusion runs.
+void KeepDepth(plume::RenderCommandList* list, plume::RenderTexture* scene_depth, uint64_t frame);
 // The G-buffer's specular target (EDRAM 480: R intensity, G gloss), kept for this frame's
 // reflections (in every weather: the sun's shadow pass does not run in rain).
 // (resolved per tile: the source pixels x, y, w, h go to dx, dy of the kept copy)

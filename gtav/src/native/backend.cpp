@@ -4207,6 +4207,7 @@ struct Backend::Impl {
     Transition(list, depth->texture.get(), RenderTextureLayout::DEPTH_READ);
     InvalidateDrawState();
     bound_fb = nullptr;
+    raytrace::KeepDepth(list, depth->texture.get(), frame);
     raytrace::AmbientOcclusion(list, in);
     InvalidateDrawState();
     bound_fb = nullptr;

@@ -2140,6 +2140,28 @@ void FinishSunShadows(plume::RenderCommandList* list) {
                p, sizeof(Params), true);
 }
 
+void KeepDepth(plume::RenderCommandList* list, plume::RenderTexture* scene_depth, uint64_t frame) {
+  if (!Available() || !scene_depth) return;
+  std::lock_guard lock(g.mutex);
+  if (g.depth_keep_frame == frame) return;  // (the sun's shadow pass kept it)
+  id<MTLTexture> depth = (__bridge id<MTLTexture>)scene_depth->getNativeHandle();
+  if (!depth || depth.sampleCount != 1) return;
+  id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)list->beginExternalEncoding();
+  if (!cb) return;
+  if (!g.depth_keep || g.depth_keep.width != depth.width || g.depth_keep.height != depth.height ||
+      g.depth_keep.pixelFormat != depth.pixelFormat) {
+    MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:depth.pixelFormat width:depth.width
+                                                                                height:depth.height mipmapped:NO];
+    d.usage = MTLTextureUsageShaderRead;
+    d.storageMode = MTLStorageModePrivate;
+    g.depth_keep = [g.device newTextureWithDescriptor:d];
+  }
+  if (g.depth_keep) {
+    CopyTexture(cb, depth, g.depth_keep);
+    g.depth_keep_frame = frame;
+  }
+}
+
 bool AmbientOcclusion(plume::RenderCommandList* list, const AoInputs& in) {
   if (!Available() || !REXCVAR_GET(gtav_rt_ao) || !in.target || !in.depth || !in.width || !in.height) return false;
   std::lock_guard lock(g.mutex);
@@ -2154,20 +2176,6 @@ bool AmbientOcclusion(plume::RenderCommandList* list, const AoInputs& in) {
   if (g.scene_frame != in.frame) std::memcpy(g.cam_vp, in.view_proj, sizeof(g.cam_vp)), SetCamEye();
   if (!BuildScene(cb, in.frame)) return false;
   g.ao_frame = in.frame;
-  if (g.depth_keep_frame != in.frame) {  // (no sun pass this frame, rain: the indirect pass's depth from here)
-    if (!g.depth_keep || g.depth_keep.width != depth.width || g.depth_keep.height != depth.height ||
-        g.depth_keep.pixelFormat != depth.pixelFormat) {
-      MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:depth.pixelFormat width:depth.width
-                                                                                  height:depth.height mipmapped:NO];
-      d.usage = MTLTextureUsageShaderRead;
-      d.storageMode = MTLStorageModePrivate;
-      g.depth_keep = [g.device newTextureWithDescriptor:d];
-    }
-    if (g.depth_keep) {
-      CopyTexture(cb, depth, g.depth_keep);
-      g.depth_keep_frame = in.frame;
-    }
-  }
   const uint32_t w = in.width, h = in.height;
   if (!g.ao_out || g.ao_out.width != w || g.ao_out.height != h) {
     g.ao_raw = MakeTexture(MTLPixelFormatRG32Float, w, h);
