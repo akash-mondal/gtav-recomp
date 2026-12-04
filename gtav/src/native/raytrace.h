@@ -24,13 +24,14 @@ bool Available();
 // --gtav_rt_hybrid: BeginSunShadows/FinishSunShadows in place of ApplySunShadows.
 bool Hybrid();
 
-// A cut-out mesh's alpha (foliage, fences): rays pass where its texture's alpha is under the
-// reference.
+// A mesh's texture: what a ray hitting it sees (its colour); a cut-out's alpha (foliage, fences)
+// also lets rays pass where it is under the reference.
 struct Material {
   void* texture = nullptr;  // MTLTexture (retained by the mesh)
   uint64_t texture_key = 0;
   int uv_element = -1;      // (the caller's: the vertex element its texture coordinates are in)
   float alpha_ref = 0.5f;
+  bool cutout = false;      // alpha tested (else the texture only colours what rays hit)
 };
 
 // A mesh instance of this frame (world: the row-vector world matrix, gWorld). `fill` gives its
@@ -79,6 +80,8 @@ struct LightInputs {
   uint32_t width = 0, height = 0;
   float view_proj[16] = {};
   float light[4] = {};  // xyz the light, w its range
+  float dir[3] = {0, 0, -1};  // where a spot light points
+  int type = 0;               // GTA's (c141.x): 2 spot, 4 point
   uint64_t frame = 0;
 };
 bool ShadowLight(plume::RenderCommandList* list, const LightInputs& in);
@@ -96,6 +99,11 @@ struct AoInputs {
   uint64_t frame = 0;
 };
 bool AmbientOcclusion(plume::RenderCommandList* list, const AoInputs& in);
+// The G-buffer's specular target (EDRAM 480: R intensity, G gloss), kept for this frame's
+// reflections (in every weather: the sun's shadow pass does not run in rain).
+// (resolved per tile: the source pixels x, y, w, h go to dx, dy of the kept copy)
+void KeepSpecular(plume::RenderCommandList* list, plume::RenderTexture* specular, uint64_t frame, const uint32_t rect[4],
+                  const uint32_t at[2]);
 
 // Ray-traced indirect light and reflections added to the lit scene (the resolved HDR scene the
 // post-processing is about to read). False: nothing done.
@@ -106,6 +114,7 @@ struct IndirectInputs {
   uint32_t width = 0, height = 0;          // the scene's pixels used
   uint32_t depth_width = 0, depth_height = 0;  // the depth's (the sun pass's scene size)
   float sun_dir[3] = {0, 0, 1};            // (surfaces drawn after the sun's pass: water, glass)
+  float lighting[12] = {};                 // the sun's colour, the ambient above, below (rays' hits)
   float view_proj[16] = {}, prev_view_proj[16] = {};
   bool history = false;
   uint64_t frame = 0;

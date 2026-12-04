@@ -3355,7 +3355,8 @@ struct Backend::Impl {
   bool rt_sun_valid = false;
   uint64_t rt_shadow_frame = ~0ull;  // the frame the shadow pass was ray traced (once a frame)
   bool rt_finish = false;            // the hybrid: FinishSunShadows after this draw
-  RenderTarget* rt_ao_target = nullptr;  // GTA's SSAO result drew into it: ray-traced AO over it after the draw
+  RenderTarget* rt_ao_target = nullptr;
+  uint64_t rt_ao_frame = ~0ull;  // the SSAO pass ran (the G-buffer's memory is reused after)  // GTA's SSAO result drew into it: ray-traced AO over it after the draw
   bool rt_ao_float24 = false;
   // A ray-traced local light (raytrace::ShadowLight wrote its visibility into the light target's
   // alpha): the draw's colour blends src * dst alpha + dst in place of its own src + dst.
@@ -3383,6 +3384,8 @@ struct Backend::Impl {
     const uint8_t* pc = f.At(d.ps_consts);
     for (int k = 0; k < 3; k++) in.light[k] = std::bit_cast<float>(be32(pc + 137 * 16 + 4 * k));
     in.light[3] = std::bit_cast<float>(be32(pc + 141 * 16 + 4));
+    for (int k = 0; k < 3; k++) in.dir[k] = std::bit_cast<float>(be32(pc + 138 * 16 + 4 * k));  // (its direction, c138)
+    in.type = int(std::bit_cast<float>(be32(pc + 141 * 16)));                                    // (its kind, c141.x)
     if (!std::isfinite(in.light[0]) || !std::isfinite(in.light[1]) || !std::isfinite(in.light[2])) return false;
     in.frame = frame;
     FlushClears(list, target);
@@ -3569,11 +3572,12 @@ struct Backend::Impl {
     const uint32_t colorcontrol = regs::Read(r, regs::RB_COLORCONTROL);
     if (d.ps_hash && !d.ps_use) return void(rt_skip[2]++);
     const bool cutout = (colorcontrol & 0x18) || (d.ps_hash && d.ps_use->kills);
+    // Every draw's texture and coordinates (what a ray hits is shaded with them); a cut-out needs them.
     raytrace::Material material;
-    if (cutout) {
-      if (!RtMaterial(f, d, colorcontrol, r, material)) return void(rt_skip[(colorcontrol & 0x18) ? 0 : 1]++);
-      rt_cutouts++;
-    }
+    const bool textured = RtMaterial(f, d, colorcontrol, r, material);
+    if (cutout && !textured) return void(rt_skip[(colorcontrol & 0x18) ? 0 : 1]++);
+    material.cutout = cutout;
+    if (cutout) rt_cutouts++;
     if (!d.vs_consts || (d.primitive != 4 && d.primitive != 5 && d.primitive != 6) || d.count < 3 || d.is_inline) {
       if (skip_log) {
         static std::unordered_set<uint64_t> seen;
@@ -3672,7 +3676,7 @@ struct Backend::Impl {
           float iw[16], m[16];
           if (kw == rt_mesh_world.end() || !kw->second.unique || !MatInvert(kw->second.w, iw)) {
             if (rt_deferred.size() < 4096) {  // (placed once the cascade's view-projection is known)
-              rt_deferred.push_back({d, pos, vkey, {}, cutout, material});
+              rt_deferred.push_back({d, pos, vkey, {}, textured, material});
               std::memcpy(rt_deferred.back().wvp, wvp, sizeof(wvp));
             }
             return void(rt_skip[10]++);
@@ -3713,7 +3717,9 @@ struct Backend::Impl {
                        uint64_t(d.start), uint64_t(d.count), uint64_t(uint32_t(d.base_vertex)), uint64_t(d.primitive),
                        uint64_t(d.index32), uint64_t(sb.sample), uint64_t(d.index_sample), uint64_t(d.indexed)})
       key = (key ^ v) * 0x100000001B3ull;
-    if (skinned) return RtSkin(f, d, pos, weights, bones, key, world, cutout ? &material : nullptr);
+    // (the structures' key: the mesh and its texture; the cascades match meshes by the mesh alone)
+    const uint64_t tkey = textured ? (key ^ material.texture_key) * 0x100000001B3ull : key;
+    if (skinned) return RtSkin(f, d, pos, weights, bones, tkey, world, textured ? &material : nullptr);
     if (!cascade) {  // (a mesh drawn once in the world: the shadow cascades' view-projections from it)
       auto [kw, fresh] = rt_mesh_world.try_emplace(key);
       if (fresh || !kw->second.unique) {
@@ -3723,8 +3729,7 @@ struct Backend::Impl {
           if (std::fabs(kw->second.w[i] - world[i]) > 0.01f) kw->second.unique = false;
       }
     }
-    if (cutout) key = (key ^ material.texture_key) * 0x100000001B3ull;
-    RtAdd(d, pos, key, world, cutout ? &material : nullptr);
+    RtAdd(d, pos, tkey, world, textured ? &material : nullptr);
   }
   uint64_t rt_cutouts = 0, rt_skinned = 0;
   std::unordered_map<uint64_t, uint32_t> rt_skin_seen;  // this frame's skinned draws of each mesh
@@ -3911,6 +3916,7 @@ struct Backend::Impl {
   uint64_t rt_indirect_frame = ~0ull;
   uint32_t rt_scene_w = 0, rt_scene_h = 0;  // the sun pass's (the depth the indirect pass reads)
   bool rt_depth_float24 = false;
+  float rt_light_consts[12] = {};  // the sun's colour, the ambient above and below (xyz each, w unused)
   float rt_sun_dir[3] = {0, 0, 1};
   void RtIndirect(RenderCommandList* list) {
     ResolvedTexture* sc = LatestResolved(0x06AA0000, false, 1280, 720);
@@ -3931,6 +3937,7 @@ struct Backend::Impl {
     in.width = Sz(1280, sc->scale), in.height = Sz(720, sc->scale);
     in.depth_width = rt_scene_w, in.depth_height = rt_scene_h;
     std::memcpy(in.sun_dir, rt_sun_dir, sizeof(in.sun_dir));
+    std::memcpy(in.lighting, rt_light_consts, sizeof(in.lighting));
     std::memcpy(in.view_proj, taa.vp, sizeof(in.view_proj));
     std::memcpy(in.prev_view_proj, taa.previous_vp, sizeof(in.prev_view_proj));
     in.history = taa.previous;
@@ -3943,6 +3950,7 @@ struct Backend::Impl {
     bound_fb = nullptr;
   }
   void RtAmbientOcclusion(RenderCommandList* list, RenderTarget* target) {
+    rt_ao_frame = frame;
     RenderTarget* depth = Target(0, rt_ao_float24, true, 1280, 0, 720);
     if (!depth || !depth->texture || depth->msaa) return;
     raytrace::AoInputs in;
@@ -3954,6 +3962,8 @@ struct Backend::Impl {
     std::memcpy(in.prev_view_proj, taa.previous_vp, sizeof(in.prev_view_proj));
     in.history = taa.previous;
     in.frame = frame;
+    if (rt_shadow_frame != frame)  // (no sun pass: rain) the indirect pass's depth is this one
+      rt_scene_w = in.depth_width, rt_scene_h = in.depth_height, rt_depth_float24 = rt_ao_float24;
     FlushClears(list, target);
     Transition(list, target->texture.get(), RenderTextureLayout::COLOR_WRITE);
     Transition(list, depth->texture.get(), RenderTextureLayout::DEPTH_READ);
@@ -6836,6 +6846,19 @@ struct Backend::Impl {
       dump("vs", d.vs_consts, d.vs_use);
       dump("ps", d.ps_consts, d.ps_use);
     }
+    // GTAV_SUN_LOG=1 (diagnostic): the sun lighting pass's constants, every 300 frames.
+    static const bool sun_log = std::getenv("GTAV_SUN_LOG") != nullptr;
+    if (sun_log && d.ps_hash == 0x2BEC04ECC14C6938ull && d.ps_consts && frame % 300 == 0 && d.ps_use) {
+      std::string line;
+      const uint8_t* c = f.At(d.ps_consts);
+      for (const auto& run : d.ps_use->runs)
+        for (uint32_t reg = run.first; reg < uint32_t(run.first + run.count) && reg < 256; reg++) {
+          float v[4];
+          for (int k = 0; k < 4; k++) v[k] = std::bit_cast<float>(be32(c + reg * 16 + 4 * k));
+          line += fmt::format(" c{}=({:.4g},{:.4g},{:.4g},{:.4g})", reg, v[0], v[1], v[2], v[3]);
+        }
+      REXLOG_INFO("[sunlog]{}", line);
+    }
     // The sun's direction (towards it) from the deferred sun lighting (ps 2BEC04EC: -c224).
     if (rt_on && d.ps_hash == 0x2BEC04ECC14C6938ull && d.ps_consts) {
       const uint8_t* pc = f.At(d.ps_consts);
@@ -6844,6 +6867,12 @@ struct Backend::Impl {
         rt_sun[k] = -std::bit_cast<float>(v);
       }
       rt_sun_valid = std::isfinite(rt_sun[0]) && (rt_sun[0] != 0 || rt_sun[1] != 0 || rt_sun[2] != 0);
+      // its colour (c226) and the natural ambient above and below (c37, c38): what a ray's hit is lit by
+      for (int k = 0; k < 3; k++) {
+        rt_light_consts[k] = std::bit_cast<float>(be32(pc + 226 * 16 + 4 * k));
+        rt_light_consts[4 + k] = std::bit_cast<float>(be32(pc + 37 * 16 + 4 * k));
+        rt_light_consts[8 + k] = std::bit_cast<float>(be32(pc + 38 * 16 + 4 * k));
+      }
     }
     // GTA V's deferred sun shadow pass (ps 5416149F, the cascades' factor multiplied into the
     // G-buffer target the sun lighting reads): ray-traced visibility in its place.
@@ -8964,6 +8993,19 @@ struct Backend::Impl {
       auto c = regs::Color(r, int(source));
       src = Target(c.base, uint32_t(c.format), false, surface.pitch, surface.msaa, dh);
       FlushClears(list, src);
+      // The G-buffer's specular (its third target, EDRAM 600; resolved per tile): kept for the
+      // ray-traced reflections before later passes reuse the memory.
+      if (rt_on && c.base == 0x600 && surface.pitch == 1280 && !src->msaa && src->texture && rt_ao_frame != frame) {
+        InvalidateDrawState();
+        bound_fb = nullptr;
+        const float sc = src->scale;
+        const uint32_t x1 = rc.has_rect ? rc.source_rect[0] : 0, y1 = rc.has_rect ? rc.source_rect[1] : 0;
+        const uint32_t x2 = rc.has_rect ? rc.source_rect[2] : 1280, y2 = rc.has_rect ? rc.source_rect[3] : dh;
+        const uint32_t rect[4] = {Sz(x1, sc), Sz(y1, sc), Sz(x2, sc) - Sz(x1, sc), Sz(y2, sc) - Sz(y1, sc)};
+        const uint32_t at[2] = {Sz(rc.has_point ? rc.dest_point[0] : x1, sc), Sz(rc.has_point ? rc.dest_point[1] : y1, sc)};
+        raytrace::KeepSpecular(list, src->texture.get(), frame, rect, at);
+        InvalidateDrawState();
+      }
       static const bool taa_skip = [] { const char* e = std::getenv("GTAV_TAA_DEBUG"); return e && std::atoi(e) == 5; }();
       if (taa.active && current_command == taa.resolve_command && !taa_skip)
         src = RunTemporalAA(list, r, src, c.base, uint32_t(c.format), surface.pitch, dh);
