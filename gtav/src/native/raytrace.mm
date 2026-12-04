@@ -38,6 +38,9 @@ REXCVAR_DEFINE_BOOL(gtav_rt_light_shadows, false, "GTAV",
 REXCVAR_DEFINE_INT32(gtav_rt_light_rays, 8, "GTAV", "Ray-traced local light shadows: rays per pixel (1-32)");
 REXCVAR_DEFINE_INT32(gtav_rt_max_lights, 8, "GTAV",
                      "Ray-traced local light shadows: at most this many lights a frame get them (first come)");
+REXCVAR_DEFINE_BOOL(gtav_rt_headlight_shadows, true, "GTAV",
+                    "Ray-traced shadows from vehicles' headlights (up to 4 vehicles), also with the other local "
+                    "lights' off");
 REXCVAR_DEFINE_DOUBLE(gtav_rt_light_min_strength, 2.0, "GTAV",
                       "Ray-traced local light shadows: the faintest light (colour brightness x intensity) shadowed");
 REXCVAR_DEFINE_DOUBLE(gtav_rt_light_area_budget, 1.0, "GTAV",
@@ -2453,7 +2456,9 @@ bool Indirect(plume::RenderCommandList* list, const IndirectInputs& in) {
 }
 
 bool ShadowLight(plume::RenderCommandList* list, const LightInputs& in) {
-  if (!Available() || !REXCVAR_GET(gtav_rt_light_shadows) || !in.target || !in.depth || !in.width || !in.height)
+  // (local lights: every light with gtav_rt_light_shadows, else vehicles' headlights alone)
+  if (!Available() || !(REXCVAR_GET(gtav_rt_light_shadows) || (REXCVAR_GET(gtav_rt_headlight_shadows) && in.dual)) ||
+      !in.target || !in.depth || !in.width || !in.height)
     return false;
   std::lock_guard lock(g.mutex);
   g.lights_total++;
@@ -2495,6 +2500,7 @@ bool ShadowLight(plume::RenderCommandList* list, const LightInputs& in) {
   // (vehicles' headlights first: always shadowed, a few pairs a frame, outside the budget below)
   const bool priority = in.dual && g.headlights_frame < 4;
   if (priority) g.headlights_frame++;
+  if (!priority && !REXCVAR_GET(gtav_rt_light_shadows)) return g.light_skips[0]++, false;  // (headlights alone: 4)
   if (!priority) g.light_coverage.push_back(coverage);
   if (!priority && coverage < g.light_threshold) return g.light_skips[4]++, false;
   if (!priority && g.lights_frame >= max_lights) return g.light_skips[0]++, false;
