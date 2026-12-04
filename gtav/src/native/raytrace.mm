@@ -19,7 +19,7 @@
 #include <unordered_set>
 #include <vector>
 
-REXCVAR_DEFINE_BOOL(gtav_rt_shadows, true, "GTAV",
+REXCVAR_DEFINE_BOOL(gtav_rt_shadows, false, "GTAV",
                     "Ray-traced sun shadows (Metal, devices with hardware ray tracing): soft shadows that sharpen "
                     "towards the contact, from the world's geometry in place of the shadow cascades. Live");
 REXCVAR_DEFINE_INT32(gtav_rt_shadow_rays, 6, "GTAV", "Ray-traced sun shadows: rays per pixel and frame (1-16)");
