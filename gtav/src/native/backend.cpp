@@ -87,6 +87,14 @@
 REXCVAR_DECLARE(std::string, gtav_native_spirv_dir);
 REXCVAR_DECLARE(bool, gtav_native_compile);
 REXCVAR_DECLARE(bool, gtav_native_flicker_catch);
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+#define GTAV_BIG_RETICLE_DEFAULT true
+#else
+#define GTAV_BIG_RETICLE_DEFAULT false
+#endif
+REXCVAR_DEFINE_BOOL(gtav_big_reticle, GTAV_BIG_RETICLE_DEFAULT, "GTAV",
+                    "Bigger, whiter weapon crosshair (phones): the Simple dot twice the size, the Complex crosshair's "
+                    "lines thicker, both white and opaque. Live");
 REXCVAR_DEFINE_BOOL(gtav_native_strict_dxt1_resolve, true, "GTAV",
                     "Reject incompatible resolved textures for DXT1 fetches");
 REXCVAR_DEFINE_BOOL(gtav_native_bc1_resolve, true, "GTAV",
@@ -521,6 +529,36 @@ constexpr uint32_t kDummyStream = 15;  // vertex slot feeding zeros to inputs a 
 uint32_t be32(const uint8_t* p) { return uint32_t(p[0]) << 24 | p[1] << 16 | p[2] << 8 | p[3]; }
 
 uint64_t Hash(const void* data, size_t size, uint64_t seed = 0) { return XXH3_64bits_withSeed(data, size, seed); }
+
+// A Scaleform draw's shape on the 1280x720 screen, if it is a piece of the weapon crosshair: within
+// 32 px of the centre. Scaleform's vertices are inline, in twips (short or float pairs), placed by
+// the movie's 2x3 matrix in vertex constants c216-c217.
+bool ReticleBox(const FramePacket& f, const DrawCommand& d, float box[4]) {
+  if (d.vs_hash != 0x60C2AACF9D72465Dull && d.vs_hash != 0xC19A664D2429BFEFull) return false;
+  if (!d.is_inline || !d.element_count || d.elements[0].offset) return false;
+  const uint32_t type = d.elements[0].type, stride = d.streams[0].stride;
+  if ((type != 0x2C2359 && type != 0x2C23A5) || stride < 8 || d.inline_size / stride == 0 || d.inline_size / stride > 512)
+    return false;
+  const uint8_t *g = f.At(d.inline_vertices), *c = f.At(d.vs_consts);
+  auto m = [&](int r, int k) { return std::bit_cast<float>(be32(c + r * 16 + 4 * k)); };
+  const float a = m(216, 0), b = m(216, 1), tx = m(216, 3), cc = m(217, 0), dd = m(217, 1), ty = m(217, 3);
+  float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+  for (uint32_t v = 0, n = d.inline_size / stride; v < n; v++, g += stride) {
+    float x, y;
+    if (type == 0x2C2359) {
+      x = float(int16_t(g[0] << 8 | g[1]));
+      y = float(int16_t(g[2] << 8 | g[3]));
+    } else {
+      x = std::bit_cast<float>(be32(g));
+      y = std::bit_cast<float>(be32(g + 4));
+    }
+    const float sx = (a * x + b * y + tx) * 0.05f, sy = (cc * x + dd * y + ty) * 0.05f;
+    x0 = std::min(x0, sx), y0 = std::min(y0, sy), x1 = std::max(x1, sx), y1 = std::max(y1, sy);
+  }
+  if (!(x0 >= 608.0f && x1 <= 672.0f && y0 >= 328.0f && y1 <= 392.0f)) return false;
+  box[0] = x0, box[1] = y0, box[2] = x1, box[3] = y1;
+  return true;
+}
 
 // Byte-swaps `words` units of W bytes per vertex (guest stream -> host stream).
 template <uint32_t W, uint32_t Words>
@@ -6615,6 +6653,7 @@ struct Backend::Impl {
     bool has_depth = false;
     bool indirect = false;  // the vertex shader fetches by a computed index (indirect_fetch_shaders)
     bool rect_cpu = false;
+    bool reticle = false;  // a piece of the weapon crosshair (--gtav_big_reticle)
     // rect_cpu: the site's draws of one frame read the same guest vertices (not inline, not a
     // snapshot, not indexed), so the first one's expansion serves the others. GTA's tiled lighting
     // draws the same 3,600 rects with 8 shader pairs every frame.
@@ -7786,6 +7825,25 @@ struct Backend::Impl {
     uint32_t w = count ? color[0]->width : depth->width, h = count ? color[0]->height : depth->height;
     RenderRect scissor(0, 0, int32_t(w), int32_t(h));
     if (REXCVAR_GET(gtav_native_scissor)) scissor = GuestScissor(r, w, h);
+    // Bigger crosshair (--gtav_big_reticle): the weapon reticle is a Scaleform movie over the whole
+    // screen, its parts the draws whose shapes lie within 32 px of the centre. Each is drawn bigger
+    // about its own middle: the Simple dot 2x, the Complex crosshair's bars and brackets thicker (in
+    // place, gaps kept), its rings a little bigger; DrawBack makes them white and opaque.
+    rec.reticle = false;
+    if (REXCVAR_GET(gtav_big_reticle) && vp.x == 0.0f && vp.y == 0.0f && vp.width >= float(w) - 1 && vp.height >= float(h) - 2) {
+      float box[4];
+      if (ReticleBox(f, d, box)) {
+        const float bw = box[2] - box[0], bh = box[3] - box[1];
+        float kx = 1.3f, ky = 1.3f;  // rings: a little bigger
+        if (bw <= 8.0f && bh <= 8.0f) kx = ky = 2.0f;  // the dot
+        else if (bh > bw * 1.5f) kx = 1.8f, ky = 1.0f;  // upright bars and brackets: wider, not longer
+        else if (bw > bh * 1.5f) kx = 1.0f, ky = 1.8f;
+        const float px = vp.width / 1280.0f, cx = (box[0] + box[2]) * 0.5f * px, cy = (box[1] + box[3]) * 0.5f * px;
+        vp = RenderViewport(cx + (vp.x - cx) * kx, cy + (vp.y - cy) * ky, vp.width * kx, vp.height * ky, vp.minDepth,
+                            vp.maxDepth);
+        rec.reticle = true;
+      }
+    }
     // Widescreen: the minimap's Scaleform frame keeps a 16:9 stage, so at another aspect ratio it is
     // 16:9 / aspect times as wide as at 16:9, from its left; the radar map composite (ps BDD15BDA)
     // is not (it spilled past the frame on a wider screen, left a gap on a 16:10 one). The map is
@@ -8203,8 +8261,18 @@ struct Backend::Impl {
     const DrawCommand& d = *rec.d;
     // Constants: VS/PS float constants (byte-swapped), then the shared block: the record's slots
     // and register words, zeros, the indirect fetch records.
+    if (rec.reticle) rc.last_ps.valid = false;
     UploadAllocation vsc = ConstantUpload(rc, f.At(d.vs_consts), d.vs_consts, d.vs_use, rc.last_vs),
                      psc = ConstantUpload(rc, f.At(d.ps_consts), d.ps_consts, d.ps_use, rc.last_ps);
+    // The crosshair white and opaque: Scaleform's colour transform (c223 added, c224 multiplied) without
+    // its grey offset (-30/255) and fade. A copy of its own, so the next draw uploads afresh.
+    if (rec.reticle && (d.ps_hash == 0xDC3BCCEBDEE92C6Full || d.ps_hash == 0xD1A3920B7F80DF06ull)) {
+      float* add = reinterpret_cast<float*>(psc.cpu + 223 * 16);
+      float* mul = reinterpret_cast<float*>(psc.cpu + 224 * 16);
+      for (int k = 0; k < 3; k++) add[k] = std::max(add[k], 0.0f);
+      mul[3] = std::max(mul[3], 1.0f);
+      rc.last_ps.valid = false;
+    }
     // Runs of draws share a slot block (the same fetch constants: DrawFront hands out one block for
     // them) and the register words: then the shared block is the last draw's, without building it.
     const bool const_reuse = REXCVAR_GET(gtav_native_const_reuse);

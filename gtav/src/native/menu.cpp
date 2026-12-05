@@ -65,6 +65,7 @@ constexpr const char* kSettings[] = {
     "gtav_native_tv_look",
     "gtav_widescreen",
     "gtav_native_upscaler",
+    "gtav_big_reticle",
     "gtav_native_hdr",
     "gtav_native_hdr_peak",
     "gtav_vehicle_30fps",
@@ -390,6 +391,9 @@ void Build(uint32_t fps, double frame_ms) {
           "laid out for it. Off: the Xbox's 16:9 picture as it was. Takes effect the next time the game starts.");
     if (GetBool("gtav_widescreen") != widescreen_started)
       ImGui::TextColored(ImVec4(1, 0.8f, 0.3f, 1), "Restart the game to apply.");
+    check("Bigger crosshair", "gtav_big_reticle",
+          "The weapon crosshair easier to see on a small screen: the Simple dot twice the size, the\n"
+          "Complex crosshair's lines thicker, both pure white and fully opaque.");
     check("Xbox 360 TV look", "gtav_native_tv_look",
           "The picture as the Xbox 360 showed it on a TV, which GTA V was made for: deep blacks and\n"
           "shadows, richer colour, a touch warmer. Off: the game's raw output, which looks washed out\n"
