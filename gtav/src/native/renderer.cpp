@@ -140,7 +140,12 @@ REXCVAR_DEFINE_BOOL(gtav_native_ambient_bars, true, "GTAV",
                     "(false: black bars)");
 REXCVAR_DEFINE_INT32(gtav_native_ambient_brightness, 45, "GTAV",
                      "Phones: brightness of the --gtav_native_ambient_bars fill, in percent of the frame's");
-REXCVAR_DEFINE_INT32(gtav_native_upscaler, 1, "GTAV",
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+#define GTAV_UPSCALER_DEFAULT 2  // GSR 1: sharp at about bilinear's cost (cooler than MetalFX Spatial)
+#else
+#define GTAV_UPSCALER_DEFAULT 1
+#endif
+REXCVAR_DEFINE_INT32(gtav_native_upscaler, GTAV_UPSCALER_DEFAULT, "GTAV",
                      "The upscale of the finished frame to the size it is shown at: 0 bilinear, 1 MetalFX Spatial "
                      "(Apple), 2 Snapdragon Game Super Resolution 1 (GSR 1, Qualcomm). Live");
 REXCVAR_DEFINE_BOOL(gtav_native_metalfx, true, "GTAV",

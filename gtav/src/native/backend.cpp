@@ -240,12 +240,20 @@ REXCVAR_DEFINE_BOOL(gtav_native_rect_share, true, "GTAV",
 REXCVAR_DEFINE_STRING(gtav_native_skip_vs, "", "GTAV", "Diagnostic: drop draws with these vertex shader hashes");
 REXCVAR_DEFINE_BOOL(gtav_native_slot_targets, false, "GTAV",
                     "Native renderer: separate render targets per frame in flight (frames overlap on the GPU)");
-REXCVAR_DEFINE_INT32(gtav_native_metalfx_aa, 0, "GTAV",
+// Phones: Snapdragon GSR 2 at full size (smooth edges for ~0.3 ms, near the cost of none: cool).
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+#define GTAV_METALFX_AA_DEFAULT 10
+#else
+#define GTAV_METALFX_AA_DEFAULT 0
+#endif
+REXCVAR_DEFINE_INT32(gtav_native_metalfx_aa, GTAV_METALFX_AA_DEFAULT, "GTAV",
                      "Metal: MetalFX temporal anti-aliasing of the 3D scene, rendered at a share of the Xbox 360's "
                      "1280x720 and upscaled before the game's post-processing: 0 off, 1 native (100%), "
                      "2 quality (80%), 3 balanced (60%), 4 performance (50%); 5-7: those sizes with the spatial "
                      "scaler instead (anti-aliased by CMAA2 first, gtav_native_cmaa2); 8: CMAA2 alone at 100% "
-                     "(the screen's MetalFX upscale of the finished frame still applies)");
+                     "(the screen's MetalFX upscale of the finished frame still applies); 9: the Xbox's 720p "
+                     "upscaled to the render scale; 10-11: as 1 and 9 with Snapdragon GSR 2 (cheaper); 12-14: GSR 2 "
+                     "at 2-4's sizes; 15: the spatial scaler from the Xbox's 720p");
 REXCVAR_DEFINE_BOOL(gtav_native_tv_look, true, "GTAV",
                     "Xbox 360 TV look: the picture as the Xbox showed it on a TV (deeper blacks and shadows, "
                     "richer colour, a little warmer); off: the game's output values as they are");
@@ -2945,6 +2953,17 @@ struct Backend::Impl {
     // This frame's run, for frame generation: history reset, and the camera's projection.
     bool ran = false, reset = false;
     bool spatial = false;
+    // Presets 10-14: Snapdragon GSR 2 (native_gsr2.hlsl) in place of MetalFX's temporal scaler.
+    bool gsr2 = false;
+    std::unique_ptr<RenderPipelineLayout> gsr_layout;
+    std::unique_ptr<RenderShader> gsr_convert_ps, gsr_upscale_ps;
+    std::unique_ptr<RenderPipeline> gsr_convert, gsr_upscale;
+    RenderFormat gsr_format = RenderFormat::UNKNOWN;
+    std::unique_ptr<RenderTexture> gsr_mda, gsr_history[2];
+    std::unique_ptr<RenderFramebuffer> gsr_mda_fb, gsr_history_fb[2];
+    uint32_t gsr_mda_descriptor = 0, gsr_history_descriptor[2] = {};
+    uint32_t gsr_current = 0, gsr_still_frames = 0;
+    uint32_t gsr_w = 0, gsr_h = 0, gsr_ow = 0, gsr_oh = 0;
     // gViewInverse (c12-c15) of the same draw: the camera's right, up, back and position rows
     // (captures and the track log).
     float view_inverse[16] = {};
@@ -3126,6 +3145,117 @@ struct Backend::Impl {
     return c.color.get();
   }
 
+  // Snapdragon GSR 2 (presets 10-14), the lean temporal mode for phones: no motion pass and no
+  // object capture. Its convert pass works out camera motion from the depth (and the
+  // depth-discontinuity clip), its upscale pass (5-tap Lanczos, history reprojected, clamped and
+  // blended) writes the history ping-pong. Returns this frame's result, for the caller to copy.
+  RenderTexture* RunGsr2(RenderCommandList* list, RenderTarget* scene, RenderTarget* depth, uint32_t w, uint32_t h,
+                         uint32_t ow, uint32_t oh, float jitter_x, float jitter_y, bool reset, const float reproject[16]) {
+    if (!taa.gsr_layout) {
+      RenderDescriptorSetBuilder set;
+      RenderPipelineLayoutBuilder lb;
+      lb.begin(false, true);
+      set.begin();
+      set.addTexture(0, kTextureDescriptors);
+      set.end(true, kTextureDescriptors);
+      lb.addDescriptorSet(set);
+      lb.addDescriptorSet(set);
+      lb.addDescriptorSet(set);
+      set.begin();
+      set.addSampler(0, kSamplerDescriptors);
+      set.end(true, kSamplerDescriptors);
+      lb.addDescriptorSet(set);
+      lb.addPushConstant(0, 4, 128, RenderShaderStageFlag::VERTEX | RenderShaderStageFlag::PIXEL);
+      lb.end();
+      taa.gsr_layout = lb.create(device);
+      taa.gsr_convert_ps = CreateShader(device, g_native_gsr2_convert_ps, sizeof(g_native_gsr2_convert_ps), "PSGsr2Convert");
+      taa.gsr_upscale_ps = CreateShader(device, g_native_gsr2_upscale_ps, sizeof(g_native_gsr2_upscale_ps), "PSGsr2Upscale");
+    }
+    if (!taa.gsr_layout || !taa.gsr_convert_ps || !taa.gsr_upscale_ps || !blit_vs) return nullptr;
+    const RenderFormat out_format = scene->format;
+    auto pipeline = [&](RenderShader* ps, RenderFormat format) {
+      RenderGraphicsPipelineDesc desc;
+      desc.pipelineLayout = taa.gsr_layout.get();
+      desc.vertexShader = blit_vs.get();
+      desc.pixelShader = ps;
+      desc.renderTargetCount = 1;
+      desc.renderTargetFormat[0] = format;
+      desc.renderTargetBlend[0] = RenderBlendDesc::Copy();
+      return device->createGraphicsPipeline(desc);
+    };
+    if (!taa.gsr_convert) taa.gsr_convert = pipeline(taa.gsr_convert_ps.get(), RenderFormat::R16G16B16A16_FLOAT);
+    if (!taa.gsr_upscale || taa.gsr_format != out_format) {
+      taa.gsr_upscale = pipeline(taa.gsr_upscale_ps.get(), out_format);
+      taa.gsr_format = out_format;
+      taa.gsr_history[0].reset();
+    }
+    if (!taa.gsr_convert || !taa.gsr_upscale) return nullptr;
+    auto target = [&](std::unique_ptr<RenderTexture>& tex, std::unique_ptr<RenderFramebuffer>& fb, uint32_t& descriptor,
+                      uint32_t tw, uint32_t th, RenderFormat format) {
+      fb.reset();
+      tex = device->createTexture(RenderTextureDesc::ColorTarget(tw, th, format));
+      if (!tex) return false;
+      if (!descriptor) descriptor = AllocDescriptor();
+      texture_set->setTexture(descriptor, tex.get(), RenderTextureLayout::SHADER_READ);
+      const RenderTexture* t = tex.get();
+      fb = device->createFramebuffer(RenderFramebufferDesc(&t, 1, nullptr));
+      return fb != nullptr;
+    };
+    if (!taa.gsr_mda || taa.gsr_w != w || taa.gsr_h != h) {
+      if (!target(taa.gsr_mda, taa.gsr_mda_fb, taa.gsr_mda_descriptor, w, h, RenderFormat::R16G16B16A16_FLOAT)) return nullptr;
+      taa.gsr_w = w, taa.gsr_h = h;
+    }
+    if (!taa.gsr_history[0] || taa.gsr_ow != ow || taa.gsr_oh != oh) {
+      for (int i = 0; i < 2; i++)
+        if (!target(taa.gsr_history[i], taa.gsr_history_fb[i], taa.gsr_history_descriptor[i], ow, oh, out_format)) return nullptr;
+      taa.gsr_ow = ow, taa.gsr_oh = oh;
+      reset = true;
+    }
+    // A still camera: the history may be kept more (Qualcomm's sample: 0.3 after 5 still frames).
+    float moved = 0.0f;
+    for (int i = 0; i < 16; i++) moved += std::fabs(reproject[i] - (i % 5 == 0 ? 1.0f : 0.0f));
+    taa.gsr_still_frames = reset || moved > 1e-4f ? 0 : taa.gsr_still_frames + 1;
+    struct Push {  // Gsr2Push (HLSL packing: no member across a 16-byte boundary)
+      float reproject[16];
+      float render[2], output[2], jitter[2], scale_ratio[2];
+      float fov, min_lerp, reset;
+      uint32_t depth, mda, history, color, sampler;
+    } push{{}, {float(w), float(h)}, {float(ow), float(oh)}, {jitter_x, jitter_y},
+           {float(ow) / float(w), std::min(20.0f, std::pow(float(ow) * float(oh) / (float(w) * float(h)), 3.0f))},
+           std::tan(taa.fov * 0.5f * 3.14159265f / 180.0f) * float(w) / float(h), taa.gsr_still_frames > 5 ? 0.3f : 0.0f,
+           reset ? 1.0f : 0.0f, depth->descriptor, taa.gsr_mda_descriptor, taa.gsr_history_descriptor[taa.gsr_current ^ 1],
+           scene->descriptor, blit_sampler};
+    std::memcpy(push.reproject, reproject, sizeof(push.reproject));
+    static_assert(offsetof(Push, render) == 64 && offsetof(Push, fov) == 96 && offsetof(Push, depth) == 108 &&
+                  sizeof(Push) == 128);
+    auto draw = [&](RenderFramebuffer* fb, RenderPipeline* p, uint32_t vw, uint32_t vh) {
+      list->setFramebuffer(fb);
+      bound_fb = nullptr;
+      list->setViewports(RenderViewport(0, 0, float(vw), float(vh)));
+      list->setScissors(RenderRect(0, 0, int32_t(vw), int32_t(vh)));
+      list->setGraphicsPipelineLayout(taa.gsr_layout.get());
+      list->setPipeline(p);
+      list->setGraphicsDescriptorSet(texture_set.get(), 0);
+      list->setGraphicsDescriptorSet(texture_set.get(), 1);
+      list->setGraphicsDescriptorSet(texture_set.get(), 2);
+      list->setGraphicsDescriptorSet(sampler_set.get(), 3);
+      list->setGraphicsPushConstants(0, &push, 0, sizeof(push));
+      list->drawInstanced(3, 1, 0, 0);
+    };
+    RenderTexture* hist = taa.gsr_history[taa.gsr_current].get();
+    Transition(list, scene->texture.get(), RenderTextureLayout::SHADER_READ);
+    Transition(list, depth->texture.get(), RenderTextureLayout::SHADER_READ);
+    Transition(list, taa.gsr_mda.get(), RenderTextureLayout::COLOR_WRITE);
+    draw(taa.gsr_mda_fb.get(), taa.gsr_convert.get(), w, h);
+    Transition(list, taa.gsr_mda.get(), RenderTextureLayout::SHADER_READ);
+    Transition(list, taa.gsr_history[taa.gsr_current ^ 1].get(), RenderTextureLayout::SHADER_READ);
+    Transition(list, hist, RenderTextureLayout::COLOR_WRITE);
+    draw(taa.gsr_history_fb[taa.gsr_current].get(), taa.gsr_upscale.get(), ow, oh);
+    taa.gsr_current ^= 1;
+    InvalidateDrawState();
+    return hist;
+  }
+
   // At the scene's last HDR resolve: camera motion and depth, MetalFX, the result back into `scene`.
   // Returns the target the resolve continues from: `scene`, or with upscaling the post phase's
   // target of the same surface, which then holds the full-size result.
@@ -3136,7 +3266,7 @@ struct Backend::Impl {
     if (!scene || !scene->texture || scene->msaa || !depth || !depth->descriptor) return scene;
     const uint32_t w = uint32_t(1280 * scene->scale + 0.5f), h = uint32_t(720 * scene->scale + 0.5f);
     const uint32_t ow = uint32_t(1280 * rs + 0.5f), oh = uint32_t(720 * rs + 0.5f);
-    if (!taa.pipeline) {
+    if (!taa.pipeline && !taa.gsr2) {
       RenderDescriptorSetBuilder set;
       RenderPipelineLayoutBuilder lb;
       lb.begin(false, true);
@@ -3166,17 +3296,21 @@ struct Backend::Impl {
         return scene;
       }
     }
-    if (taa.width != w || taa.height != h || taa.output_width != ow || taa.output_format != scene->format) {
+    if (taa.width != w || taa.height != h || taa.output_width != ow || taa.output_format != scene->format ||
+        !taa.motion != taa.gsr2) {
       taa.framebuffer.reset();
-      taa.motion = device->createTexture(RenderTextureDesc::ColorTarget(w, h, RenderFormat::R16G16_FLOAT));
-      if (!taa.motion_descriptor) taa.motion_descriptor = AllocDescriptor();
-      texture_set->setTexture(taa.motion_descriptor, taa.motion.get(), RenderTextureLayout::SHADER_READ);
-      taa.depth = device->createTexture(RenderTextureDesc::DepthTarget(w, h, RenderFormat::D32_FLOAT));
+      taa.motion.reset(), taa.depth.reset();
+      if (!taa.gsr2) {  // (GSR 2 has no motion pass and its own history)
+        taa.motion = device->createTexture(RenderTextureDesc::ColorTarget(w, h, RenderFormat::R16G16_FLOAT));
+        if (!taa.motion_descriptor) taa.motion_descriptor = AllocDescriptor();
+        texture_set->setTexture(taa.motion_descriptor, taa.motion.get(), RenderTextureLayout::SHADER_READ);
+        taa.depth = device->createTexture(RenderTextureDesc::DepthTarget(w, h, RenderFormat::D32_FLOAT));
+        const RenderTexture* motion = taa.motion.get();
+        taa.framebuffer = device->createFramebuffer(RenderFramebufferDesc(&motion, 1, taa.depth.get()));
+      }
       RenderTextureDesc out = RenderTextureDesc::ColorTarget(ow, oh, scene->format);
       out.flags |= RenderTextureFlag::UNORDERED_ACCESS;
       taa.output = device->createTexture(out);
-      const RenderTexture* motion = taa.motion.get();
-      taa.framebuffer = device->createFramebuffer(RenderFramebufferDesc(&motion, 1, taa.depth.get()));
       taa.width = w, taa.height = h, taa.output_width = ow, taa.output_format = scene->format;
       taa.previous = false;
     }
@@ -3196,7 +3330,16 @@ struct Backend::Impl {
     // GTAV_TAA_DEBUG (bring-up): 1 history reset every frame, 2 no MetalFX (output = the scene),
     // 3 auto exposure off, 6 stencil values in the motion target's dump.
     static const int taa_debug = [] { const char* e = std::getenv("GTAV_TAA_DEBUG"); return e ? std::atoi(e) : 0; }();
-    if (taa.spatial) {
+    RenderTexture* result = taa.output.get();  // copied into the scene below
+    if (taa.gsr2) {
+      result = RunGsr2(list, scene, depth, w, h, ow, oh, taa.jitter[0] * scene->scale, taa.jitter[1] * scene->scale, reset,
+                       reproject);
+      if (!result) {
+        taa.failed = true;
+        REXLOG_WARN("[metal] Snapdragon GSR 2 could not be set up; off");
+        return scene;
+      }
+    } else if (taa.spatial) {
       RenderTexture* src = scene->texture.get();
       if (REXCVAR_GET(gtav_native_cmaa2))
         if (RenderTexture* aa = RunCmaa2(list, scene, w, h)) src = aa;
@@ -3284,19 +3427,21 @@ struct Backend::Impl {
       if (!out || !out->texture) return scene;
       FlushClears(list, out);  // its creation clear runs now, not over the copy below
     }
-    Transition(list, taa.output.get(), RenderTextureLayout::COPY_SOURCE);
+    Transition(list, result, RenderTextureLayout::COPY_SOURCE);
     Transition(list, out->texture.get(), RenderTextureLayout::COPY_DEST);
     RenderBox box(0, 0, int32_t(ow), int32_t(oh));
     list->copyTextureRegion(RenderTextureCopyLocation::Subresource(out->texture.get()),
-                            RenderTextureCopyLocation::Subresource(taa.output.get()), 0, 0, 0, &box);
+                            RenderTextureCopyLocation::Subresource(result), 0, 0, 0, &box);
     Transition(list, out->texture.get(), RenderTextureLayout::SHADER_READ);
+    if (result != taa.output.get()) Transition(list, result, RenderTextureLayout::SHADER_READ);
     InvalidateDrawState();
     if (dumping) DumpTarget(list, out, 0x77);  // the anti-aliased scene as the resolve reads it
     if (taa.logged++ == 0)
-      REXLOG_INFO("[metal] MetalFX {} {}x{} -> {}x{} (camera {}, depth descriptor {})",
-                  taa.spatial ? "spatial upscaling of the scene" : "anti-aliasing", w, h, ow, oh,
+      REXLOG_INFO("[metal] {} {}x{} -> {}x{} (camera {}, depth descriptor {})",
+                  taa.spatial ? "MetalFX spatial upscaling of the scene" : taa.gsr2 ? "Snapdragon GSR 2" : "MetalFX anti-aliasing",
+                  w, h, ow, oh,
                   taa.camera ? "found" : "missing", depth->descriptor);
-    taa.ran = !taa.spatial;  // (frame generation needs the motion pass)
+    taa.ran = !taa.spatial && !taa.gsr2;  // (frame generation needs the motion pass)
     return out;
   }
 
@@ -7206,7 +7351,7 @@ struct Backend::Impl {
     const bool scene_draw = !taa.camera || taa.active ? SceneDraw(r, dc, depth) : false;
     if (scene_draw && !taa.camera) CaptureCamera(f, d);  // (also without anti-aliasing: captures, track log)
     else if (scene_draw && cam_votes_n < kCamVotes) VoteCamera(f, d);
-    if (scene_draw && taa.active && !taa.spatial && (dc & 1)) CaptureObject(f, d, regs::Read(r, regs::RB_STENCILREFMASK));
+    if (scene_draw && taa.active && !taa.spatial && !taa.gsr2 && (dc & 1)) CaptureObject(f, d, regs::Read(r, regs::RB_STENCILREFMASK));
     if (scene_draw && (dc & 4) && rt_survey) RtSurvey(f, d);  // (depth writes: the G-buffer and shadows' casters)
     // Ray-traced shadows: the world's opaque geometry, from the G-buffer and the shadow cascades
     // (which hold what casts a shadow into the view from outside it).
@@ -10006,15 +10151,20 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
   // 5-7: the spatial scaler instead (no jitter, no history), for comparison on phones.
   // 9: Xbox base, the scene at the Xbox's 1280x720 and MetalFX's temporal scaler up to the render
   // scale (1.5: 1920x1080), whatever it is.
-  static constexpr float kTaaScale[10] = {1.0f, 1.0f, 0.8f, 0.6f, 0.5f, 0.8f, 0.6f, 0.5f, 1.0f, 0.0f};
-  const int32_t taa_preset = std::clamp(REXCVAR_GET(gtav_native_metalfx_aa), 0, 9);
+  // 10-11: as 1 and 9 with Snapdragon GSR 2 instead of MetalFX's temporal scaler (cheaper: phones);
+  // 12-14: GSR 2 at 2-4's sizes. 15: the spatial scaler from the Xbox's 720p (as 9).
+  // (0 in kTaaScale: the Xbox's 720p.)
+  static constexpr float kTaaScale[16] = {1.0f, 1.0f, 0.8f, 0.6f, 0.5f, 0.8f, 0.6f, 0.5f,
+                                          1.0f, 0.0f, 1.0f, 0.0f, 0.8f, 0.6f, 0.5f, 0.0f};
+  const int32_t taa_preset = std::clamp(REXCVAR_GET(gtav_native_metalfx_aa), 0, 15);
   s.taa.active = g_metal && taa_preset > 0 && !s.taa.failed;
-  s.taa.spatial = taa_preset >= 5 && taa_preset <= 8;
+  s.taa.spatial = (taa_preset >= 5 && taa_preset <= 8) || taa_preset == 15;
+  s.taa.gsr2 = taa_preset >= 10 && taa_preset <= 14;
   // In sixteenths: every 16-pixel boundary of the Xbox's 1280x720 stays on a whole pixel (the
   // predicated-tiling split at row 384, the sun lighting's 16x16 tiles). At 0.6 the split fell at
   // 230.4 and a dark line ran across the screen there when looking down in the sun.
   s.taa.scene_scale = !s.taa.active   ? s.rs
-                      : taa_preset == 9 ? std::min(1.0f, s.rs)
+                      : kTaaScale[taa_preset] == 0.0f ? std::min(1.0f, s.rs)
                                         : std::max(1.0f, std::round(kTaaScale[taa_preset] * s.rs * 16.0f)) / 16.0f;
   s.taa.camera = false;
   s.cam_votes_n = 0;
