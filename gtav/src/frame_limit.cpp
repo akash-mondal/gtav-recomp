@@ -31,16 +31,22 @@
 
 REXCVAR_DEFINE_INT32(gtav_fps_limit, 0, "GTAV",
                      "Frame-rate limit: 30 = the game's own limiter, 0 = uncapped, other = that rate");
-REXCVAR_DEFINE_BOOL(gtav_vehicle_30fps, false, "GTAV",
+REXCVAR_DEFINE_BOOL(gtav_vehicle_30fps, true, "GTAV",
                     "In vehicles, run at the Xbox's 30 fps (the game's own limiter): the driving and flying "
                     "handling is tuned for it and too fast/twitchy above (issue #12). On foot the limit applies");
 REXCVAR_DEFINE_BOOL(gtav_timestep_nudge, false, "GTAV",
                     "Keep the frame timestep out of a narrow band around 1/60 s: there the vehicle handling "
                     "runs ~50% faster (#12). Off: the drive test showed the real 60 Hz pacing, not the timestep value, is the trigger");
-REXCVAR_DEFINE_INT32(gtav_vehicle_fps, 120, "GTAV",
+REXCVAR_DEFINE_INT32(gtav_vehicle_fps, 72, "GTAV",
                      "Frame rate in vehicles when gtav_vehicle_30fps is on: 30 = the game's own limiter (the Xbox). "
                      "Any rate the sleep limiter holds, away from ~60, drives like 30 (drive tests 11-21: 29-55 and "
-                     "65-120 fps match; ~60 is ~50% faster, unlimited ~8%): 120 keeps the speed on foot");
+                     "65-120 fps match; ~60 is ~50% faster, unlimited ~8%). 72: half a 144 Hz display, held on a base M5");
+REXCVAR_DEFINE_INT32(gtav_vehicle_fps_low, 48, "GTAV",
+                     "Vehicles: the steady rate used while the game cannot hold gtav_vehicle_fps (never the "
+                     "~60 fps band where the handling runs ~50% fast; 48 = a third of 144 Hz)");
+REXCVAR_DEFINE_INT32(gtav_fps_catchup, 1, "GTAV",
+                     "Frame-rate limit: frames the game may run early to get back on schedule after a long one "
+                     "(keeps the display's queued frame; 0: none)");
 REXCVAR_DEFINE_BOOL(gtav_audio_unsync, true, "GTAV",
                     "Above 30 fps: stop the audio update waiting for the next 16 ms audio frame "
                     "(otherwise the game cannot exceed 62.5 fps)");
@@ -128,6 +134,30 @@ void NudgeTimestep(uint8_t* base) {
   Store64(base, kTimerLastTicks, last + uint64_t(shift));
 }
 
+// Vehicles: gtav_vehicle_fps while the game holds it, else gtav_vehicle_fps_low. Each frame's work
+// (from the end of the previous frame's wait to this call) is measured: when most of the last
+// second's frames could not have made the higher rate, the lower one for at least 3 s; back up
+// when the work fits it with room to spare (a rate the game keeps missing sits near 60 fps, where
+// the handling runs fast, and paces unevenly).
+std::chrono::steady_clock::time_point g_work_start{};
+double g_work_ms[64] = {};
+uint32_t g_work_n = 0;
+bool g_vehicle_low = false;
+std::chrono::steady_clock::time_point g_low_since{};
+int32_t VehicleRate() {
+  const int32_t high = REXCVAR_GET(gtav_vehicle_fps), low = REXCVAR_GET(gtav_vehicle_fps_low);
+  if (high <= 0 || low <= 0 || low >= high) return high;
+  const uint32_t n = std::min<uint32_t>(g_work_n, 64);
+  if (n < 32) return g_vehicle_low ? low : high;
+  uint32_t over = 0, roomy = 0;
+  const double high_ms = 1000.0 / high;
+  for (uint32_t i = 0; i < n; i++) over += g_work_ms[i] > high_ms * 0.97, roomy += g_work_ms[i] < high_ms * 0.8;
+  const auto now = std::chrono::steady_clock::now();
+  if (!g_vehicle_low && over > n / 4) g_vehicle_low = true, g_low_since = now;
+  else if (g_vehicle_low && roomy > n * 9 / 10 && now - g_low_since > std::chrono::seconds(3)) g_vehicle_low = false;
+  return g_vehicle_low ? low : high;
+}
+
 // fwTimer::Update keeps eight clocks (GET_GAME_TIMER's among them), each {+0 time ms, +4 frame
 // count, +8 previous time, +12 step s, +16 step ms, +20 1/step}, and advances a clock's time by
 // -fctiwz(step * -1000.0f): the fraction of a millisecond is dropped every frame. At the 360's 30 fps
@@ -206,6 +236,14 @@ void CarryClocks(uint8_t* base, const ClockSnapshot& before) {
 REX_EXTERN(__imp__sub_827B5878);
 REX_HOOK_RAW(sub_827B5878) {
   gtav::linux_threads::Note(gtav::linux_threads::kMain);
+  {  // (the frame's work: since the end of the last frame's wait)
+    const auto now = std::chrono::steady_clock::now();
+    if (g_work_start.time_since_epoch().count())
+      g_work_ms[g_work_n++ % 64] = std::chrono::duration<double, std::milli>(now - g_work_start).count();
+  }
+  struct WorkMark {
+    ~WorkMark() { g_work_start = std::chrono::steady_clock::now(); }
+  } work_mark;
   ApplyPowerThrottling();
   int32_t limit = REXCVAR_GET(gtav_fps_limit);
   if (REXCVAR_GET(gtav_vehicle_30fps)) {
@@ -214,7 +252,7 @@ REX_HOOK_RAW(sub_827B5878) {
     switch (rex::input::mnk::GetGameplayContext()) {
       case C::kCar: case C::kBike: case C::kBicycle: case C::kBoat: case C::kAircraft: case C::kSub:
         // (never 56-64: at ~60 fps the handling runs ~50% fast; see gtav_vehicle_fps)
-        limit = REXCVAR_GET(gtav_vehicle_fps);
+        limit = VehicleRate();
         if (limit <= 0 || (limit > 55 && limit < 65)) limit = 30;
         if (REXCVAR_GET(gtav_fps_limit) > 0 && REXCVAR_GET(gtav_fps_limit) < limit) limit = REXCVAR_GET(gtav_fps_limit);
         break;
@@ -235,7 +273,12 @@ REX_HOOK_RAW(sub_827B5878) {
   auto period = std::chrono::nanoseconds(1000000000 / limit);
   auto now = clock::now();
   if (next > now) std::this_thread::sleep_until(next);
-  next = std::max(next + period, now);  // no catch-up after a long frame
+  // After a long frame, up to gtav_fps_catchup frames are run early to get back on the schedule:
+  // the display keeps a frame or two queued, and the schedule kept means that queue still covers
+  // the next long frame (0: no catch-up, the queue shrinks by every overrun until frames go on
+  // screen late).
+  const auto catchup = period * std::clamp(REXCVAR_GET(gtav_fps_catchup), 0, 3);
+  next = std::max(next + period, clock::now() - catchup);
 }
 
 REX_EXTERN(__imp__sub_8352BEC8);
