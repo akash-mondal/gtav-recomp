@@ -10,6 +10,8 @@
 
 #include <dirent.h>
 
+#include "native/cpu_topology.h"
+
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -75,6 +77,16 @@ REXCVAR_DEFINE_INT32(gtav_android_job_cores, 0, "GTAV",
                      "Android: where the game's job threads may run: 0 anywhere, 1 off the little cores, "
                      "2 the middle cores only (live)");
 
+// 3+4+1 / 2+5+1 CPUs (#88): the little cores end at the lowest-clocked cluster, not at half the CPU
+// numbers (cpu_topology.h; only ever lower than half). Off: the old split.
+REXCVAR_DEFINE_BOOL(gtav_android_core_detect, true, "GTAV",
+                    "Android: find the little cores from the CPU clocks instead of taking the lower half "
+                    "of the CPU numbers (applies after a restart)");
+
+int gtav::cpu::FirstFastCpu() {
+  return REXCVAR_GET(gtav_android_core_detect) ? DetectFirstFastCpu() : int(sysconf(_SC_NPROCESSORS_CONF)) / 2;
+}
+
 std::atomic<int> gtav_android_render_tid{0};  // set by the game's render thread (capture.cpp)
 // The renderer's record thread replays every draw into Vulkan and is at the frame time in every
 // thermal state, on one of the three middle cores, which the game's render and audio threads and
@@ -109,7 +121,7 @@ std::unordered_map<int, Managed> g_managed;  // pinner thread only
 
 void ApplyThreadPolicy(int main, int n, bool exclusive, bool guest_big) {
   const uint32_t all = n >= 32 ? ~0u : (1u << n) - 1, prime = 1u << (n - 1);
-  const uint32_t upper = all & ~((1u << (n / 2)) - 1);
+  const uint32_t upper = all & ~((1u << gtav::cpu::FirstFastCpu()) - 1);
   DIR* dir = opendir("/proc/self/task");
   if (!dir) return;
   while (dirent* e = readdir(dir)) {
@@ -162,7 +174,7 @@ void PlaceBackgroundThreads(const char* name, int n, bool on) {
     }
     if (std::strncmp(comm, name, std::strlen(name)) != 0) continue;
     const int tid = std::atoi(e->d_name);
-    SetAffinity(tid, 0, on ? n / 2 - 1 : n - 1);
+    SetAffinity(tid, 0, on ? gtav::cpu::FirstFastCpu() - 1 : n - 1);
     setpriority(PRIO_PROCESS, id_t(tid), on ? 10 : 0);
   }
   closedir(dir);
@@ -217,7 +229,7 @@ void PlaceThreads(int main, int n, const Roles& r) {
     const int cores = job ? r.job_cores : 0;
     Placed& p = g_placed[tid];
     if (p.nice != nice && setpriority(PRIO_PROCESS, id_t(tid), nice) == 0) p.nice = nice;
-    if (p.cores != cores && SetAffinity(tid, cores ? n / 2 : 0, cores == 2 ? n - 2 : n - 1)) p.cores = cores;
+    if (p.cores != cores && SetAffinity(tid, cores ? gtav::cpu::FirstFastCpu() : 0, cores == 2 ? n - 2 : n - 1)) p.cores = cores;
   }
   closedir(dir);
 }
@@ -249,6 +261,8 @@ const bool g_main_pinner = [] {
   std::thread([] {
     const int n = int(sysconf(_SC_NPROCESSORS_CONF));
     if (n < 4) return;
+    REXLOG_INFO("[android] {} CPUs, little cores 0-{} ({})", n, gtav::cpu::FirstFastCpu() - 1,
+                REXCVAR_GET(gtav_android_core_detect) ? "from the CPU clocks" : "lower half");
     int tid = 0, pinned = -1, nice_now = 0, background = -1, record_tid = 0, record_cores = 0;
     Roles roles{};
     uint32_t pass = 0;
@@ -287,7 +301,7 @@ const bool g_main_pinner = [] {
       const int record_want = std::clamp(REXCVAR_GET(gtav_android_record_cores), 0, 3);
       if (const int rt = gtav_android_record_tid.load(std::memory_order_relaxed);
           rt && (rt != record_tid || record_want != record_cores)) {
-        if (SetAffinity(rt, record_want == 1 || record_want == 3 ? n - 1 : n / 2, record_want == 0 ? n - 2 : n - 1)) {
+        if (SetAffinity(rt, record_want == 1 || record_want == 3 ? n - 1 : gtav::cpu::FirstFastCpu(), record_want == 0 ? n - 2 : n - 1)) {
           REXLOG_INFO("[android] record thread {} on {}", rt,
                       record_want == 0 ? "the middle cores" : record_want == 2 ? "the middle and prime cores" : "the prime core");
           record_tid = rt, record_cores = record_want;
@@ -302,7 +316,7 @@ const bool g_main_pinner = [] {
       if (exclusive || guest_big || policy) ApplyThreadPolicy(tid, n, exclusive, guest_big);
       policy = exclusive || guest_big;
       if (want == pinned) continue;
-      if (!(want == 1 ? SetAffinity(tid, n - 1, n - 1) : want == 2 ? SetAffinity(tid, n / 2, n - 2) : SetAffinity(tid, 0, n - 1))) {
+      if (!(want == 1 ? SetAffinity(tid, n - 1, n - 1) : want == 2 ? SetAffinity(tid, gtav::cpu::FirstFastCpu(), n - 2) : SetAffinity(tid, 0, n - 1))) {
         tid = 0;  // gone (or a new run of it): look it up again
         continue;
       }

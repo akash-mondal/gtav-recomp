@@ -48,8 +48,8 @@ v0.5.0 flat ambient, v0.6.0 direct sun with pole shadows.
 - Runtime log over the warm-up and A/B runs: only the known stub / long-wait / gamecache lines.
 - First start with an empty `data/spirv`: 3,329 shaders translated by the new XenosRecomp within
   the first minute, no failures.
-- Pause menu opens (Start by input script). Player portrait box black on this machine in both
-  v0.5.0 and v0.6.0 (the BC1 path runs when the menu opens); #23 stays open.
+- Pause menu (#23), same save and input: v0.5.0 scrambled blocks, v0.6.0 Franklin's face (3 of 3
+  runs); an earlier save with no headshot yet is an empty box in both. #23 closed.
 - Windows launcher cross-compiled (clang-cl, ~/winsdk); Android `renderer.cpp` compiled with the
   phone FPS-counter code.
 

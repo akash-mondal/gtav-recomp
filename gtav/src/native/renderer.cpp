@@ -4,6 +4,7 @@
 #include "../linux_threads.h"
 
 #include "backend.h"
+#include "cpu_topology.h"
 #include "display_hdr.h"
 #include "deferred_list.h"
 #include "capture.h"
@@ -209,7 +210,7 @@ static void PinToBigCores() {
   if (n < 4) return;
   cpu_set_t set;
   CPU_ZERO(&set);
-  for (int i = n / 2; i < n - 1; i++) CPU_SET(i, &set);
+  for (int i = gtav::cpu::FirstFastCpu(); i < n - 1; i++) CPU_SET(i, &set);
   sched_setaffinity(0, sizeof(set), &set);
 }
 // The record workers (--gtav_native_record_worker_cores): 0 with the render thread on the big
@@ -220,7 +221,7 @@ static void PinToCores(int where) {
   if (where == 0) return PinToBigCores();
   cpu_set_t set;
   CPU_ZERO(&set);
-  for (int i = 0; i < (where == 1 ? n / 2 : n); i++) CPU_SET(i, &set);
+  for (int i = 0; i < (where == 1 ? gtav::cpu::FirstFastCpu() : n); i++) CPU_SET(i, &set);
   sched_setaffinity(0, sizeof(set), &set);
 }
 #else
