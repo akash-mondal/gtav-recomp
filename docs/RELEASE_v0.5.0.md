@@ -317,3 +317,58 @@ The draft that served as the exchange point became this release. Assets as GitHu
 - The test install on the Toshiba (`gtav-install-0500`) now also holds `iphone/` (the ipa built
   here) and the dev save in `data/user/B13EBABEBABEBABE`.
 
+
+## Windows package (2026-12-04, the 4050 in Windows)
+
+Built from **`max-perf` at 578783a** = b19aee5 (483ffbe's code + documentation) plus two
+Windows-only fixes the branch needed on its first Windows compile:
+
+- 723a599 `byteswap_simd.h`: `__builtin_cpu_supports("avx2")` needs compiler-rt's `__cpu_model`,
+  which clang-cl/lld-link do not link (`gtav.exe`: undefined symbol `__cpu_model`). Windows asks
+  CPUID/XGETBV directly; other platforms keep the builtin.
+- 578783a `gtav/fs/fs_crt.cpp`: the register-to-local codegen gives some functions frames over a
+  page, so clang emits `__chkstk` calls and the freestanding `gtav_game.dll` failed to link at the
+  end of the player's install (`lld-link: undefined symbol: __chkstk`). Defined there, the same
+  page-probe routine as compiler-rt's x86_64 `chkstk.S`.
+
+Steps and traps on this machine:
+
+- Patches re-applied on clean trees (SDK f5337cd, XenosRecomp 990d03b, plume 0ce184b). The SDK's
+  `thirdparty/sdl3` and `thirdparty/FFmpeg` were checked out with CRLF, so `sdl3-gtav.patch` and
+  `ffmpeg-gtav.patch` did not apply: the files they touch were converted to LF first. Old diffs
+  saved in `backups/pre-v050-win`.
+- The SDK build tree had `REXGLUE_ENABLE_TRACY=ON` (the packager refuses Tracy, #18): reconfigured
+  OFF, then `build_sdk.cmd`. The install step still leaves the Nov 1 `rexgluerd.exe` in
+  `out/install/win-amd64/bin`: copied from `out/win-amd64/RelWithDebInfo` by hand (old one kept as
+  `.bak_1101`), and the fresh `rexruntimerd.dll` / `rexgpu-xenosrd.dll` copied into `build-dll`.
+- Codegen in the repo with the new tool: 811/811 against `tools/release/expected.txt`.
+- `make_release.py` from vcvars64 with `--llvm backups/relinputs/llvm --licenses
+  backups/relinputs/licenses --ios dist/v0.5.0/ios/ios --android dist/v0.5.0/android/android`
+  (both unpacked from `gtav-0.5.0-windows-inputs`: `5c8eb910…` and `736d3ff3…`, APK `0856e2fc…`).
+  824 files; VC++ runtime app-local; no `TracyClient*.dll`.
+- Unattended install from the unzipped package (`E:\gtav-install-0500-win`, `GTAV_JOBS=6`): copy and
+  check, "Generated code matches the reference build (811 files)", 407 files compiled,
+  `gtav_game.dll` linked (first try stopped there on `__chkstk`; the second, with the fix in the
+  package's `fs_crt.cpp`, passed). The final zip's 824 files are byte-identical to that install's.
+- Boot from that install (the launcher's arguments plus hidden, muted, A tapped every 2 s): new
+  game, prologue reached, frame dump of frame 40000 checked (bank interior, lit, HUD), median
+  ~165 fps, about 1,000 draws a frame, 10 minutes in two runs, no crash. Log: only the known stubs
+  and long-wait lines.
+- `gtav_launcher.exe --iphone` from that install: 811/811, 406 files in 219 s, `gtav_game.dylib`
+  linked, 3,617 shaders translated, 0 failed, `iphone/GTAV.ipa` 161,711,470 bytes. Not run on a
+  phone.
+- Taint scan (`taint_scan.py` with `scan_release.cmd`'s sources and controls, plus the install's
+  `data/spirv` and the 3,617 shader microcode `.bin` files from its `shader_cache`): **PASS, 0
+  failing**; short runs only (rexgluerd 112 B codegen templates, rexruntimerd 72 B counting table,
+  gtav_fast 32 B SPIR-V preamble, clang++ 40 B, vcruntime 16 B). Adding the `shader_cache` `.hlsl`
+  files as a source fails it falsely: every translated `.hlsl` begins with `tools/shader_common.h`
+  verbatim and carries XenosRecomp's own template lines.
+- Source archive `gtav-recomp-src-v0.5.0-windows.tar.xz`: `make_source_archive.sh` cannot run on
+  Windows (MoltenVK's symlinks do not extract on exFAT), so it is the published
+  `gtav-recomp-src-v0.5.0.tar.xz` streamed through Python with `gtav-recomp/` replaced by
+  `git archive 578783a` and `SOURCE.txt` naming that commit (same SDK, XenosRecomp, plume).
+
+```
+156271169  fa01ec56916615bfc1ce860fd344928592c47a95cea5e4bad1cb9ff2d8d4613b  gtav-recomp-windows-x64.zip
+131203132  7bc234ae0b5f64b3b6862ecc9c32fa3797c3e127d7ce4a1e63a057939bf90f66  gtav-recomp-src-v0.5.0-windows.tar.xz
+```

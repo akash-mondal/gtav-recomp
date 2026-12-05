@@ -12,11 +12,14 @@
 #include <rex/chrono/clock.h>
 #include <rex/cvar.h>
 #include <rex/hook.h>
+#include <rex/logging.h>
 #include <rex/input/mnk/mnk_input_driver.h>
 
 #include <algorithm>
 #include <bit>
 #include <chrono>
+#include <cmath>
+#include <iterator>
 #include <cstring>
 #include <cstdint>
 #include <thread>
@@ -30,7 +33,6 @@
 #include <mach/mach.h>
 #include <mach/thread_policy.h>
 #include <pthread.h>
-#include <rex/logging.h>
 #endif
 
 #ifdef _WIN32
@@ -62,6 +64,9 @@ REXCVAR_DEFINE_INT32(gtav_main_thread_importance, 0, "GTAV",
 REXCVAR_DEFINE_BOOL(gtav_audio_unsync, true, "GTAV",
                     "Above 30 fps: stop the audio update waiting for the next 16 ms audio frame "
                     "(otherwise the game cannot exceed 62.5 fps)");
+REXCVAR_DEFINE_BOOL(gtav_clock_carry, true, "GTAV",
+                    "Above 30 fps: keep the fraction of a millisecond the game clocks drop every frame "
+                    "(they ran slow, and stopped in slow motion: Mission Failed never moved on)");
 REXCVAR_DEFINE_BOOL(gtav_no_power_throttling, true, "GTAV",
                     "Windows: opt out of power throttling (EcoQoS / efficiency cores, ignored timer "
                     "resolution) while the window is hidden, minimized or in the background");
@@ -306,6 +311,79 @@ struct MainPriority {
 };
 MainPriority* g_main_priority = nullptr;
 #endif
+// fwTimer::Update keeps eight clocks (GET_GAME_TIMER's among them), each {+0 time ms, +4 frame
+// count, +8 previous time, +12 step s, +16 step ms, +20 1/step}, and advances a clock's time by
+// -fctiwz(step * -1000.0f): the fraction of a millisecond is dropped every frame. At the 360's 30 fps
+// that is small; uncapped every clock runs slow (144 fps: 6.94 ms frames count 6, ~13%) and in slow
+// motion, where a scaled step is under 1 ms, the clocks stop. Mission Failed slows time and waits on
+// the game timer, so above 30 fps it never moved on (WASTED was the script timers' version, #21,
+// script_timer_fix.cpp). Each clock the update advanced (frame count +1, time + the truncated step)
+// gets its dropped fraction carried and added back once it reaches a whole millisecond.
+constexpr uint32_t kClockBase = 0x83DE0000;
+constexpr uint32_t kClocks[] = {kClockBase - 9408, kClockBase - 9296, kClockBase - 9268, kClockBase - 9240,
+                                kClockBase - 9212, kClockBase - 9184, kClockBase - 9124, kClockBase - 9092};
+constexpr uint32_t kClockMinusMs = 0x8201CD20;  // float -1000.0, the factor the update truncates
+constexpr size_t kNumClocks = std::size(kClocks);
+uint32_t Load32(const uint8_t* base, uint32_t a) { uint32_t v; std::memcpy(&v, base + a, 4); return __builtin_bswap32(v); }
+float g_clock_carry[kNumClocks] = {};
+uint32_t g_carried_ms = 0;  // added to the game timer since the last LogClockRate line
+
+struct ClockSnapshot {
+  uint32_t time[kNumClocks], frames[kNumClocks];
+};
+ClockSnapshot SnapshotClocks(const uint8_t* base) {
+  ClockSnapshot s;
+  for (size_t i = 0; i < kNumClocks; i++) s.time[i] = Load32(base, kClocks[i]), s.frames[i] = Load32(base, kClocks[i] + 4);
+  return s;
+}
+// Every 3000 updates: how far the game clock (GET_GAME_TIMER's) moved against real time, and how
+// much of that the carry added. At time scale 1 the two should match; without the carry the clock
+// lagged by the dropped fractions.
+void LogClockRate(const uint8_t* base) {
+  using clock = std::chrono::steady_clock;
+  static uint32_t updates = 0, game_start = 0;
+  static clock::time_point real_start;
+  const uint32_t game = Load32(base, kClockBase - 9240);
+  if (updates++ == 0) {
+    game_start = game, real_start = clock::now(), g_carried_ms = 0;
+    return;
+  }
+  if (updates < 3000) return;
+  const double real_ms = std::chrono::duration<double, std::milli>(clock::now() - real_start).count();
+  REXLOG_INFO("[clock] game timer +{} ms in {:.0f} ms real over {} frames ({} ms carried)", game - game_start, real_ms,
+              updates - 1, g_carried_ms);
+  updates = 0;
+  g_carried_ms = 0;
+}
+void CarryClocks(uint8_t* base, const ClockSnapshot& before) {
+  static const bool factor_ok = [&] {  // the build this was read from
+    const bool ok = LoadF32(base, kClockMinusMs) == -1000.0f;
+    if (!ok) REXLOG_WARN("[clock] carry off: the factor at {:08X} is not -1000", kClockMinusMs);
+    return ok;
+  }();
+  if (!factor_ok) return;
+  LogClockRate(base);
+  for (size_t i = 0; i < kNumClocks; i++) {
+    const uint32_t a = kClocks[i];
+    const uint32_t time = Load32(base, a);
+    // The game's product in single precision, so the carry is exactly what fctiwz dropped.
+    const float ms = -(LoadF32(base, a + 12) * -1000.0f);
+    if (Load32(base, a + 4) != before.frames[i] + 1 || !(ms > 0.0f && ms < 1000.0f) ||
+        time - before.time[i] != uint32_t(std::trunc(ms))) {
+      g_clock_carry[i] = 0.0f;  // not advanced normally this frame (paused, reset): start over
+      continue;
+    }
+    float& carry = g_clock_carry[i];
+    carry += ms - std::trunc(ms);
+    if (carry >= 1.0f) {
+      const uint32_t extra = uint32_t(carry);
+      carry -= float(extra);
+      Store32(base, a, int32_t(time + extra));
+      if (a == kClockBase - 9240) g_carried_ms += extra;
+    }
+  }
+}
+
 }  // namespace
 
 void ApplyDrawDistances(PPCContext& ctx, uint8_t* base);  // pc_controls.cpp
@@ -369,5 +447,11 @@ REX_HOOK_RAW(sub_827B5878) {
 REX_EXTERN(__imp__sub_8352BEC8);
 REX_HOOK_RAW(sub_8352BEC8) {
   if (REXCVAR_GET(gtav_timestep_nudge)) NudgeTimestep(base);
+  if (!REXCVAR_GET(gtav_clock_carry)) {
+    __imp__sub_8352BEC8(ctx, base);
+    return;
+  }
+  const ClockSnapshot before = SnapshotClocks(base);
   __imp__sub_8352BEC8(ctx, base);
+  CarryClocks(base, before);
 }

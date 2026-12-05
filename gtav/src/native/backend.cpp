@@ -351,10 +351,9 @@ REXCVAR_DEFINE_BOOL(gtav_native_resolve_discard, true, "GTAV",
                     "Native renderer: resolve copies over a whole destination do not load its old contents");
 REXCVAR_DEFINE_BOOL(gtav_native_defer_clears, true, "GTAV",
                     "Native renderer: apply resolve clears in the target's next render pass instead of a pass of their own");
-// Off by default: the in-pass resolves left the luminance chain behind the exposure with wrong values
-// on most frames (measured: the average luminance read back 0.03-0.11 and pulsing in a 9-frame cycle,
-// against a steady 0.30 with copies), so the picture was ~2.7x too bright and flashed about three
-// times a second at 30 fps.
+// Off by default (PR #75): the in-pass resolves left the luminance chain behind the exposure with
+// wrong values on most frames (average luminance 0.03-0.11 pulsing in a 9-frame cycle, against a
+// steady 0.30 with copies): the picture was ~2.7x too bright and flashed ~3 times a second (macOS).
 REXCVAR_DEFINE_BOOL(gtav_native_fetch_resolves, false, "GTAV",
                     "Native renderer: in-pass colour resolves when available (macOS; GTAV_NATIVE_FETCH_RESOLVE=0 at start: off)");
 REXCVAR_DEFINE_INT32(gtav_native_fetch_debug, 0, "GTAV",
@@ -1917,6 +1916,8 @@ struct ResolvedTexture {
   uint32_t fetch_words[6] = {};  // destination fetch constant of the last resolve
   std::unique_ptr<RenderTextureView> cube_view;
   uint32_t cube_descriptor = 0;
+
+
   std::unique_ptr<RenderBuffer> bc1_buffer;
   std::unique_ptr<RenderTexture> bc1_texture;
   std::unique_ptr<RenderTextureView> bc1_view;
@@ -5136,6 +5137,7 @@ struct Backend::Impl {
     dc.renderTargetFormat[0] = RenderFormat::R32_FLOAT;
     dc.renderTargetBlend[0] = RenderBlendDesc::Copy();
     depth_copy_pipeline = device->createGraphicsPipeline(dc);
+    PrepareSpirvDir();
     {
       std::string dir = REXCVAR_GET(gtav_native_spirv_dir);
       pipeline_warmer.Start(device, layout.get(), rect_gs ? rectlist_gs.get() : nullptr,
@@ -5443,6 +5445,7 @@ struct Backend::Impl {
     constexpr uint32_t kSourceRow = 64, kBC1Row = kSourceRow * 4;
     constexpr uint64_t kBytes = uint64_t(kSourceRow) * 16 * 8;
     if (!r.bc1_texture) {
+
       if (bc1_alias_count >= 64) return 0;
       auto buffer = device->createBuffer(RenderBufferDesc::DefaultBuffer(
           kBytes, RenderBufferFlag::STORAGE | RenderBufferFlag::UNORDERED_ACCESS |
@@ -5516,6 +5519,9 @@ struct Backend::Impl {
       const uint32_t requested_width = (words[2] & 0x1FFF) + 1;
       const uint32_t requested_height = ((words[2] >> 13) & 0x1FFF) + 1;
       const uint32_t resolved_format = r->fetch_words[1] & 0x3F;
+      // A DXT1 fetch of a resolve that is not DXT1 of the same size (character portraits, #23,
+      // #24: the game renders BC1 blocks into a 16x16 RGBA16 target): the blocks are reinterpreted
+      // as BC1 (TryBC1Resolve), other mismatches read guest memory instead.
       const bool reject_resolve = REXCVAR_GET(gtav_native_strict_dxt1_resolve) && fetch_format == 18 &&
                                   (resolved_format != fetch_format || r->width != requested_width ||
                                    r->height != requested_height);
@@ -9027,6 +9033,7 @@ struct Backend::Impl {
       m.size = g.size;
     }
     m.serial = r.serial;
+    m.endian = g.endian;
     WriteGuestLayout(list, r, g, m.buffer.get(), m.gpu);
     if (dumping) {
       const uint64_t offset = (dump_raw_used + 255) & ~255ull;

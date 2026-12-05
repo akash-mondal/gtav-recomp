@@ -10,6 +10,8 @@
 #include "shader_compiler.h"
 #include "../linux_threads.h"
 
+#include "constant_array_fix.h"
+#include "spirv_stamp.h"
 #include "paths.h"
 
 #include <rex/cvar.h>
@@ -183,8 +185,21 @@ bool Run(const std::vector<std::string>& args) {
 #endif
 }
 
+// The sun passes' constant arrays (constant_array_fix.h), fixed in the HLSL file before DXC.
+bool WidenConstantArraysInFile(const fs::path& hlsl) {
+  std::ifstream in(hlsl);
+  std::stringstream ss;
+  ss << in.rdbuf();
+  in.close();
+  std::string text = ss.str();
+  if (!gtav::native::WidenConstantArrays(text)) return false;
+  std::ofstream(hlsl, std::ios::trunc) << text;
+  return true;
+}
+
 // HLSL -> <spirv>/<name>.spv with the same DXC arguments as the offline census.
 bool CompileHlsl(const fs::path& hlsl, const std::string& name, bool pixel) {
+  if (WidenConstantArraysInFile(hlsl)) REXLOG_INFO("[native] shader {}: constant array accessors widened", name);
   const fs::path spirv = SpirvDirPath();
   const fs::path tmp = spirv / (name + ".spv.tmp"), out = spirv / (name + ".spv");
   const fs::path dxc = DxcPath();
@@ -414,7 +429,22 @@ bool ShaderOnDisk(const std::string& name) {
   return g_present.count(name) != 0;
 }
 
+// Once, before the first shader is translated or the backend reads the folder: the game creates
+// (and this file translates) its first shaders before the renderer's backend starts, so a check
+// in the backend alone deleted fresh SPIR-V that g_present already listed (draws then missing).
+void PrepareSpirvDir() {
+  static std::once_flag once;
+  std::call_once(once, [] {
+    // Only where shaders are translated here: a precompiled set (iPhone) comes with its own app.
+    if (!REXCVAR_GET(gtav_native_compile)) return;
+    if (RefreshSpirvDir(SpirvDirPath()))
+      REXLOG_INFO("[native] shaders from an older translation removed: they are translated again on use ({})",
+                  kSpirvStamp);
+  });
+}
+
 static void IntakeWorker() {
+  PrepareSpirvDir();
   for (;;) {
     Intake item;
     {
@@ -455,6 +485,7 @@ static void IntakeWorker() {
     }
   }
 }
+
 
 void OnShaderCreated(const uint8_t* container, size_t size, uint64_t hash, bool pixel) {
   if (!REXCVAR_GET(gtav_native_compile) && !REXCVAR_GET(gtav_native_save_missing_shaders)) return;

@@ -11,6 +11,7 @@
 #include <shobjidl.h>
 #include <shellapi.h>
 
+#include <algorithm>
 #include <atomic>
 #include <filesystem>
 #include <fstream>
@@ -51,6 +52,11 @@ fs::path g_root;
 HWND g_wnd, g_edit[3], g_install, g_play, g_cancel, g_progress, g_stage, g_log, g_iphone, g_android;
 int g_phone_job = 0;  // the running job: 0 install, 1 iPhone build, 2 Android build
 HFONT g_font;
+// System DPI (the manifest makes the launcher DPI-aware): the layout below is in 96-DPI units and
+// scaled by it, as the message font already is. At 200% on a 2880x1800 laptop the text was twice
+// the size of its 96-DPI boxes (#40).
+int g_dpi = 96;
+int Dpi(int v) { return MulDiv(v, g_dpi, 96); }
 std::atomic<bool> g_busy{false}, g_cancelled{false};
 std::thread g_worker;
 
@@ -208,7 +214,7 @@ void StartPhone(bool android) {
 
 HWND Make(const wchar_t* cls, const wchar_t* text, DWORD style, int x, int y, int w, int h, int id,
           DWORD ex = 0) {
-  HWND hw = CreateWindowExW(ex, cls, text, WS_CHILD | WS_VISIBLE | style, x, y, w, h, g_wnd,
+  HWND hw = CreateWindowExW(ex, cls, text, WS_CHILD | WS_VISIBLE | style, Dpi(x), Dpi(y), Dpi(w), Dpi(h), g_wnd,
                             reinterpret_cast<HMENU>(INT_PTR(id)), GetModuleHandleW(nullptr), nullptr);
   SendMessageW(hw, WM_SETFONT, reinterpret_cast<WPARAM>(g_font), TRUE);
   return hw;
@@ -439,7 +445,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdline, int show) {
   wc.lpszClassName = L"GtavRecompSetup";
   wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));
   RegisterClassW(&wc);
-  RECT r = {0, 0, 740, 548};
+  if (HDC screen = GetDC(nullptr)) {
+    g_dpi = std::max(96, GetDeviceCaps(screen, LOGPIXELSY));
+    ReleaseDC(nullptr, screen);
+  }
+  RECT r = {0, 0, Dpi(740), Dpi(548)};
   DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
   AdjustWindowRect(&r, style, FALSE);
   HWND hw = CreateWindowW(wc.lpszClassName, L"GTA V recomp setup", style, CW_USEDEFAULT,

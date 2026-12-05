@@ -66,6 +66,8 @@ extern char** environ;
 
 #include "sources.h"
 #include "../../gtav/src/native/adreno_shader_fix.h"
+#include "../../gtav/src/native/constant_array_fix.h"
+#include "../../gtav/src/native/spirv_stamp.h"
 
 namespace fs = std::filesystem;
 
@@ -1560,7 +1562,7 @@ class Installer {
     const fs::path work = BuildDir() / (android ? L"spirv_android" : L"spirv_ios");
     const fs::path phone_cache = home_ / (android ? L"android" : L"iphone") / L"shader_cache";
     std::error_code ec;
-    fs::create_directories(spirv, ec);
+    gtav::native::RefreshSpirvDir(spirv);  // a phone build from an older translation: start over
     fs::create_directories(work, ec);
     // Device-address float2 loads are split into scalars (UboConstants maps scalar loads only).
     std::string common = ReadText(tools / L"shader_common.h");
@@ -1644,6 +1646,9 @@ class Installer {
           xr.Poll(INFINITE) != 0)
         return false;
       std::string text = ReadText(hlsl);
+      // Constant arrays shorter than they declare (the sun passes' deferredLightParams: no direct
+      // sunlight, no sun shadows); the desktop compiler applies the same fix (constant_array_fix.h).
+      gtav::native::WidenConstantArrays(text);
       if (android || !kNoUboIos.count(name)) {
         std::string err;
         if (!gtav::adreno::UboConstants(text, &err)) {

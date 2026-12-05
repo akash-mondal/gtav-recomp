@@ -63,7 +63,9 @@ FFMPEG_NOTICE_MACOS = FFMPEG_NOTICE.replace("rexruntimerd.dll", "librexruntime.d
 PACKAGED_LIBS = {"@rpath/librexruntime.dylib", "@rpath/librexgpu-xenos.dylib",
                  "@rpath/libdxcompiler.dylib",
                  "@rpath/libvulkan.1.dylib", "@rpath/libMoltenVK.1.dylib",
+                 "@rpath/libusb-1.0.0.dylib",  # SDL: wired Xbox pads (build_libusb_macos.sh)
                  "@rpath/gtav_game.dylib"}  # gtav_game.dylib: built by the installer
+LIBUSB = SDK / "out" / "libusb" / "install"
 
 
 def copy(src, dst, exe=False):
@@ -179,6 +181,7 @@ def main():
         (BUILD / "gtav_fast", "gtav_fast", True),
         (sdk_install / "lib" / "librexruntime.dylib", "librexruntime.dylib", True),
         (sdk_install / "lib" / "librexgpu-xenos.dylib", "librexgpu-xenos.dylib", True),
+        (LIBUSB / "lib" / "libusb-1.0.0.dylib", "libusb-1.0.0.dylib", True),  # LGPL-2.1, replaceable
         (sdk_install / "bin" / "rexglue", "rexglue", True),  # rpath @loader_path: librexruntime
         (sdk_install / "lib" / "libvulkan.1.dylib", "vulkan/lib/libvulkan.1.dylib", True),
         (sdk_install / "lib" / "libMoltenVK.dylib", "vulkan/lib/libMoltenVK.dylib", True),
@@ -255,6 +258,7 @@ def main():
     for p in ((SDK / "thirdparty" / "moltenvk"),):
         if lp := find_license(p):
             copy(lp, lic / "third_party" / "sdk-moltenvk.txt")
+    copy(LIBUSB / "COPYING", lic / "third_party" / "libusb.txt")
     (lic / "third_party" / "FFmpeg-NOTICE.txt").write_text(FFMPEG_NOTICE_MACOS)
     copy(REPO / "tools" / "release" / "README_MACOS.txt", out / "README.txt")
     shutil.copytree(lic, app / "Contents" / "Resources" / "LICENSES")

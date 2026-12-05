@@ -20,6 +20,8 @@ one() {
   [ -s "$out" ] && [ "$out" -nt "$WORK/shader_common.h" ] && return 0
   hlsl=$WORK/$name.hlsl
   "$TOOLS/XenosRecomp" "$bin" "$hlsl" "$WORK/shader_common.h" >/dev/null 2>&1 || { echo "xr fail $name"; return 0; }
+  # Constant arrays shorter than declared (sun passes: no direct sunlight): constant_array_fix.h.
+  python3 -I "$ROOT/tools/native/widen_constant_arrays.py" "$hlsl" || { echo "widen fail $name"; return 0; }
   # Shaders that render wrong with UBO constants on the iPhone keep device-address loads:
   # the sky dome came out white (ps_6A340C638FB8D4C2 + its vs; cause not found yet).
   case " $NO_UBO " in *" $name "*) ;; *) python3 -I "$UBO" "$hlsl" || { echo "ubo fail $name"; return 0; } ;; esac

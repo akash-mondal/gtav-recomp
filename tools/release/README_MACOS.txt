@@ -25,7 +25,8 @@ What you need
   with disc002/default.xexp and disc002/update.rpf.
 - A Mac with Apple silicon (M1 or newer) and macOS 15 (Sequoia) or newer. 8 GB RAM works; 16 GB is
   more comfortable. Nothing else to install: the compiler that builds the game is inside the app.
-- A controller (Xbox or PlayStation, through SDL), or the keyboard.
+- A controller (Xbox or PlayStation, through SDL; wired Xbox One / Series pads over USB too), or
+  the keyboard.
 - About 25 GB free during setup (about 17 GB once installed) on a normal, case-insensitive volume
   (the macOS default). The internal SSD loads much faster than a USB drive.
 
@@ -49,6 +50,8 @@ setup window again (for example after moving your discs, or to repair the instal
 F1 in game opens the settings menu (fullscreen, resolution, frame rate limit, VSync, controls,
 Create bug report); with a controller, RB + Back. Keyboard and mouse use GTA V PC's default keys.
 Keyboard: Space = A, Backspace = B, Return = Start, WASD = left stick, arrows = right stick.
+The game takes the mouse while its window is in front: Control+Command gives it back to macOS,
+and a click in the game window takes it again.
 Logs: <game folder>/data/logs (gtav.log for the game, install.log for setup).
 
 iPhone (experimental)

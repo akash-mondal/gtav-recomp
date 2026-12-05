@@ -3828,7 +3828,7 @@ index a53a222..b41a857 100644
 +  return mask;
 +}
 diff --git a/src/graphics/vulkan/command_processor.cpp b/src/graphics/vulkan/command_processor.cpp
-index 001f36b..0a6a909 100644
+index 001f36b..c13d8f6 100644
 --- a/src/graphics/vulkan/command_processor.cpp
 +++ b/src/graphics/vulkan/command_processor.cpp
 @@ -10,6 +10,7 @@
@@ -3881,7 +3881,27 @@ index 001f36b..0a6a909 100644
  REXCVAR_DEFINE_BOOL(vulkan_readback_resolve, false, "GPU/Vulkan",
                      "Read render-to-texture results on the CPU")
      .lifecycle(rex::cvar::Lifecycle::kHotReload);
-@@ -1066,6 +1095,10 @@ bool VulkanCommandProcessor::SetupContext() {
+@@ -930,10 +959,15 @@ bool VulkanCommandProcessor::SetupContext() {
+     return false;
+   }
+   if (!device_properties.vertexPipelineStoresAndAtomics) {
+-    REXGPU_ERROR(
+-        "Vulkan vertexPipelineStoresAndAtomics is required for GPU emulation and "
+-        "D3D12 parity, but unsupported by the selected device");
+-    return false;
++    if (REXCVAR_GET(vulkan_require_vertex_pipeline_stores_and_atomics)) {
++      REXGPU_ERROR(
++          "Vulkan vertexPipelineStoresAndAtomics is required for GPU emulation and "
++          "D3D12 parity, but unsupported by the selected device");
++      return false;
++    }
++    REXGPU_WARN(
++        "Vulkan vertexPipelineStoresAndAtomics unsupported: vertex shader memory exports are "
++        "skipped (vulkan_require_vertex_pipeline_stores_and_atomics=false)");
+   }
+   if (!device_properties.geometryShader) {
+     if (REXCVAR_GET(vulkan_require_geometry_shader)) {
+@@ -1066,6 +1100,10 @@ bool VulkanCommandProcessor::SetupContext() {
      shared_memory_descriptor_buffer_info.buffer = shared_memory_->buffer();
      shared_memory_descriptor_buffer_info.offset = shared_memory_binding_range * i;
      shared_memory_descriptor_buffer_info.range = shared_memory_binding_range;
@@ -3892,7 +3912,7 @@ index 001f36b..0a6a909 100644
    }
    VkWriteDescriptorSet write_descriptor_sets[2];
    VkWriteDescriptorSet& write_descriptor_set_shared_memory = write_descriptor_sets[0];
-@@ -2275,7 +2308,13 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
+@@ -2275,7 +2313,13 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
    vertex_buffers_in_sync_[0] = 0;
    vertex_buffers_in_sync_[1] = 0;
  
@@ -3907,7 +3927,7 @@ index 001f36b..0a6a909 100644
      return;
    ui::Presenter* presenter = graphics_system_->presenter();
    if (!presenter) {
-@@ -3594,8 +3633,12 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
+@@ -3594,8 +3638,12 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
    SCOPE_profile_cpu_f("gpu");
  #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
  
@@ -3920,7 +3940,7 @@ index 001f36b..0a6a909 100644
    auto draw_fail = [&](const char* stage) {
      auto vgt_draw_initiator = regs.Get<reg::VGT_DRAW_INITIATOR>();
      REXGPU_ERROR(
-@@ -4385,6 +4428,9 @@ bool VulkanCommandProcessor::IssueCopy() {
+@@ -4385,6 +4433,9 @@ bool VulkanCommandProcessor::IssueCopy() {
  #if XE_GPU_FINE_GRAINED_DRAW_SCOPES
    SCOPE_profile_cpu_f("gpu");
  #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
@@ -3930,7 +3950,7 @@ index 001f36b..0a6a909 100644
  
    if (!BeginSubmission(true)) {
      return false;
-@@ -4400,6 +4446,64 @@ bool VulkanCommandProcessor::IssueCopy() {
+@@ -4400,6 +4451,64 @@ bool VulkanCommandProcessor::IssueCopy() {
    return IssueCopy_ReadbackResolvePath();
  }
  
@@ -3995,7 +4015,7 @@ index 001f36b..0a6a909 100644
  bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
    const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
    const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
-@@ -4682,6 +4786,7 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
+@@ -4682,6 +4791,7 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
      uint8_t* destination = memory_->TranslatePhysical(written_address);
      if (destination) {
        std::memcpy(destination, readback.mapped_data[read_index], written_length);
@@ -5521,6 +5541,64 @@ index 0000000..913511e
 +
 +}  // namespace ui
 +}  // namespace rex
+diff --git a/src/ui/vulkan/vulkan_device.cpp b/src/ui/vulkan/vulkan_device.cpp
+index 8197bb4..1634367 100644
+--- a/src/ui/vulkan/vulkan_device.cpp
++++ b/src/ui/vulkan/vulkan_device.cpp
+@@ -10,6 +10,7 @@
+  */
+ 
+ #include <algorithm>
++#include <cstdlib>
+ #include <cstring>
+ #include <string>
+ #include <unordered_map>
+@@ -26,9 +27,12 @@ REXCVAR_DEFINE_BOOL(vulkan_require_fragment_stores_and_atomics, true, "UI/Vulkan
+                     "Deprecated and ignored for parity; fragmentStoresAndAtomics is always "
+                     "required for Vulkan GPU emulation")
+     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+-REXCVAR_DEFINE_BOOL(vulkan_require_vertex_pipeline_stores_and_atomics, true, "UI/Vulkan",
+-                    "Deprecated and ignored for parity; vertexPipelineStoresAndAtomics is always "
+-                    "required for Vulkan GPU emulation")
++// Off on Android: Mali GPUs (G52, G615, ...) do not have it (GTA V #59), and the game draws with its
++// native renderer there; the emulated GPU only needs it for memory exports from vertex shaders,
++// which then fail per draw. REX_VULKAN_HIDE_VERTEX_STORES=1 hides the feature (tests on a desktop).
++REXCVAR_DEFINE_BOOL(vulkan_require_vertex_pipeline_stores_and_atomics, !REX_PLATFORM_ANDROID, "UI/Vulkan",
++                    "Refuse Vulkan devices without vertexPipelineStoresAndAtomics (memory exports from "
++                    "vertex shaders in GPU emulation)")
+     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+ // Apple Silicon / MoltenVK does not expose geometryShader or fillModeNonSolid;
+ // default both to false on macOS so the device can still be selected.
+@@ -91,6 +95,8 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+ 
+   VkPhysicalDeviceFeatures supported_features = {};
+   ifn.vkGetPhysicalDeviceFeatures(physical_device, &supported_features);
++  if (const char* hide = std::getenv("REX_VULKAN_HIDE_VERTEX_STORES"); hide && *hide == '1')
++    supported_features.vertexPipelineStoresAndAtomics = VK_FALSE;
+ 
+   if (with_gpu_emulation) {
+     if (!supported_features.independentBlend) {
+@@ -117,11 +123,17 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+       return nullptr;
+     }
+     if (!supported_features.vertexPipelineStoresAndAtomics) {
++      if (REXCVAR_GET(vulkan_require_vertex_pipeline_stores_and_atomics)) {
++        REXLOG_WARN(
++            "Vulkan device '{}' doesn't support vertexPipelineStoresAndAtomics, which "
++            "is required for Vulkan GPU emulation parity",
++            properties.deviceName);
++        return nullptr;
++      }
+       REXLOG_WARN(
+-          "Vulkan device '{}' doesn't support vertexPipelineStoresAndAtomics, which "
+-          "is required for Vulkan GPU emulation parity",
++          "Vulkan device '{}' doesn't support vertexPipelineStoresAndAtomics: memory exports "
++          "from vertex shaders are not emulated",
+           properties.deviceName);
+-      return nullptr;
+     }
+     if (REXCVAR_GET(vulkan_require_geometry_shader) && !supported_features.geometryShader) {
+       REXLOG_WARN(
 diff --git a/src/ui/vulkan/vulkan_instance.cpp b/src/ui/vulkan/vulkan_instance.cpp
 index 914b311..0c76c51 100644
 --- a/src/ui/vulkan/vulkan_instance.cpp

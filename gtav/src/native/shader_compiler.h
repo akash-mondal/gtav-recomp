@@ -9,6 +9,8 @@
 namespace gtav::native {
 
 // Called for every shader the game creates; queues the ones without SPIR-V.
+// Before anything reads the SPIR-V folder: empties it when an older translation made it.
+void PrepareSpirvDir();
 void OnShaderCreated(const uint8_t* container, size_t size, uint64_t hash, bool pixel);
 
 // Bumped whenever a new SPIR-V file landed: cached misses should be looked up again.

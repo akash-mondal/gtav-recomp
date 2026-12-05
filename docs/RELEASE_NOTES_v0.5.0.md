@@ -1,18 +1,19 @@
-**GTA V on Linux and Mac, plus iPhone and Android, from your own Xbox 360 copy: 0.5.0.**
+**GTA V on Windows, Linux and Mac, plus iPhone and Android, from your own Xbox 360 copy: 0.5.0.**
 
 One download per device. Each one sets the game up from **your own** discs and Title Update 27
 and recompiles it on your computer or phone.
 
 | your device | download (below, under *Assets*) |
 |---|---|
+| Windows 10/11 x64 | `gtav-recomp-windows-x64.zip` |
 | Linux x64 (glibc 2.35 and GLIBCXX 3.4.32, e.g. Ubuntu 24.04) | `gtav-recomp-linux-x64.tar.gz` |
 | Mac with Apple silicon, macOS 15+ | `gtav-recomp-macos-arm64.zip` |
-| Android phone | `GTAV.apk` (also in the `android/` folder of both packages) |
-| iPhone | built by the Linux or the Mac package (*Build for iPhone*) |
-| Windows | the 0.5.0 package is not out yet: use [v0.3.0](https://github.com/andrewnakas/gtav-recomp/releases/tag/v0.3.0) until it is added here |
+| Android phone | `GTAV.apk` (also in the `android/` folder of every computer package) |
+| iPhone | built by any of the computer packages (*Build for iPhone*) |
 
 This release replaces the separate `v0.5.0-android` and `v0.5.0-macos` releases. `GTAV.apk` and
-the Mac zip are the same files that were published there (checksums at the end).
+the Mac zip are the same files that were published there (checksums at the end). The Windows
+package was added on 2026-12-04.
 
 > **No game is included.** No Rockstar Games or Microsoft code, data or shaders are in these
 > downloads. You bring your own Xbox 360 discs and title update, and everything made from them is
@@ -35,18 +36,30 @@ the Mac zip are the same files that were published there (checksums at the end).
 
 - **Your own GTA V for Xbox 360:** Disc 1 (Install) and Disc 2 (Play) as ISO images, and
   **Title Update 27** (the file `tu00000009_00000000` from your console; only TU27 works).
+- **Windows:** Windows 10/11 x64, a CPU with AVX2, a GPU with current Vulkan drivers.
 - **Linux:** x64 with glibc 2.35 and GCC 13's libstdc++ or newer (Ubuntu 24.04, Debian 13,
   Fedora 39, Arch, openSUSE Tumbleweed; Ubuntu 22.04 with the toolchain PPA's libstdc++), a CPU
   with AVX2, Vulkan drivers, an X11 or Wayland desktop. Details in the package's `README.txt`.
 - **Mac:** Apple silicon (M1 or newer), macOS 15 or newer.
-- Both computers: about **25 GB free** during setup (17 GB afterwards), 8 GB RAM. A controller is
+- All computers: about **25 GB free** during setup (17 GB afterwards), 8 GB RAM. A controller is
   recommended; keyboard and mouse work.
-- **iPhone (optional):** iPhone 12 or newer, iOS 17+, about 17 GB free, and one of the two
+- **iPhone (optional):** iPhone 12 or newer, iOS 17+, about 17 GB free, and one of the
   computers above to build the app.
 - **Android:** arm64, Android 11 or newer, Vulkan 1.1, Snapdragon 845 or newer; about 40 GB free
   while setting up from the disc images (they can be deleted afterwards), or about 16 GB if you
   copy the game files from a computer's install instead. Developed and tested on a Galaxy S23 FE
   (Snapdragon 8 Gen 1); other phones are untested. No computer is needed.
+
+## Install on Windows
+
+1. Unzip `gtav-recomp-windows-x64.zip` to a drive with 25 GB free.
+2. Run **`gtav_launcher.exe`**. If SmartScreen appears, click *More info* → *Run anyway*.
+3. Choose Disc 1, Disc 2 and the title update and press **Install** (15-45 minutes, once: it
+   copies and checks your discs, recompiles the game with the included compiler and checks the
+   result against the reference build), then **Play**.
+
+Nothing else to install: the Visual C++ runtime is included. Later, `gtav_launcher.exe` starts the
+game directly; **hold Shift** while starting it to get the setup window back.
 
 ## Install on Linux
 
@@ -69,8 +82,9 @@ folder into it (that holds your saves).
 
 ## iPhone
 
-1. On the computer, after installing: **Build for iPhone** (Linux: the button in the setup window
-   or `./gtav_launcher --iphone`; Mac: hold Option while opening GTAV.app). About 15-25 minutes;
+1. On the computer, after installing: **Build for iPhone** (Windows: hold Shift while starting
+   `gtav_launcher.exe`, then the button; Linux: the button in the setup window or
+   `./gtav_launcher --iphone`; Mac: hold Option while opening GTAV.app). About 15-25 minutes;
    the result is `iphone/GTAV.ipa` in your game folder.
 2. Install `GTAV.ipa` with **[Sideloadly](https://sideloadly.io)** or
    **[AltStore](https://altstore.io)**, signing with your Apple ID (a free Apple ID works, but you
@@ -117,8 +131,8 @@ icon > *Run setup again*.
   limit; driving is uncapped too (*30 fps in vehicles* restores the Xbox handling).
 - **Faster game code and renderer.** The recompiled game code keeps more of the Xbox registers
   in host registers, interlocked operations no longer take a global lock, and waiting threads
-  sleep and wake as soon as what they wait for happens instead of checking every millisecond.
-  The renderer records a frame's draws on its own threads, only binds the textures the shaders
+  sleep and wake as soon as what they wait for happens instead of checking every millisecond
+  (Windows keeps its 0.3.0 behaviour for these last two until they are tested there). The renderer records a frame's draws on its own threads, only binds the textures the shaders
   sample and converts each vertex snapshot once.
 - **Android sets the game up by itself.** The app carries the recompiler and the compiler: no
   computer step and no Android pack any more. Galaxy S23 FE in the city: about 45-50 fps while
@@ -150,6 +164,8 @@ icon > *Run setup again*.
 - **Keyboard didn't work (#11):** keyboard and mouse reach the game on computers, including the
   Display Calibration screen (Enter = accept, Backspace = back).
 - **Black world on the first launch** on computers while shaders were still being built.
+- **Windows:** the Mission Failed crash in the prologue (#3); the antivirus warning on the
+  package (#18): the profiler library is no longer shipped.
 - **Linux:** guest `Sleep(0)` slept 100 µs instead of yielding; long boot crawls from
   missing-file probes on slow disks are gone. The profiler library is no longer shipped (#18).
 - **Mac:** the game fills Retina windows (#14), a grey-world setting is off by default (#13),
@@ -159,6 +175,7 @@ icon > *Run setup again*.
 
 | | |
 |---|---|
+| Windows, RTX 4050 laptop | about 165 fps (median) in the prologue, in the first 10 minutes after installing |
 | Linux, RTX 4050 laptop | 60-100 fps in the prologue, around 90 in the open world (laptop busy with other work) |
 | MacBook Air M1 | 52-55 fps in the open world |
 | iPhone 13 mini | 44-45 fps standing, 37-41 walking while cool; 25-30 once hot |
@@ -190,9 +207,15 @@ icon > *Run setup again*.
   source: `gtav-recomp-src-v0.5.0.tar.xz` (this project, the ReXGlue SDK with every submodule,
   XenosRecomp and plume at the commits the binaries were built from; our changes are the
   `*.patch` files).
+- **Windows** (added 2026-12-04): built from `max-perf` at 578783a, which is the code above plus
+  two Windows-only build fixes that `max-perf` needed on its first Windows compile: 723a599 (AVX2
+  check by CPUID: clang-cl has no `__cpu_model`) and 578783a (`__chkstk` in the game library's own
+  C runtime: some 0.5.0 functions have stack frames over 4 KB). Complete corresponding source:
+  `gtav-recomp-src-v0.5.0-windows.tar.xz` (the same SDK, XenosRecomp and plume as
+  `gtav-recomp-src-v0.5.0.tar.xz`; this project at 578783a).
 - `GTAV.apk` was built earlier, at 51d0fea. Its complete corresponding source is
   `gtav-recomp-src-v0.5.0-android.tar.xz`.
-- Both packages carry the same `ios/` folder (the iPhone shell, built at 483ffbe) and the same
+- All three computer packages carry the same `ios/` folder (the iPhone shell, built at 483ffbe) and the same
   `android/GTAV.apk` as the one under *Assets*.
 - **Linux:** unattended install from the unpacked tarball and the discs: 811 of 811 generated files
   match the reference build, compiled and linked; the game started through the launcher and
@@ -203,6 +226,12 @@ icon > *Run setup again*.
   `GTAV.ipa` in 24 minutes: 811 of 811 generated files match, 3,617 shaders translated, 0 failed;
   everything the game library imports is provided by the iPhone shell. That ipa was not run on
   a phone (the one built by the Mac package was).
+- **Windows:** unattended install from the unzipped package and the discs: 811 of 811 generated
+  files match the reference build, 407 files compiled, `gtav_game.dll` linked; the game reached the
+  prologue (hidden window, sound muted, frame dump checked) and ran 10 minutes without a crash.
+  `gtav_launcher.exe --iphone` from that install built `GTAV.ipa`: 811 of 811, 3,617 shaders
+  translated, 0 failed (not run on a phone). The package carries the Visual C++ runtime and no
+  profiler DLL.
 - **Mac:** the game started from the unzipped package and reached the open world from a save
   (52-55 fps, hidden window, sound muted, screenshots checked). The installer's Mac path is
   unchanged since the 11-26 build, whose unattended install from the discs passed (811 of 811,
@@ -215,16 +244,24 @@ icon > *Run setup again*.
   the game on the phone (811 of 811), compiled and linked it, and the game reached the open
   world. Signed with the same key as the 0.3.0 app (certificate SHA-256 `3b070344…b33231b1`).
 - **Taint scans** against the game's executable image, title update, generated code and
-  translated shaders: the unpacked Linux tarball, the unpacked Mac package and the unpacked APK
-  each **PASS, 0 failing**. The only matches are short boilerplate runs (recompiler code
+  translated shaders: the unpacked Windows zip, the unpacked Linux tarball, the unpacked Mac
+  package and the unpacked APK each **PASS, 0 failing**. The only matches are short boilerplate runs (recompiler code
   templates up to 112 bytes, a table of counting numbers, SPIR-V preambles).
 
 ## Checksums (SHA-256)
 
 ```
+fa01ec56916615bfc1ce860fd344928592c47a95cea5e4bad1cb9ff2d8d4613b  gtav-recomp-windows-x64.zip
 ee5c82779917a92f069dadfbdc888f7466170f978b3c853f19ec4218c77d9ed4  gtav-recomp-linux-x64.tar.gz
 1af843a4f5ac5cab9d50181ba98414534d9b9c5548bfb63fd8e26468476f2cd6  gtav-recomp-macos-arm64.zip
 0856e2fc8cfebc610b1af0ed52d3f3f9fe7ce3180ee8184de58cb6b7adfbe615  GTAV.apk
 ```
 
-The source archives' checksums are in the published release text (the archive contains this file).
+Source archives:
+
+```
+5148dfbfbfdef2740dd7723980e056309f332d74dac5ab20b6f60c96fe1d15e0  gtav-recomp-src-v0.5.0.tar.xz
+7bc234ae0b5f64b3b6862ecc9c32fa3797c3e127d7ce4a1e63a057939bf90f66  gtav-recomp-src-v0.5.0-windows.tar.xz
+f0b17693a2d4e19db1f0dad0f5e18281e8c4ad0fd9aa95cfe44aaedf9ce1cc9e  gtav-recomp-src-v0.5.0-android.tar.xz
+```
+

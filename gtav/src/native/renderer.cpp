@@ -764,17 +764,44 @@ class Renderer {
 
   // --mnk_mouse: mouse look needs the pointer locked to the native window (the SDK locks its
   // hidden one). Released while the menu is open or the window is in the background.
+  // Control+Command (Linux: Ctrl+Super) gives the pointer back to the desktop, as in VMware Fusion
+  // and Parallels; the next click in the game window takes it again (that click is not the game's).
+  // F1 needs fn on Mac laptops, so the menu was no way out.
+  static inline std::atomic<bool> mouse_released_{false};
+  static bool IsReleaseChord(const SDL_KeyboardEvent& k) {
+    SDL_Keymod mod = k.mod;
+    switch (k.scancode) {  // the key just pressed may not be in mod yet
+      case SDL_SCANCODE_LCTRL: case SDL_SCANCODE_RCTRL: mod |= SDL_KMOD_CTRL; break;
+      case SDL_SCANCODE_LGUI: case SDL_SCANCODE_RGUI: mod |= SDL_KMOD_GUI; break;
+      default: return false;
+    }
+    return (mod & SDL_KMOD_CTRL) && (mod & SDL_KMOD_GUI);
+  }
   bool mouse_locked_ = false;
   static inline std::atomic<bool> mouse_lock_wanted_{false};
   void UpdateMouseLock() {
     if (!window_ || REXCVAR_GET(gtav_native_hidden)) return;
-    const bool want = rex::cvar::GetFlagByName("mnk_mode") == "true" &&
-                      rex::cvar::GetFlagByName("mnk_mouse") == "true" && !menu::IsOpen() && native_focused_;
+    const bool look = rex::cvar::GetFlagByName("mnk_mode") == "true" && rex::cvar::GetFlagByName("mnk_mouse") == "true";
+    // The SDK's mnk driver locks its own (hidden) window too: released means released there as well.
+    if (look) rex::input::mnk::SetMouseLookActive(!mouse_released_.load());
+    const bool want = look && !menu::IsOpen() && native_focused_ && !mouse_released_;
     if (want == mouse_locked_) return;
     mouse_locked_ = want;
     mouse_lock_wanted_ = want;
     SDL_RunOnMainThread(
-        [](void* w) { SDL_SetWindowRelativeMouseMode(static_cast<SDL_Window*>(w), mouse_lock_wanted_.load()); },
+        [](void* w) {
+          auto* window = static_cast<SDL_Window*>(w);
+          const bool lock = mouse_lock_wanted_.load();
+          SDL_SetWindowRelativeMouseMode(window, lock);
+          if (rex::cvar::GetFlagByName("gtav_native") != "on") return;  // shadow mode keeps its title
+#ifdef __APPLE__
+          const char* locked_title = "GTA V - Control+Command releases the mouse";
+#else
+          const char* locked_title = "GTA V - Ctrl+Super releases the mouse";
+#endif
+          SDL_SetWindowTitle(window, lock ? locked_title
+                                          : mouse_released_ ? "GTA V - click to capture the mouse" : "GTA V");
+        },
         window_, false);
   }
 #endif
@@ -911,6 +938,19 @@ class Renderer {
 #endif
           SDL_AddEventWatch(
               [](void*, SDL_Event* e) {
+#if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IPHONE)
+                if (e->type == SDL_EVENT_WINDOW_SAFE_AREA_CHANGED || e->type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED ||
+                    e->type == SDL_EVENT_WINDOW_SHOWN) {
+                  if (SDL_Window* win = SDL_GetWindowFromID(e->window.windowID)) {
+                    SDL_Rect safe;
+                    const float density = SDL_GetWindowPixelDensity(win);
+                    if (SDL_GetWindowSafeArea(win, &safe) && density > 0.0f) {
+                      safe_left_px_.store(int(float(safe.x) * density), std::memory_order_relaxed);
+                      safe_top_px_.store(int(float(safe.y) * density), std::memory_order_relaxed);
+                    }
+                  }
+                }
+#endif
 #if !defined(__ANDROID__) && !(defined(__APPLE__) && TARGET_OS_IPHONE)
                 // Controls menu waiting for a key: this one is the new binding (Esc cancels).
                 if (controls::Capturing()) {
@@ -969,6 +1009,17 @@ class Renderer {
                       (e->key.scancode == SDL_SCANCODE_ESCAPE && (menu::IsOpen() || !MnkMode())))
                     menu::OnEscape();
                 }
+#if !defined(__ANDROID__) && !(defined(__APPLE__) && TARGET_OS_IPHONE)
+                if (e->type == SDL_EVENT_KEY_DOWN && !e->key.repeat && e->key.windowID == native_window_id_ &&
+                    MnkMode() && IsReleaseChord(e->key))
+                  mouse_released_ = true;
+                // The click that takes the pointer back is not the game's (no shot fired on the way in).
+                if (e->type == SDL_EVENT_MOUSE_BUTTON_DOWN && mouse_released_ &&
+                    e->button.windowID == native_window_id_ && !menu::IsOpen()) {
+                  mouse_released_ = false;
+                  return true;
+                }
+#endif
                 MenuInput(e);
 #if !defined(__ANDROID__) && !(defined(__APPLE__) && TARGET_OS_IPHONE)
                 ForwardToSdk(e);
@@ -1570,8 +1621,17 @@ class Renderer {
     } else {
       list->clearColor(0, plume::RenderColor(0.12f, 0.0f, 0.12f, 1.0f));
     }
-    if (backend_ok_ && REXCVAR_GET(gtav_native_fps))
+    if (backend_ok_ && REXCVAR_GET(gtav_native_fps)) {
+#if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IPHONE)
+      // Inside the safe area (at least 6% / 3% in, for a camera cutout SDL does not report) and
+      // larger: at 1x a 1179-pixel-high iPhone screen made the digits tiny (#41).
+      const int32_t cx = std::max<int32_t>(safe_left_px_.load(std::memory_order_relaxed), int32_t(w * 6 / 100)) + 8;
+      const int32_t cy = std::max<int32_t>(safe_top_px_.load(std::memory_order_relaxed), int32_t(h * 3 / 100)) + 8;
+      backend_.DrawCounter(list, fps_value_, cx, cy, std::max(1u, h / 540), target_format);
+#else
       backend_.DrawCounter(list, fps_value_, 8, 8, std::max(1u, h / 720), target_format);
+#endif
+    }
     if (menu_data) backend_.DrawMenu(list, menu_data, target_format);
   }
 
@@ -2504,6 +2564,9 @@ class Renderer {
   std::unique_ptr<plume::RenderTexture> capture_tex_[1];
   std::unique_ptr<plume::RenderFramebuffer> capture_fb_[1];
   std::unique_ptr<plume::RenderBuffer> capture_rb_[1];
+  // Phones: the window's safe area in pixels (left, top), from SDL_EVENT_WINDOW_SAFE_AREA_CHANGED.
+  // In landscape the iPhone's Dynamic Island and rounded corners cover the top-left (#41).
+  static inline std::atomic<int> safe_left_px_{0}, safe_top_px_{0};
   std::string readback_restore_;  // readback_resolve to restore after a shadow-mode F9 dump
   uint64_t readback_restore_at_ = 0;
   uint64_t native_dump_at_ = 0;  // guest frame to dump (F9; delayed in shadow mode)

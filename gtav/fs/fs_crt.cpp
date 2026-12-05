@@ -40,3 +40,33 @@ int memcmp(const void* a, const void* b, size_t n) {
 }
 
 }  // extern "C"
+
+#if defined(_WIN32) && (defined(__x86_64__) || defined(_M_X64))
+// Windows: clang calls __chkstk (size in rax) before a stack frame of more than a page; it touches
+// each page from the top down so the thread's guard page grows the stack in order, and changes no
+// register (the caller then subtracts rax from rsp). Since 0.5.0's register-to-local codegen some
+// functions have frames that big. Same routine as compiler-rt's x86_64 chkstk.S.
+__asm__(
+    ".text\n"
+    ".globl __chkstk\n"
+    ".def __chkstk; .scl 2; .type 32; .endef\n"
+    ".p2align 4\n"
+    "__chkstk:\n"
+    "  pushq %rcx\n"
+    "  pushq %rax\n"
+    "  cmpq $0x1000, %rax\n"
+    "  leaq 24(%rsp), %rcx\n"
+    "  jb 1f\n"
+    "2:\n"
+    "  subq $0x1000, %rcx\n"
+    "  testq %rcx, (%rcx)\n"
+    "  subq $0x1000, %rax\n"
+    "  cmpq $0x1000, %rax\n"
+    "  ja 2b\n"
+    "1:\n"
+    "  subq %rax, %rcx\n"
+    "  testq %rcx, (%rcx)\n"
+    "  popq %rax\n"
+    "  popq %rcx\n"
+    "  retq\n");
+#endif

@@ -25,8 +25,27 @@ __attribute__((target("avx2"))) inline void SwapWordsAvx2(uint8_t* out, const ui
                         _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(in + i)), swap));
   for (; i < bytes; i += 16) Swap16Bytes(out + i, in + i, 4);
 }
+#if defined(_WIN32)
+// Windows (clang-cl + lld-link): __builtin_cpu_supports needs compiler-rt's __cpu_model, which is
+// not linked there, so ask CPUID directly (AVX2 bit, plus the OS saving the YMM registers).
+inline bool CpuHasAvx2() {
+  unsigned a, b, c, d;
+  __asm__("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0), "c"(0));
+  if (a < 7) return false;
+  __asm__("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(1), "c"(0));
+  if (!(c & (1u << 27)) || !(c & (1u << 28))) return false;  // OSXSAVE, AVX
+  unsigned xlo, xhi;
+  __asm__("xgetbv" : "=a"(xlo), "=d"(xhi) : "c"(0));
+  if ((xlo & 6) != 6) return false;  // XMM and YMM state enabled by the OS
+  __asm__("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(7), "c"(0));
+  return (b & (1u << 5)) != 0;  // AVX2
+}
+#define GTAV_CPU_HAS_AVX2() ::gtav::native::CpuHasAvx2()
+#else
+#define GTAV_CPU_HAS_AVX2() __builtin_cpu_supports("avx2")
+#endif
 GTAV_SWAP16_TARGET inline void SwapWords(uint8_t* out, const uint8_t* in, uint32_t bytes) {
-  static const bool avx2 = __builtin_cpu_supports("avx2");
+  static const bool avx2 = GTAV_CPU_HAS_AVX2();
   if (avx2) return SwapWordsAvx2(out, in, bytes);
   for (uint32_t i = 0; i < bytes; i += 16) Swap16Bytes(out + i, in + i, 4);
 }
