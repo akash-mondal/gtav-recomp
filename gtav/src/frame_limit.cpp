@@ -51,7 +51,7 @@ REXCVAR_DEFINE_BOOL(gtav_timestep_nudge, false, "GTAV",
 REXCVAR_DEFINE_INT32(gtav_vehicle_fps, 72, "GTAV",
                      "Frame rate in vehicles when gtav_vehicle_30fps is on: 30 = the game's own limiter (the Xbox). "
                      "Any rate the sleep limiter holds, away from ~60, drives like 30 (drive tests 11-21: 29-55 and "
-                     "65-120 fps match; ~60 is ~50% faster, unlimited ~8%): 120 keeps the speed on foot");
+                     "65-120 fps match; ~60 is ~50% faster, unlimited ~8%). 72: half a 144 Hz display, held on a base M5");
 REXCVAR_DEFINE_INT32(gtav_vehicle_fps_low, 48, "GTAV",
                      "Vehicles: the steady rate used while the game cannot hold gtav_vehicle_fps (never the "
                      "~60 fps band where the handling runs ~50% fast; 48 = a third of 144 Hz)");
